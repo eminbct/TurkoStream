@@ -1,0 +1,824 @@
+//! Lean keyless machine translation for text subtitles (timing is never touched).
+//!
+//! Edge keyless JSON batch (primary, exact 1:1 alignment) with a Google
+//! `clients5`/`gtx` fallback and a circuit breaker. TLS verification is the
+//! `util::client()` default. Adapted from the pre-`ec0fe1f` `translate.rs`
+//! (project code); local/LLM engines, memory and dual-sub are intentionally absent.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::sync::watch;
+
+use crate::services::subtitle_extract::SubDoc;
+
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MEM_CACHE_CAP: usize = 512;
+const BATCH_LINES: usize = 40;
+const BATCH_CHARS: usize = 3500;
+
+struct BoundedCache {
+    map: HashMap<(String, String), String>,
+    order: VecDeque<(String, String)>,
+}
+
+static CACHE: OnceLock<Mutex<BoundedCache>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<BoundedCache> {
+    CACHE.get_or_init(|| {
+        Mutex::new(BoundedCache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    })
+}
+
+fn cache_get(k: &(String, String)) -> Option<String> {
+    cache().lock().ok().and_then(|c| c.map.get(k).cloned())
+}
+
+fn cache_put(k: (String, String), v: String) {
+    if let Ok(mut c) = cache().lock() {
+        if c.map.insert(k.clone(), v).is_none() {
+            c.order.push_back(k);
+            while c.order.len() > MEM_CACHE_CAP {
+                if let Some(old) = c.order.pop_front() {
+                    c.map.remove(&old);
+                }
+            }
+        }
+    }
+}
+
+fn client() -> &'static reqwest::Client {
+    crate::util::http::client()
+}
+
+// --- Edge (primary, short-lived JWT auth) -----------------------------------
+
+const EDGE_AUTH_URL: &str = "https://edge.microsoft.com/translate/auth";
+const EDGE_TRANSLATE_URL: &str = "https://edge.microsoft.com/translate/translatetext";
+const EDGE_TOKEN_FALLBACK_TTL_SECS: u64 = 8 * 60;
+const GOOGLE_CONCURRENCY: usize = 4;
+
+struct EdgeToken {
+    token: String,
+    expires_at: u64,
+}
+
+static EDGE_TOKEN: OnceLock<Mutex<Option<EdgeToken>>> = OnceLock::new();
+static EDGE_AUTH_OFF_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+fn edge_token_cache() -> &'static Mutex<Option<EdgeToken>> {
+    EDGE_TOKEN.get_or_init(|| Mutex::new(None))
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn jwt_exp(token: &str) -> Option<u64> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = decode_base64url(payload)?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    val.get("exp").and_then(Value::as_u64)
+}
+
+async fn fetch_edge_token(force_refresh: bool) -> Result<String, String> {
+    let now = unix_now();
+    if !force_refresh {
+        if let Ok(guard) = edge_token_cache().lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.expires_at > now {
+                    return Ok(cached.token.clone());
+                }
+            }
+        }
+        // A failed auth is not retried on every group.
+        if EDGE_AUTH_OFF_UNTIL.load(Ordering::Relaxed) > now {
+            return Err("edge auth cooling down".into());
+        }
+    }
+    let fail = |e: String| {
+        EDGE_AUTH_OFF_UNTIL.store(unix_now() + 600, Ordering::Relaxed);
+        e
+    };
+    let resp = client()
+        .get(EDGE_AUTH_URL)
+        .header(reqwest::header::USER_AGENT, UA)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .map_err(|e| fail(format!("edge auth: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        return Err(fail(format!("edge auth HTTP {}", resp.status().as_u16())));
+    }
+    let token = resp
+        .text()
+        .await
+        .map_err(|e| format!("edge auth body: {}", e.without_url()))?
+        .trim()
+        .to_string();
+    if token.is_empty() {
+        return Err("edge auth empty token".into());
+    }
+    let expires_at = jwt_exp(&token)
+        .map(|exp| exp.saturating_sub(30))
+        .filter(|&exp| exp > unix_now())
+        .unwrap_or_else(|| unix_now() + EDGE_TOKEN_FALLBACK_TTL_SECS);
+    if let Ok(mut guard) = edge_token_cache().lock() {
+        *guard = Some(EdgeToken {
+            token: token.clone(),
+            expires_at,
+        });
+    }
+    Ok(token)
+}
+
+async fn translate_batch_edge_once(
+    lines: &[String],
+    tl: &str,
+    token: Option<&str>,
+) -> Result<Vec<String>, (u16, String)> {
+    let mut req = client()
+        .post(EDGE_TRANSLATE_URL)
+        .header(reqwest::header::USER_AGENT, UA);
+    if let Some(token) = token {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
+        .timeout(Duration::from_secs(8))
+        .query(&[("to", tl), ("isEnterpriseClient", "false")])
+        .json(lines)
+        .send()
+        .await
+        .map_err(|e| (0, e.without_url().to_string()))?;
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        return Err((status, format!("HTTP {status}")));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| (0, format!("edge parse: {}", e.without_url())))?;
+    let arr = body
+        .as_array()
+        .ok_or_else(|| (0, "edge response not array".to_string()))?;
+    if arr.len() != lines.len() {
+        return Err((
+            0,
+            format!("edge count mismatch: {} vs {}", arr.len(), lines.len()),
+        ));
+    }
+    arr.iter()
+        .map(|i| {
+            if i.pointer("/translations/0/to").and_then(Value::as_str) != Some(tl) {
+                return Err((0, "wrong translation language".into()));
+            }
+            i.pointer("/translations/0/text")
+                .and_then(Value::as_str)
+                .map(|t| t.trim().to_string())
+                .ok_or_else(|| (0, "edge missing text".to_string()))
+        })
+        .collect()
+}
+
+async fn translate_batch_edge(lines: &[String], tl: &str) -> Result<Vec<String>, String> {
+    // The auth endpoint is optional: it answered 404 on 2026-12-13 while
+    // translatetext accepted unauthenticated requests. Bearer only when issued.
+    let token = fetch_edge_token(false).await.ok();
+    match translate_batch_edge_once(lines, tl, token.as_deref()).await {
+        Ok(v) => Ok(v),
+        Err((401, e)) => {
+            let refreshed = fetch_edge_token(true).await.map_err(|_| e)?;
+            translate_batch_edge_once(lines, tl, Some(&refreshed))
+                .await
+                .map_err(|(_, e)| e)
+        }
+        Err((_, e)) => Err(e),
+    }
+}
+
+// --- Circuit breaker --------------------------------------------------------
+
+static EDGE_OFF_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn edge_open() -> bool {
+    EDGE_OFF_UNTIL.load(Ordering::Relaxed) > unix_now()
+}
+
+fn edge_trip_secs(err: &str) -> u64 {
+    if err.contains("HTTP 401") || err.contains("HTTP 403") {
+        15 * 60
+    } else if err.contains("HTTP 429") {
+        120
+    } else {
+        30
+    }
+}
+
+// --- Google fallback --------------------------------------------------------
+
+async fn with_backoff<F, Fut>(mut send: F) -> Result<reqwest::Response, String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = reqwest::Result<reqwest::Response>>,
+{
+    let mut last = None;
+    for delay in [0u64, 350] {
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        match send().await {
+            Ok(r) if matches!(r.status().as_u16(), 429 | 403 | 503) => last = Some(r.status()),
+            Ok(r) if !r.status().is_success() => return Err(format!("HTTP {}", r.status())),
+            Ok(r) => return Ok(r),
+            Err(e) => return Err(e.without_url().to_string()),
+        }
+    }
+    Err(last.map_or_else(
+        || "rate-limited".into(),
+        |s| format!("rate-limited (HTTP {s})"),
+    ))
+}
+
+async fn google_single_endpoint(text: &str, tl: &str, client_id: &str) -> Result<String, String> {
+    let resp = with_backoff(|| {
+        client()
+            .get("https://translate.googleapis.com/translate_a/single")
+            .header(reqwest::header::USER_AGENT, UA)
+            .timeout(Duration::from_secs(6))
+            .query(&[
+                ("client", client_id),
+                ("sl", "auto"),
+                ("tl", tl),
+                ("dt", "t"),
+                ("q", text),
+            ])
+            .send()
+    })
+    .await?;
+    let body: Value = resp.json().await.map_err(|e| e.without_url().to_string())?;
+    let out: String = body
+        .get(0)
+        .and_then(Value::as_array)
+        .map_or_else(String::new, |segs| {
+            segs.iter()
+                .filter_map(|s| s.get(0).and_then(Value::as_str))
+                .collect()
+        });
+    if out.is_empty() {
+        return Err(format!("empty {client_id} response"));
+    }
+    Ok(out)
+}
+
+async fn google_one(text: &str, tl: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    match google_single_endpoint(text, tl, "gtx").await {
+        Ok(out) => Ok(out),
+        Err(_) => google_single_endpoint(text, tl, "clients5").await,
+    }
+}
+
+async fn translate_batch_google(
+    lines: &[String],
+    tl: &str,
+    singles: &AtomicU64,
+) -> Result<Vec<String>, String> {
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    // One request per line keeps alignment exact; the budget counts requests.
+    let n = lines.len() as u64;
+    singles
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| b.checked_sub(n))
+        .map_err(|_| "single request budget")?;
+    let mut out = vec![String::new(); lines.len()];
+    let mut ok_count = 0usize;
+    let mut last_err = String::from("google translate failed");
+    for (chunk_idx, chunk) in lines.chunks(GOOGLE_CONCURRENCY).enumerate() {
+        let base = chunk_idx * GOOGLE_CONCURRENCY;
+        let mut set = tokio::task::JoinSet::new();
+        for (offset, line) in chunk.iter().enumerate() {
+            let line = line.clone();
+            let tl = tl.to_string();
+            set.spawn(async move { (base + offset, google_one(&line, &tl).await) });
+        }
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((idx, Ok(text))) => {
+                    out[idx] = text.trim().to_string();
+                    ok_count += 1;
+                }
+                Ok((_, Err(e))) => last_err = e,
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+    }
+    // A missing line must not become an empty cue: the caller retries the group.
+    if ok_count != lines.len() {
+        return Err(last_err);
+    }
+    Ok(out)
+}
+
+async fn translate_with_fallback<E, EFut, G, GFut>(
+    lines: &[String],
+    edge_cooling_down: bool,
+    edge: E,
+    google: G,
+) -> (Result<Vec<String>, String>, Option<u64>)
+where
+    E: FnOnce() -> EFut,
+    EFut: Future<Output = Result<Vec<String>, String>>,
+    G: FnOnce() -> GFut,
+    GFut: Future<Output = Result<Vec<String>, String>>,
+{
+    if lines.is_empty() {
+        return (Ok(Vec::new()), None);
+    }
+    let mut tripped = None;
+    if !edge_cooling_down {
+        match edge().await {
+            Ok(v) if v.len() == lines.len() => return (Ok(v), None),
+            Ok(v) => {
+                let err = format!("edge count mismatch: {} vs {}", v.len(), lines.len());
+                tripped = Some(edge_trip_secs(&err));
+            }
+            Err(e) => {
+                tripped = Some(edge_trip_secs(&e));
+            }
+        }
+    }
+    (google().await, tripped)
+}
+
+/// Translates lines 1:1 (Edge first, Google when Edge fails or is cooling down).
+async fn translate_batch_free_mt(
+    lines: &[String],
+    tl: &str,
+    singles: &AtomicU64,
+) -> Result<Vec<String>, String> {
+    let (res, tripped) = translate_with_fallback(
+        lines,
+        edge_open(),
+        || translate_batch_edge(lines, tl),
+        || translate_batch_google(lines, tl, singles),
+    )
+    .await;
+    if let Some(secs) = tripped {
+        EDGE_OFF_UNTIL.store(unix_now() + secs, Ordering::Relaxed);
+        tracing::warn!(
+            cooldown_s = secs,
+            "translate: edge failed, using Google MT for a while"
+        );
+    }
+    res
+}
+
+// --- Document pipeline ------------------------------------------------------
+
+/// Index batches over the translatable cues (bounded by line count and chars).
+fn plan_batches(texts: &[(usize, &str)]) -> Vec<Vec<usize>> {
+    let (mut out, mut cur, mut chars) = (Vec::new(), Vec::new(), 0usize);
+    for (n, (_, t)) in texts.iter().enumerate() {
+        if !cur.is_empty() && (cur.len() >= BATCH_LINES || chars + t.len() > BATCH_CHARS) {
+            out.push(std::mem::take(&mut cur));
+            chars = 0;
+        }
+        cur.push(n);
+        chars += t.len();
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+pub(crate) async fn translate_doc_with<F, Fut>(
+    doc: &mut SubDoc,
+    group: &[usize],
+    lang: &str,
+    mut cancel: watch::Receiver<bool>,
+    send: F,
+) -> Result<(), String>
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<Vec<String>, String>>,
+{
+    if *cancel.borrow() {
+        return Err(String::new());
+    }
+    tokio::select! {
+        biased;
+        _=cancel.changed()=>Err(String::new()),
+        r=translate_group(doc,group,lang,send)=>r,
+    }
+}
+
+/// Parse flexible numbered prefixes: `[1]`, `(1)`, `1.`, `1)`.
+pub(crate) fn parse_numbered_prefix(s: &str) -> Option<(usize, &str)> {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let digits = &rest[..close];
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let n: usize = digits.parse().ok()?;
+            if n > 0 {
+                return Some((n, rest[close + 1..].trim()));
+            }
+        }
+    } else if let Some(rest) = s.strip_prefix('(') {
+        let close = rest.find(')')?;
+        let digits = &rest[..close];
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let n: usize = digits.parse().ok()?;
+            if n > 0 {
+                return Some((n, rest[close + 1..].trim()));
+            }
+        }
+    } else {
+        let digit_end = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_end > 0 {
+            let after = &s[digit_end..];
+            if let Some(rest) = after.strip_prefix('.').or_else(|| after.strip_prefix(')')) {
+                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                    let n: usize = s[..digit_end].parse().ok()?;
+                    if n > 0 {
+                        return Some((n, rest.trim()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_valid_translated_line(text: &str) -> bool {
+    !text.is_empty()
+        && !text.contains(['\r', '\n', '{', '}', '<', '>'])
+        && !text.contains("\\N")
+}
+
+fn resolve_translated_lines(result: &[String], expected: usize) -> Vec<Option<String>> {
+    let mut resolved: Vec<Option<String>> = vec![None; expected];
+    let exact_count = result.len() == expected;
+    for (i, raw) in result.iter().enumerate() {
+        let trimmed = raw.trim();
+        if let Some((num, text)) = parse_numbered_prefix(trimmed) {
+            if num >= 1 && num <= expected {
+                if is_valid_translated_line(text) && resolved[num - 1].is_none() {
+                    resolved[num - 1] = Some(text.to_string());
+                }
+                continue;
+            }
+        }
+        if exact_count && is_valid_translated_line(trimmed) && resolved[i].is_none() {
+            resolved[i] = Some(trimmed.to_string());
+        }
+    }
+    resolved
+}
+
+/// Keep formatting tokens, breaks and speaker labels out of MT. A numbered
+/// prefix catches reordered, merged and missing responses before caching.
+pub(crate) async fn translate_group<F, Fut>(
+    doc: &mut SubDoc,
+    ids: &[usize],
+    lang: &str,
+    send: F,
+) -> Result<(), String>
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<Vec<String>, String>>,
+{
+    let mut parts = Vec::<String>::new();
+    let mut slots = Vec::new();
+    let mut ranges = Vec::new();
+    for &idx in ids {
+        let start = parts.len();
+        let mut rest = doc.cues[idx].anchor.translatable.as_str();
+        while !rest.is_empty() {
+            if rest.starts_with(['<', '\n', '\u{a0}']) {
+                let n = if rest.starts_with('<') {
+                    rest.find('>').map_or(1, |i| i + 1)
+                } else {
+                    rest.chars().next().unwrap().len_utf8()
+                };
+                parts.push(rest[..n].into());
+                rest = &rest[n..];
+                continue;
+            }
+            let n = rest.find(['<', '\n', '\u{a0}']).unwrap_or(rest.len());
+            let raw = &rest[..n];
+            rest = &rest[n..];
+            let mut phrase = raw.trim_start_matches([' ', '-', '–', '—']).trim_end();
+            if let Some((speaker, line)) = phrase.split_once(':') {
+                if speaker.len() <= 32
+                    && !line.trim().is_empty()
+                    && speaker.chars().all(|ch| ch.is_alphabetic() || ch == ' ')
+                {
+                    phrase = line.trim();
+                }
+            }
+            if phrase.is_empty() || !phrase.chars().any(char::is_alphabetic) {
+                parts.push(raw.into());
+                continue;
+            }
+            let at = phrase.as_ptr() as usize - raw.as_ptr() as usize;
+            parts.push(raw[..at].into());
+            let key = (phrase.to_string(), format!("{lang}:tr:v2"));
+            if let Some(hit) = cache_get(&key) {
+                parts.push(hit);
+            } else {
+                slots.push((parts.len(), key));
+                parts.push(String::new());
+            }
+            parts.push(raw[at + phrase.len()..].into());
+        }
+        ranges.push(start..parts.len());
+    }
+    let lines: Vec<String> = slots
+        .iter()
+        .enumerate()
+        .map(|(i, (_, k))| format!("[{}] {}", i + 1, k.0))
+        .collect();
+    let view: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| (i, line.as_str()))
+        .collect();
+    if lines.iter().any(|v| v.len() > BATCH_CHARS) || plan_batches(&view).len() > 1 {
+        return Err("batch limit".into());
+    }
+    if !lines.is_empty() {
+        let result = send(lines).await?;
+        let resolved = resolve_translated_lines(&result, slots.len());
+        if !resolved.iter().any(Option::is_some) {
+            return Err("invalid translation".into());
+        }
+        for ((slot, key), maybe) in slots.into_iter().zip(resolved) {
+            if let Some(text) = maybe {
+                parts[slot] = text.clone();
+                cache_put(key, text);
+            } else {
+                parts[slot] = key.0;
+            }
+        }
+    }
+    for (&idx, r) in ids.iter().zip(ranges) {
+        doc.cues[idx].text = parts[r].concat();
+    }
+    Ok(())
+}
+
+pub(crate) async fn batch(lines: Vec<String>, singles: &AtomicU64) -> Result<Vec<String>, String> {
+    translate_batch_free_mt(&lines, "tr", singles).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ASS: &str = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,{\\an8\\pos(640,120)}Hello {\\i1}world{\\i0}\nDialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,{\\p1}m 0 0 l 10 10{\\p0}\nDialogue: 0,0:00:06.00,0:00:07.25,Default,,0,0,0,,Bye\\Nnow\n";
+
+    fn fake(lines: Vec<String>) -> std::future::Ready<Result<Vec<String>, String>> {
+        std::future::ready(Ok(lines
+            .iter()
+            .map(|l| {
+                l.replace("Hello", "Merhaba")
+                    .replace("world", "dünya")
+                    .replace("Bye", "Hoşça kal")
+            })
+            .collect()))
+    }
+
+    #[test]
+    fn ass_translation_keeps_tags_and_timing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut doc = SubDoc::parse_str(ASS, Some("ass")).unwrap();
+        let before: Vec<(u64, u64)> = doc.cues.iter().map(|c| (c.start_ms, c.end_ms)).collect();
+        let (_tx, rx) = watch::channel(false);
+        rt.block_on(translate_doc_with(&mut doc, &[0, 2], "en", rx, fake))
+            .unwrap();
+        let after: Vec<(u64, u64)> = doc.cues.iter().map(|c| (c.start_ms, c.end_ms)).collect();
+        assert_eq!(before, after);
+        let out = doc.render();
+        assert!(out.contains("{\\an8\\pos(640,120)}"), "{out}");
+        assert!(
+            out.contains("Merhaba") && out.contains("dünya") && out.contains("Hoşça kal"),
+            "{out}"
+        );
+        assert!(
+            out.contains("{\\p1}m 0 0 l 10 10{\\p0}"),
+            "drawing kept verbatim: {out}"
+        );
+        assert!(out.contains("0:00:01.00,0:00:03.50"), "{out}");
+        assert!(out.contains("0:00:06.00,0:00:07.25"), "{out}");
+    }
+
+    #[test]
+    fn cancellation_stops_before_writing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut doc = SubDoc::parse_str(ASS, Some("ass")).unwrap();
+        let (tx, rx) = watch::channel(false);
+        tx.send(true).unwrap();
+        let r = rt.block_on(translate_doc_with(&mut doc, &[0, 2], "en", rx, fake));
+        assert_eq!(r, Err(String::new()));
+        assert!(!doc.render().contains("Merhaba"));
+    }
+
+    #[test]
+    fn batches_are_bounded() {
+        let long = "x".repeat(2000);
+        let t: Vec<(usize, &str)> = vec![(0, &long), (1, &long), (2, "a")];
+        assert_eq!(plan_batches(&t), vec![vec![0], vec![1, 2]]);
+        let many: Vec<(usize, &str)> = (0..90).map(|i| (i, "a")).collect();
+        assert_eq!(plan_batches(&many).len(), 3);
+    }
+
+    #[test]
+    fn edge_failures_open_the_circuit() {
+        assert_eq!(edge_trip_secs("HTTP 403"), 900);
+        assert_eq!(edge_trip_secs("HTTP 429"), 120);
+        assert_eq!(edge_trip_secs("edge parse: x"), 30);
+    }
+
+    #[test]
+    fn jwt_exp_is_parsed_from_base64url_payload() {
+        // payload: {"exp":1893456000} -> eyJleHAiOjE4OTM0NTYwMDB9
+        let fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE4OTM0NTYwMDB9.sig";
+        assert_eq!(jwt_exp(fake_jwt), Some(1_893_456_000));
+        assert_eq!(jwt_exp("not-a-jwt"), None);
+    }
+
+    #[test]
+    fn flexible_prefix_parsing_and_partial_recovery() {
+        assert_eq!(parse_numbered_prefix("[1] Merhaba"), Some((1, "Merhaba")));
+        assert_eq!(parse_numbered_prefix("(2) Dünya"), Some((2, "Dünya")));
+        assert_eq!(parse_numbered_prefix("3. Selam"), Some((3, "Selam")));
+        assert_eq!(parse_numbered_prefix("4) Hoşça kal"), Some((4, "Hoşça kal")));
+        assert_eq!(parse_numbered_prefix("1.5 saat"), None);
+        assert_eq!(parse_numbered_prefix("Merhaba"), None);
+
+        // Mixed formats + 1:1 unprefixed fallback when count matches
+        let mixed = vec![
+            "[1] Bir".to_string(),
+            "(2) İki".to_string(),
+            "3. Üç".to_string(),
+            "Dört".to_string(),
+        ];
+        assert_eq!(
+            resolve_translated_lines(&mixed, 4),
+            vec![
+                Some("Bir".into()),
+                Some("İki".into()),
+                Some("Üç".into()),
+                Some("Dört".into()),
+            ]
+        );
+
+        // Missing line: keeps valid line, leaves missing slot as None (original kept in translate_group)
+        let missing = vec!["1) Yalnız ilk".to_string()];
+        assert_eq!(
+            resolve_translated_lines(&missing, 2),
+            vec![Some("Yalnız ilk".into()), None]
+        );
+
+        // Single broken line inside translate_group does not discard the whole group
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut doc = SubDoc::parse_str(
+            "1\n00:00:01,000 --> 00:00:02,000\nAlpha line\nBeta line\n",
+            None,
+        )
+        .unwrap();
+        rt.block_on(translate_group(&mut doc, &[0], "flex-test", |_| async {
+            Ok(vec!["(1) Alfa satır".to_string(), "2. <b>bozuk</b>".to_string()])
+        }))
+        .unwrap();
+        let rendered = doc.render();
+        assert!(rendered.contains("Alfa satır"), "{rendered}");
+        assert!(rendered.contains("Beta line"), "broken line must keep original: {rendered}");
+    }
+
+    #[test]
+    fn edge_to_google_fallback_without_network() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let lines = vec!["Hello".to_string(), "World".to_string()];
+
+        // 1. Edge succeeds -> Google is never called
+        let (res, trip) = rt.block_on(translate_with_fallback(
+            &lines,
+            false,
+            || async { Ok(vec!["Merhaba".into(), "Dünya".into()]) },
+            || async { panic!("google must not be called when edge succeeds") },
+        ));
+        assert_eq!(res.unwrap(), vec!["Merhaba", "Dünya"]);
+        assert_eq!(trip, None);
+
+        // 2. Edge fails with 401 -> falls back to Google and trips circuit for 900s
+        let (res, trip) = rt.block_on(translate_with_fallback(
+            &lines,
+            false,
+            || async { Err("HTTP 401".into()) },
+            || async { Ok(vec!["Merhaba".into(), "Dünya".into()]) },
+        ));
+        assert_eq!(res.unwrap(), vec!["Merhaba", "Dünya"]);
+        assert_eq!(trip, Some(900));
+
+        // 3. Edge cooling down -> skips Edge, calls Google directly
+        let (res, trip) = rt.block_on(translate_with_fallback(
+            &lines,
+            true,
+            || async { panic!("edge must be skipped during cooldown") },
+            || async { Ok(vec!["Merhaba".into(), "Dünya".into()]) },
+        ));
+        assert_eq!(res.unwrap(), vec!["Merhaba", "Dünya"]);
+        assert_eq!(trip, None);
+
+        // 4. Both fail -> returns Google error + Edge trip duration
+        let (res, trip) = rt.block_on(translate_with_fallback(
+            &lines,
+            false,
+            || async { Err("HTTP 429".into()) },
+            || async { Err("google rate-limited".into()) },
+        ));
+        assert!(res.is_err());
+        assert_eq!(trip, Some(120));
+    }
+
+    #[test]
+    #[ignore = "live network test: Edge auth+translate and Google fallback"]
+    fn live_edge_auth_and_google_fallback_hello_world() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let input = vec!["Hello world".to_string()];
+
+        let edge_res = rt
+            .block_on(translate_batch_edge(&input, "tr"))
+            .expect("Edge translate (Bearer when auth issues one) must succeed");
+        assert_eq!(edge_res.len(), 1);
+        let edge_tr = edge_res[0].to_lowercase();
+        assert!(
+            edge_tr.contains("merhaba") || edge_tr.contains("dünya") || edge_tr.contains("selam"),
+            "unexpected Edge TR output: {edge_res:?}"
+        );
+
+        let budget = AtomicU64::new(4);
+        let google_res = rt
+            .block_on(translate_batch_google(&input, "tr", &budget))
+            .expect("Google fallback must succeed");
+        assert_eq!(google_res.len(), 1);
+        let google_tr = google_res[0].to_lowercase();
+        assert!(
+            google_tr.contains("merhaba")
+                || google_tr.contains("dünya")
+                || google_tr.contains("selam"),
+            "unexpected Google TR output: {google_res:?}"
+        );
+    }
+}

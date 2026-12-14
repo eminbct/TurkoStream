@@ -1,0 +1,1877 @@
+import { Theme } from "theme.slint";
+import { Ic, AppIcon } from "icons.slint";
+import { CrystalGroup, CtrlButton, MenuItem, MenuSep, MenuSurface, SidePanel, Stepper, VolumeControl, ColorPicker, RowHover, VScroll, UnderlineInput } from "widgets.slint";
+import { SeekBand, ChapterRow, TrackRow, PlaylistRow, SubSearchRow, InfoRow, ShortcutRow, PlayerState, Catalog } from "state.slint";
+import { ContextMenu } from "context-menu.slint";
+import { SubtitlePanel } from "subtitle-panel.slint";
+import { SettingsPanel } from "settings-panel.slint";
+import { Curves, CaptionArea, Presence, NoticePresence, ContentTransition, Ts, Ti, GlassState, TsIcon, Glass, IconBtn, Btn, Chip, SeasonBar, SeasonItem } from "ts.slint";
+import { Shell, AppShell, HeroSlide, MediaCard, CardRow, ProviderChip, EpisodeItem, PluginItem, PickItem, RepoItem, SourceItem, FormRow } from "shell.slint";
+export { Ts, GlassState, Shell, SeasonItem, HeroSlide, MediaCard, CardRow, ProviderChip, EpisodeItem, PluginItem, PickItem, RepoItem, SourceItem, FormRow }
+
+// Re-export the data structs the Rust bridge builds, so the generated
+// module keeps exposing them under the same names. (RatioRow/NamedLang are used
+// only inside the extracted panels, which import them from state.slint directly.)
+export { ChapterRow, TrackRow, PlaylistRow, SubSearchRow, InfoRow, ShortcutRow }
+import { VisionPanel, VisionState, MotionState } from "vision-panel.slint";
+export { VisionState, MotionState }
+
+component SourceBadge inherits Rectangle {
+    in property <string> label;
+    width: caption.preferred-width + Ts.space-3;
+    height: Ts.space-5;
+    border-radius: Ts.r-sm;
+    background: #ffffff18;
+    caption := Text {
+        text: root.label; color: #f2efeae6; font-size: 10.5px; font-weight: 600;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "TurkoStream";
+    no-frame: true;
+    background: transparent;
+    // Filled from Rust, because which family is right depends on the platform —
+    // see PlayerState.ui-font.
+    default-font-family: Ts.font;
+    preferred-width: 896px;
+    preferred-height: 504px;
+    min-width: 640px;
+    min-height: 360px;
+
+    // --- Aliases to the shared PlayerState global. The Rust bridge keeps
+    // its existing ui.set_*/get_* API via these aliases, while every Slint
+    // component (incl. the extracted panels) reads/writes PlayerState directly. ---
+    in-out property <string> ui-font <=> PlayerState.ui-font;
+    in-out property <[string]> sub-fonts <=> PlayerState.sub-fonts;
+    in-out property <bool> playing <=> PlayerState.playing;
+    in-out property <int> flash-seq <=> PlayerState.flash-seq;
+    in-out property <bool> flash-play <=> PlayerState.flash-play;
+    in-out property <image> thumb-img <=> PlayerState.thumb-img;
+    in-out property <bool> thumb-avail <=> PlayerState.thumb-avail;
+    in-out property <bool> thumb-ok <=> PlayerState.thumb-ok;
+    in-out property <int> thumb-h <=> PlayerState.thumb-h;
+    callback seek-hover(float);
+    in-out property <float> current-time <=> PlayerState.current-time;
+    in-out property <float> duration <=> PlayerState.duration;
+    in-out property <float> volume <=> PlayerState.volume;
+    in-out property <bool> muted <=> PlayerState.muted;
+    in-out property <float> speed <=> PlayerState.speed;
+    in-out property <bool> fullscreen <=> PlayerState.fullscreen;
+    in-out property <bool> host-maximized;
+    in-out property <bool> restored;
+    // HWND geometry belongs to Windows. Settle only the lightweight chrome.
+    chrome := ContentTransition {
+        key: (root.fullscreen ? "full" : root.host-maximized ? "max" : "normal") + (root.restored ? "-r" : "");
+        timing: Ts.d-window;
+    }
+    in-out property <bool> has-file <=> PlayerState.has-file;
+    in-out property <string> media-title <=> PlayerState.media-title;
+    in-out property <float> max-volume <=> PlayerState.max-volume;
+    in-out property <float> ab-a <=> PlayerState.ab-a;
+    in-out property <float> ab-b <=> PlayerState.ab-b;
+    in-out property <[SeekBand]> seek-bands <=> PlayerState.seek-bands;
+    in-out property <bool> ab-enabled <=> PlayerState.ab-enabled;
+    in-out property <[ChapterRow]> chapters <=> PlayerState.chapters;
+
+    // --- UI state ---
+    in-out property <bool> controls-visible <=> PlayerState.controls-visible;
+    in-out property <string> active-panel <=> PlayerState.active-panel;
+    in-out property <bool> url-show <=> PlayerState.url-show;
+    in-out property <string> url-text <=> PlayerState.url-text;
+    in-out property <string> toast <=> PlayerState.toast;
+    in-out property <string> mpv-error <=> PlayerState.mpv-error;
+    property <bool> show-remaining: true;
+    property <bool> cursor-needed: root.active-panel != "" || root.ctx-show || root.url-show
+        || root.cp-show || root.seeking || root.prep || root.mpv-error != ""
+        || Shell.autonext-show || Shell.sk-show || Shell.sk-undo || Shell.seek-offer != "";
+    property <bool> can-hide: root.has-file && root.playing && !root.closing && !root.cursor-needed;
+    out property <bool> cursor-hidden: root.can-hide && !root.controls-visible;
+    // True while a seek-bar drag is in progress (the bars must not vanish under it).
+    property <bool> seeking;
+    // Seek-bar hover tooltip geometry (window coordinates), set by the seek TouchArea.
+    property <bool> tip-on;
+    property <bool> seek-bubble-visible: root.has-file && root.tip-on && root.duration > 0 && root.bar-t > 0.001;
+    property <length> tip-ax;
+    property <length> tip-ay;
+    property <length> tip-w;
+    property <length> tip-mx;
+    // A single reversible pulse for transport commands. Repeated input extends
+    // the hold instead of jumping back to the first animation frame.
+    property <bool> flash-on;
+    property <int> flash-seconds;
+    callback flash-seek(int);
+    flash-seek(seconds) => {
+        root.flash-seconds = seconds;
+        root.flash-on = true;
+        flash-timer.restart();
+    }
+    changed flash-seq => {
+        root.flash-seconds = 0;
+        root.flash-on = true;
+        flash-timer.restart();
+    }
+    transport-flash := Presence { active: root.has-file && root.flash-on; timing: root.flash-on ? Ts.d-press : Ts.base; }
+    // True while the cursor is over a control bar. The auto-hide is driven by the
+    // background video TouchArea, which never sees moves over the bars' own
+    // buttons/seek/loop pills — so without this, hovering the controls would
+    // still let them time out and vanish. Set from each bar's wrapping TouchArea.
+    // Player chrome sits over video, so it stays smoked-dark in both themes.
+    property <color> p-glass: Ts.low-effects ? #17191d : #17191dcc;
+    property <color> p-fg: #f2efea;
+    property <color> p-fg2: #f6f8ffe0;
+    property <bool> top-hovered;
+    property <bool> bottom-hovered;
+    // Presence of the control bars, 0..1: they slide and fade rather than pop.
+    // Leaving takes the last Ts.d-bar-hide of the idle period; returning is quick.
+    property <float> bar-t: root.has-file && root.controls-visible ? 1 : 0;
+    animate bar-t { duration: root.controls-visible ? Ts.d-bar-show : Ts.d-bar-hide; easing: root.controls-visible ? Curves.ease-enter : Curves.ease-exit; }
+    // The player arriving after Play: 0..1 while the links are being fetched.
+    property <float> prep-t: Shell.p-prep ? 1 : 0;
+    animate prep-t { duration: Ts.d-player; easing: ease-out; }
+
+    // --- Context menu ---
+    in-out property <bool> ctx-show <=> PlayerState.ctx-show;
+    in-out property <length> ctx-x <=> PlayerState.ctx-x;
+    in-out property <length> ctx-y <=> PlayerState.ctx-y;
+    in-out property <string> ctx-page <=> PlayerState.ctx-page;
+    in-out property <string> current-aspect <=> PlayerState.current-aspect;
+    in-out property <bool> pinned <=> PlayerState.pinned;
+    in-out property <int> sleep-min <=> PlayerState.sleep-min;
+    in-out property <string> sleep-remaining <=> PlayerState.sleep-remaining;
+
+    // --- Panels ---
+    in-out property <[TrackRow]> panel-sub-tracks <=> PlayerState.panel-sub-tracks;
+    in-out property <[TrackRow]> panel-audio-tracks <=> PlayerState.panel-audio-tracks;
+    in-out property <bool> sub-active <=> PlayerState.sub-active;
+    in-out property <float> sub-delay <=> PlayerState.sub-delay;
+    in-out property <float> audio-delay <=> PlayerState.audio-delay;
+    in-out property <[PlaylistRow]> playlist-items <=> PlayerState.playlist-items;
+    in-out property <string> repeat-mode <=> PlayerState.repeat-mode;
+    in-out property <bool> shuffle <=> PlayerState.shuffle;
+    in-out property <[InfoRow]> info-rows <=> PlayerState.info-rows;
+    in-out property <string> sub-page <=> PlayerState.sub-page;
+
+    // Subtitle style
+    in-out property <string> sub-font <=> PlayerState.sub-font;
+    in-out property <int> sub-size <=> PlayerState.sub-size;
+    in-out property <bool> sub-bold <=> PlayerState.sub-bold;
+    in-out property <color> sub-color <=> PlayerState.sub-color;
+    in-out property <color> sub-border-color <=> PlayerState.sub-border-color;
+    in-out property <string> sub-color-hex <=> PlayerState.sub-color-hex;
+    in-out property <string> sub-border-color-hex <=> PlayerState.sub-border-color-hex;
+    in-out property <bool> cp-show <=> PlayerState.cp-show;
+    in-out property <string> cp-target <=> PlayerState.cp-target;
+    in-out property <float> cp-hue <=> PlayerState.cp-hue;
+    in-out property <float> cp-sat <=> PlayerState.cp-sat;
+    in-out property <float> cp-val <=> PlayerState.cp-val;
+    in-out property <int> sub-border-size <=> PlayerState.sub-border-size;
+    in-out property <int> sub-position <=> PlayerState.sub-position;
+    in-out property <int> sub-shadow <=> PlayerState.sub-shadow;
+
+    // OpenSubtitles search
+    in-out property <string> search-query <=> PlayerState.search-query;
+    in-out property <string> search-lang <=> PlayerState.search-lang;
+    in-out property <string> search-lang-name <=> PlayerState.search-lang-name;
+    in-out property <[SubSearchRow]> search-results <=> PlayerState.search-results;
+    in-out property <bool> searching <=> PlayerState.searching;
+    in-out property <int> downloading-index <=> PlayerState.downloading-index;
+    in-out property <bool> has-searched <=> PlayerState.has-searched;
+    in-out property <string> search-error <=> PlayerState.search-error;
+
+    // --- Settings ---
+    in-out property <string> settings-tab <=> PlayerState.settings-tab;
+    in-out property <string> settings-dialog <=> PlayerState.settings-dialog;
+    in-out property <string> rebinding-action <=> PlayerState.rebinding-action;
+    in-out property <string> ui-language <=> PlayerState.ui-language;
+    in-out property <string> ui-language-name <=> PlayerState.ui-language-name;
+    in-out property <string> pref-audio-name <=> PlayerState.pref-audio-name;
+    in-out property <string> pref-sub-name <=> PlayerState.pref-sub-name;
+    in-out property <string> sub-encoding-name <=> PlayerState.sub-encoding-name;
+    in-out property <float> def-volume <=> PlayerState.def-volume;
+    in-out property <float> def-speed <=> PlayerState.def-speed;
+    in-out property <string> pref-audio-lang <=> PlayerState.pref-audio-lang;
+    in-out property <string> pref-sub-lang <=> PlayerState.pref-sub-lang;
+    in-out property <bool> remember-position <=> PlayerState.remember-position;
+    in-out property <bool> auto-play <=> PlayerState.auto-play;
+    in-out property <bool> remember-selections <=> PlayerState.remember-selections;
+    in-out property <int> brightness <=> PlayerState.brightness;
+    in-out property <int> contrast <=> PlayerState.contrast;
+    in-out property <int> saturation <=> PlayerState.saturation;
+    in-out property <int> gamma <=> PlayerState.gamma;
+    in-out property <string> display-profile <=> PlayerState.display-profile;
+    in-out property <bool> hdr <=> PlayerState.hdr;
+    in-out property <float> vid-zoom <=> PlayerState.vid-zoom;
+    in-out property <bool> deinterlace <=> PlayerState.deinterlace;
+    in-out property <bool> volume-boost <=> PlayerState.volume-boost;
+    in-out property <bool> normalization <=> PlayerState.normalization;
+    in-out property <bool> eq-enabled <=> PlayerState.eq-enabled;
+    in-out property <[int]> eq-bands <=> PlayerState.eq-bands;
+    in-out property <string> sub-encoding <=> PlayerState.sub-encoding;
+    in-out property <int> hide-secs <=> PlayerState.hide-secs;
+    in-out property <bool> apply-embedded-styles <=> PlayerState.apply-embedded-styles;
+    in-out property <[ShortcutRow]> shortcuts <=> PlayerState.shortcuts;
+    in-out property <string> app-version <=> PlayerState.app-version;
+    in-out property <string> install-kind <=> PlayerState.install-kind;
+    in-out property <int> update-status <=> PlayerState.update-status;
+    in-out property <string> update-detail <=> PlayerState.update-detail;
+
+    // --- Intent callbacks (handled in Rust) ---
+    callback toggle-pause();
+    callback open-file();
+    callback open-url();
+    callback toggle-fullscreen();
+    callback seek-fraction(float, bool);  // (fraction, exact) — exact only on drag release
+    callback adjust-volume(float);
+    callback set-volume(float);
+    callback toggle-mute();
+    callback flash-volume-osd();
+    callback prev-file();
+    callback next-file();
+    callback pick-speed(float);
+    callback ab-set-a();
+    callback ab-set-b();
+    callback ab-clear();
+    callback request-context-menu(length, length);
+    callback win-minimize();
+    callback win-maximize();
+    callback win-close();
+    callback start-window-drag();
+    // One owner even while stationary. MouseCursor.none would also hide via winit.
+    callback set-os-cursor-hidden(bool);
+    // Cloak/uncloak the transparent overlay HWND on Windows while fullscreen
+    // playback has zero visible UI elements so DWM can promote mpv's D3D11
+    // swapchain to MPO / Independent Flip.
+    callback set-overlay-bypass(bool);
+    callback key(string, bool, bool, bool);
+    callback seek-relative(float);
+    callback submit-url(string);
+    // Context-menu actions
+    callback select-sub(int);
+    callback select-audio(int);
+    callback seek-chapter(int);
+    callback set-aspect(string);
+    callback screenshot();
+    callback ab-toggle();
+    callback set-always-on-top(bool);
+    callback open-info();
+    callback set-sleep(int);
+    callback cancel-sleep();
+    // Panel data + actions
+    callback panel-opened(string);
+    callback set-sub-delay(float);
+    callback set-audio-delay(float);
+    callback load-external-sub();
+    callback playlist-play(int);
+    callback playlist-remove(int);
+    callback playlist-add-files();
+    callback playlist-add-folder();
+    callback playlist-clear();
+    callback cycle-repeat();
+    callback toggle-shuffle();
+    callback apply-sub-style();
+    callback reset-sub-style();
+    callback pick-color(string);   // "text" | "border" → seeds + opens the in-app picker
+    callback apply-picked-color(string, color);   // (target, chosen colour) → persist + apply
+    callback reset-sub-color(string);   // "text" | "border" → back to the default colour
+    callback do-search();
+    callback download-sub(int);
+    callback sync-sub();
+    // Settings actions
+    callback set-ui-language(string);
+    callback set-def-volume(float);
+    callback set-def-speed(float);
+    callback set-pref-audio(string);
+    callback set-pref-sub(string);
+    callback toggle-remember-position();
+    callback toggle-auto-play();
+    callback toggle-remember-selections();
+    callback check-updates();
+    callback install-update();
+    callback relaunch-app();
+    callback open-release-page();
+    callback set-brightness(int);
+    callback set-contrast(int);
+    callback set-saturation(int);
+    callback set-gamma(int);
+    callback set-display-profile(string);
+    callback set-vid-zoom(float);
+    callback toggle-deinterlace();
+    callback reset-video();
+    callback toggle-volume-boost();
+    callback toggle-normalization();
+    callback toggle-eq();
+    callback set-eq(int, int);
+    callback set-eq-preset(string);
+    callback reset-eq();
+    callback set-sub-encoding(string);
+    callback set-hide-secs(int);
+    callback toggle-embedded-styles();
+    callback rebind-key(string, bool, bool, bool);
+    callback reset-shortcuts();
+    callback restore-defaults();
+
+    pure function keyname(t: string) -> string {
+        t == Key.RightArrow ? "ArrowRight"
+        : t == Key.LeftArrow ? "ArrowLeft"
+        : t == Key.UpArrow ? "ArrowUp"
+        : t == Key.DownArrow ? "ArrowDown"
+        : t == Key.Space ? "Space"
+        : t == Key.Escape ? "Escape"
+        : t == Key.Return ? "Enter"
+        : t == Key.F11 ? "F11"
+        : t
+    }
+
+    // Where the last scrub seek landed, or -1 when the drag ended. A pointer
+    // held still on the bar keeps emitting move events, and each one used to
+    // become its own seek: three identical `absolute+keyframes` commands inside
+    // one millisecond, each making mpv drop its buffers and decode again. On a
+    // 4K HEVC file that is the stutter you feel while dragging.
+    property <float> last-scrub-frac: -1;
+
+    // Move the playhead + seek. `frac` is computed once by the caller; `exact`
+    // is false while scrubbing (fast keyframe seek) and true on release.
+    //
+    // Only the scrub seeks are filtered. The exact seek on release always goes
+    // through: clicking the same spot twice is how a viewer jumps back to it,
+    // and dropping the second click because it repeats the first would break
+    // that.
+    function seek-to(frac: float, exact: bool) {
+        if (root.duration > 0 && (exact || frac != root.last-scrub-frac)) {
+            root.last-scrub-frac = exact ? -1 : frac;
+            root.current-time = frac * root.duration;
+            root.seek-fraction(frac, exact);
+        }
+    }
+    // Logical selection changes immediately. Each retiring surface owns its
+    // last frame, even when switching directly between two panels.
+    speed-motion := Presence { active: root.active-panel == "speed"; }
+    vision-motion := Presence { active: root.active-panel == "vision"; }
+    audio-motion := Presence { active: root.active-panel == "audio"; }
+    playlist-motion := Presence { active: root.active-panel == "playlist"; }
+    info-motion := Presence { active: root.active-panel == "info"; }
+    sub-motion := Presence { active: root.active-panel == "sub"; }
+    settings-motion := Presence { active: root.active-panel == "settings"; }
+    episodes-motion := Presence { active: root.active-panel == "episodes"; }
+    sources-motion := Presence { active: root.active-panel == "sources"; }
+    function close-panels() { root.active-panel = ""; }
+    function toggle-panel(p: string) {
+        root.active-panel = root.active-panel == p ? "" : p;
+        if (root.active-panel != "") {
+            if (p == "sub") { root.sub-page = "main"; }
+            root.panel-opened(p);
+        }
+    }
+
+    // Auto-hide the controls + cursor after idle while playing in fullscreen.
+    //
+    // Entering, the bars go at once. They were up — the button that got here is
+    // on one of them — and leaving them to the idle timer held a seek bar
+    // across the screen for half a second after the video had already taken it.
+    changed fullscreen => {
+        root.controls-visible = !self.fullscreen || !root.playing || !root.has-file;
+    }
+    // Shell ⇄ player: the shell owns the keyboard while nothing plays.
+    changed has-file => {
+        if (self.has-file) {
+            root.controls-visible = !root.fullscreen;
+            keyfocus.focus();
+        } else {
+            root.controls-visible = true;
+            root.active-panel = "";
+            shell.grab();
+        }
+    }
+    in-out property <bool> closing;
+    out property <duration> exit-duration: Ts.effects-off ? 0ms : 120ms;
+    in-out property <bool> entering: true;
+    init => { shell.grab(); }
+    // The prep overlay took the keyboard; when it goes without a file playing
+    // (cancelled, links failed) the shell takes it back. Left alone, focus fell
+    // to the root's forward-focus, the player's scope, and typing on the home
+    // screen ran player shortcuts.
+    property <bool> prep: Shell.p-prep;
+    changed prep => {
+        if (!self.prep && !root.has-file) { shell.grab(); }
+    }
+    // Mirror the cursor-hidden state to the OS so the arrow actually vanishes
+    // while the mouse is idle (the reactive `mouse-cursor` binding alone only
+    // takes effect on the next pointer event).
+    changed cursor-hidden => { root.set-os-cursor-hidden(self.cursor-hidden); }
+    // One timer for the whole idle period (3/4/5 s by setting, never when 0),
+    // restarted by pointer movement — nothing ticks in between. It only runs
+    // while playing and something is still on screen, so a paused player (bars
+    // stay up) or an already-hidden one costs nothing.
+    hide-timer := Timer {
+        // The bars need d-bar-hide to leave, so the idle period is spent by the
+        // time they are gone: hide-secs in total, not hide-secs plus the slide.
+        interval: max(max(root.hide-secs, 1) * 1s - Ts.d-bar-hide, 500ms);
+        running: root.can-hide && root.hide-secs > 0 && root.controls-visible;
+        triggered => {
+            // A queued tick can outlive the player that armed it.
+            if (!root.can-hide || root.hide-secs <= 0) { return; }
+            if (root.top-hovered || root.bottom-hovered) {
+                self.restart();
+            } else {
+                root.controls-visible = false;
+            }
+        }
+    }
+    // Pausing (by any route) brings the bars back and keeps them.
+    changed playing => {
+        if (!self.playing && self.has-file) { root.controls-visible = true; }
+    }
+
+    // Auto-dismiss the transient toast after a few seconds (also cleared on tap).
+    changed toast => { if (root.toast != "") { toast-timer.restart(); } }
+    toast-timer := Timer {
+        interval: 4s;
+        running: root.toast != "";
+        triggered => { root.toast = ""; }
+    }
+
+    // Volume OSD: briefly show the current level on the video when the USER
+    // changes it, so the tweak is visible even with the controls hidden in
+    // fullscreen. Fired from the bridge's volume paths — not `changed volume`
+    // — so mpv's own volume echoes on load don't pop the OSD. Mirrors the
+    // countdown pattern: each change resets it, so holding a key
+    // keeps it on screen.
+    property <int> vol-osd-ticks: 100;
+    property <bool> vol-osd-show: root.has-file && root.vol-osd-ticks < 8;
+    flash-volume-osd => { root.vol-osd-ticks = 0; }
+    vol-osd-timer := Timer {
+        interval: 150ms;
+        running: root.vol-osd-ticks < 8;
+        triggered => { root.vol-osd-ticks += 1; }
+    }
+
+    error-motion := NoticePresence { message: root.mpv-error; }
+
+    // True during fullscreen playback once every Slint UI surface (bars,
+    // fade animations, OSD, toasts, panels, menus, SmartSkip/AutoNext cards)
+    // is completely gone. Subtitles are rendered by libmpv on the host window
+    // and remain unaffected when the overlay HWND is cloaked for DirectFlip.
+    out property <bool> overlay-idle:
+        root.fullscreen
+        && !root.closing
+        && root.has-file
+        && root.playing
+        && root.cursor-hidden
+        && root.bar-t <= 0.001
+        && root.prep-t <= 0.001
+        && root.active-panel == ""
+        && !speed-motion.mounted
+        && !vision-motion.mounted
+        && !audio-motion.mounted
+        && !playlist-motion.mounted
+        && !info-motion.mounted
+        && !sub-motion.mounted
+        && !settings-motion.mounted
+        && !episodes-motion.mounted
+        && !sources-motion.mounted
+        && !root.seeking
+        && !tip-motion.mounted
+        && !Shell.p-prep
+        && !ctx-motion.mounted
+        && !url-motion.mounted
+        && !cp-motion.mounted
+        && !transport-flash.mounted
+        && !volume-motion.mounted
+        && !toast-motion.mounted
+        && !error-motion.mounted
+        && !stream-loading.mounted
+        && !Shell.p-loading
+        && !skip-motion.mounted
+        && !undo-motion.mounted
+        && !next-card-motion.mounted
+        && !offer-motion.mounted;
+    changed overlay-idle => { root.set-overlay-bypass(self.overlay-idle); }
+
+    // Called from Win32 host_proc when mouse/click/wheel arrives while the
+    // fullscreen overlay HWND is cloaked for DirectFlip/MPO.
+    public function wake-overlay(kind: int, x: length, y: length) {
+        if (kind == 4 || kind == 5) {
+            root.adjust-volume(kind == 4 ? 5 : -5);
+            return;
+        }
+        root.controls-visible = true;
+        if (root.can-hide && root.hide-secs > 0) { hide-timer.restart(); }
+        if (kind == 1 || kind == 2) {
+            root.toggle-pause();
+        } else if (kind == 3) {
+            root.request-context-menu(x, y);
+        }
+    }
+
+    forward-focus: keyfocus;
+    keyfocus := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Tab && root.active-panel != "") { return reject; }
+            if (root.rebinding-action != "") {
+                // Capturing a new shortcut.
+                if (e.text == Key.Escape) {
+                    root.rebinding-action = "";
+                } else if (e.text != Key.Control && e.text != Key.Shift && e.text != Key.Alt) {
+                    root.rebind-key(root.keyname(e.text), e.modifiers.control, e.modifiers.shift, e.modifiers.alt);
+                    root.rebinding-action = "";
+                }
+            } else if (e.text == Key.Escape && root.ctx-show) {
+                root.ctx-show = false;
+            } else if (e.text == Key.Escape && root.active-panel != "") {
+                root.close-panels();
+            } else if (e.text == Key.Escape && root.url-show) {
+                root.url-show = false;
+            } else if (e.text == Key.Escape && root.fullscreen) {
+                root.toggle-fullscreen();
+            } else if (!root.has-file) {
+                // Player shortcuts belong to playback; the shell owns the keys.
+                shell.grab();
+            } else {
+                root.key(root.keyname(e.text), e.modifiers.control, e.modifiers.shift, e.modifiers.alt);
+            }
+            accept
+        }
+    }
+
+    // Video surface + whole-window input.
+    Rectangle {
+        background: root.has-file ? transparent : #000000;
+        area := TouchArea {
+            enabled: root.has-file;
+            // Video clicks never change window state.
+            property <bool> click-dismissed;
+            clicked => {
+                if (!self.click-dismissed) { root.toggle-pause(); }
+            }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.move) {
+                    root.controls-visible = true;
+                    if (root.can-hide && root.hide-secs > 0) { hide-timer.restart(); }
+                } else if (e.kind == PointerEventKind.down) {
+                    if (e.button == PointerEventButton.right) {
+                        root.request-context-menu(self.mouse-x, self.mouse-y);
+                    } else if (e.button == PointerEventButton.left) {
+                        self.click-dismissed = root.active-panel != "" || root.ctx-show;
+                        root.close-panels();
+                    }
+                }
+            }
+            scroll-event(e) => { root.adjust-volume(e.delta-y > 0 ? 5 : -5); accept }
+        }
+
+        if root.has-file && transport-flash.mounted: Rectangle {
+            width: 84px; height: 84px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: self.height / 2;
+            background: #000000a6;
+            opacity: transport-flash.progress;
+            transform-scale: Ts.reduce-motion ? 1 : 0.92 + 0.08 * transport-flash.progress;
+            if root.flash-seconds == 0: TsIcon {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                d: root.flash-play ? Ti.play : Ti.pause;
+                size: 40px; color: #ffffff; filled: true;
+            }
+            if root.flash-seconds != 0: Text {
+                text: (root.flash-seconds > 0 ? "+" : "") + root.flash-seconds + " sn";
+                color: white; font-size: 18px; font-weight: 700;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+        flash-timer := Timer {
+            interval: Ts.reduce-motion ? 450ms : 270ms;
+            running: root.flash-on;
+            triggered => { root.flash-on = false; }
+        }
+
+        // Playback is dead: say so where the user is already looking, and keep
+        // saying it. Nothing here is built while `mpv-error` is empty — an `if`
+        // with a false condition instantiates none of its children — so the
+        // working case pays one comparison against an empty string, once.
+        if root.has-file && error-motion.mounted: VerticalLayout {
+            opacity: error-motion.progress;
+            alignment: center;
+            spacing: 10px;
+            HorizontalLayout { alignment: center; AppIcon { data: Ic.info; size: 44px; color: #ffffff59; } }
+            HorizontalLayout { alignment: center; Text { text: @tr("Video playback is unavailable"); color: #ffffffcc; font-size: 14px; } }
+            HorizontalLayout {
+                alignment: center;
+                // Bounded rather than free-running: the detail carries one
+                // install command per line, and lines that span a maximised
+                // window are read as a wall rather than as steps.
+                Text {
+                    text: error-motion.label;
+                    color: #ffffff8c;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                    width: min(root.width - 64px, 460px);
+                }
+            }
+        }
+    }
+
+    stream-loading := Presence { active: root.has-file && Shell.p-loading && root.mpv-error == ""; timing: Ts.d-hover; }
+    if root.has-file && stream-loading.mounted && root.mpv-error == "": HorizontalLayout {
+        opacity: stream-loading.progress;
+        x: 0; y: (root.height - 40px) / 2; width: 100%; height: 40px;
+        alignment: center;
+        Rectangle {
+            background: #1b1d21e6;
+            border-radius: 20px;
+            border-width: 1px;
+            border-color: #ffffff1f;
+            HorizontalLayout {
+                padding-left: 20px; padding-right: 20px;
+                Text { text: "Video açılıyor…"; color: #ffffffe6; font-size: 13px; vertical-alignment: center; }
+            }
+        }
+    }
+
+    // --- Application shell (home, search, details, library, plugins, settings).
+    // Hidden, not destroyed, while a video plays: pages keep their state and a
+    // hidden subtree is neither drawn nor hit-tested.
+    shell := AppShell {
+        visible: !root.has-file;
+        transform-scale: root.entering && !Ts.effects-off ? 0.975 : 1;
+        animate transform-scale { duration: Ts.d-window-in; easing: Curves.ease-enter; }
+        maximized: root.host-maximized;
+        chrome-arrival: chrome.progress;
+        fullscreen: root.fullscreen;
+        win(a) => {
+            if (a == "min") { root.win-minimize(); }
+            else if (a == "max") { root.win-maximize(); }
+            else if (a == "fullscreen") { root.toggle-fullscreen(); }
+            else if (a == "close") { root.win-close(); }
+            else if (a == "drag") { root.start-window-drag(); }
+        }
+        key(t, c, s, a) => { root.key(root.keyname(t), c, s, a); }
+        player-setting(k) => {
+            if (k == "auto-play") { root.toggle-auto-play(); }
+            else if (k == "remember-position") { root.toggle-remember-position(); }
+            else if (k == "volume-boost") { root.toggle-volume-boost(); }
+            else if (k == "normalization") { root.toggle-normalization(); }
+            else if (k == "embedded-styles") { root.toggle-embedded-styles(); }
+            else if (k == "deinterlace") { root.toggle-deinterlace(); }
+            else if (k == "pref-sub:tr") { root.set-pref-sub("tr"); }
+            else if (k == "pref-sub:") { root.set-pref-sub(""); }
+            else if (k == "open:video") { root.settings-tab = "video"; root.active-panel = "settings"; root.panel-opened("settings"); }
+            else if (k == "open:audio") { root.settings-tab = "audio"; root.active-panel = "settings"; root.panel-opened("settings"); }
+            else if (k == "open:subtitles") { root.settings-tab = "subtitles"; root.active-panel = "settings"; root.panel-opened("settings"); }
+        }
+    }
+
+    // --- Play was pressed: the player comes in at once while the links load.
+    // Network and mpv preparation run in parallel with this; it leaves the
+    // moment the stream is handed over (or the fetch fails or is cancelled).
+    if root.prep-t > 0.001: Rectangle {
+        background: #060607;
+        opacity: root.prep-t;
+        TouchArea {}
+        prep-fs := FocusScope {
+            key-pressed(e) => {
+                if (e.text == Key.Escape) { Shell.cancel-prep(); return accept; }
+                return reject;
+            }
+        }
+        init => { prep-fs.focus(); }
+        VerticalLayout {
+            alignment: center;
+            spacing: 8px;
+            y: (1 - root.prep-t) * 12px;
+            Text { text: Shell.p-title; color: #f2efea; font-size: 20px; font-weight: 800; horizontal-alignment: center; overflow: elide; }
+            if Shell.p-sub != "": Text { text: Shell.p-sub; color: #f2efeab3; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
+            Text { text: "Bağlantılar alınıyor…"; color: #f2efea70; font-size: 12px; horizontal-alignment: center; }
+            HorizontalLayout {
+                alignment: center;
+                padding-top: 14px;
+                TouchArea {
+                    width: 92px; height: 34px; mouse-cursor: pointer;
+                    clicked => { Shell.cancel-prep(); }
+                    Rectangle { border-radius: 17px; background: parent.has-hover ? #ffffff26 : #ffffff14; Text { text: "Vazgeç"; color: #f2efea; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } }
+                }
+            }
+        }
+    }
+
+    // mpv could not start: say so over the shell too, since nothing will play.
+    if !root.has-file && error-motion.mounted: Glass {
+        opacity: error-motion.progress;
+        x: (root.width - self.width) / 2 + 120px;
+        y: root.height - self.height - 24px;
+        width: min(560px, root.width - 300px);
+        height: mperr.preferred-height + 24px;
+        fill: Ts.glass-strong;
+        mperr := VerticalLayout {
+            padding: 12px;
+            padding-left: 16px;
+            spacing: 4px;
+            Text { text: "Video oynatma kullanılamıyor"; color: Ts.danger; font-size: 13px; font-weight: 700; }
+            Text { text: error-motion.label; color: Ts.text-2; font-size: 12px; wrap: word-wrap; }
+        }
+    }
+
+    // Eight equal intervals of 1 - smoothstep(t). These are vector fills
+    // in the overlay HWND. They never sample the video underneath.
+    if root.has-file && root.bar-t > 0.001: Rectangle {
+        x: 0; y: 0; width: root.width; height: min(204px, root.height * 0.38);
+        background: Theme.top-shade;
+        opacity: root.bar-t;
+    }
+    if root.has-file && root.bar-t > 0.001: Rectangle {
+        x: 0; y: root.height - self.height; width: root.width;
+        height: min(root.height * 0.55, root.ab-enabled ? 334px : 282px);
+        background: Theme.bottom-shade;
+        opacity: root.bar-t;
+    }
+
+    // --- Top bar: back to the app, what is playing, window buttons ---
+    if root.has-file && root.bar-t > 0.001: Rectangle {
+        y: -(1 - root.bar-t) * 14px - (1 - chrome.progress) * 8px;
+        opacity: root.bar-t;
+        height: 84px;
+        CaptionArea {
+            fullscreen: root.fullscreen;
+            drag => { root.start-window-drag(); }
+            maximize => { root.win-maximize(); }
+            changed has-hover => { root.top-hovered = self.has-hover; }
+            HorizontalLayout {
+                padding-left: Theme.chrome-inset;
+                padding-right: 10px;
+                padding-top: Ts.space-5;
+                padding-bottom: Ts.space-5;
+                spacing: Ts.space-4;
+                CrystalGroup {
+                    width: 44px;
+                    IconBtn { size: 44px; icon: Ti.back; color: root.p-fg; clicked => { Shell.player-back(); } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    spacing: Ts.space-1;
+                    Text {
+                        text: Shell.p-catalog && Shell.p-title != "" ? Shell.p-title : (root.media-title == "" ? "TurkoStream" : root.media-title);
+                        color: root.p-fg;
+                        font-family: Ts.display-font; font-size: root.width >= 900px ? 19px : Ts.type-body;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    if Shell.p-catalog && (Shell.p-sub != "" || Shell.p-src-quality != "" || Shell.p-src-audio != ""): HorizontalLayout {
+                        spacing: 6px;
+                        if Shell.p-sub != "": Text { text: Shell.p-sub; color: root.p-fg2; font-size: Ts.type-secondary; font-weight: 500; overflow: elide; vertical-alignment: center; horizontal-stretch: 0; }
+                        // Source · quality · audio, as small frosted tags.
+                        for tag in [Shell.p-src-quality, Shell.p-src-audio]: Rectangle {
+                            visible: tag != "";
+                            width: tag == "" ? 0px : min(tagt.preferred-width + 16px, root.width * 0.12);
+                            height: 20px;
+                            border-radius: 6px;
+                            background: #ffffff14;
+                            border-width: 1px;
+                            border-color: #ffffff1f;
+                            tagt := Text { text: tag; width: parent.width - 6px; overflow: elide; color: root.p-fg2; font-size: 10.5px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    CrystalGroup {
+                        width: 150px; height: 40px;
+                        HorizontalLayout {
+                        padding: 4px; spacing: 2px; alignment: center;
+                        IconBtn { size: 32px; icon-size: 17px; round: false; icon: Ti.list; color: root.p-fg2; clicked => { root.request-context-menu(root.width - 260px, 48px); } }
+                        IconBtn { size: 32px; icon-size: 16px; round: false; icon: Ti.win-min; color: root.p-fg2; clicked => { root.win-minimize(); } }
+                        IconBtn {
+                            size: 32px; icon-size: 15px; round: false;
+                            icon: root.fullscreen ? Ti.exit-fullscreen : (root.host-maximized ? Ti.win-restore : Ti.win-max);
+                            color: root.p-fg2;
+                            clicked => { if (root.fullscreen) { root.toggle-fullscreen(); } else { root.win-maximize(); } }
+                        }
+                        IconBtn { size: 32px; icon-size: 16px; round: false; danger: true; icon: Ti.close; color: root.p-fg2; clicked => { root.win-close(); } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    property <length> panel-gap: Theme.panel-gap;
+    in-out property <string> sub-note <=> PlayerState.sub-note;
+    callback caption-layout();
+    out property <int> caption-limit: root.has-file && root.controls-visible
+        ? max(40, floor(100 - 100 * (Theme.panel-gap + (root.ab-enabled ? 40px : 0px)) / max(1px, root.height))) : 100;
+    changed caption-limit => { root.caption-layout(); }
+    property <bool> source-details;
+    property <bool> fusion-expanded;
+    changed active-panel => {
+        root.fusion-expanded = false;
+        root.source-details = false;
+        VisionState.advanced = false;
+        if (root.has-file && root.active-panel == "" && !root.ctx-show) { keyfocus.focus(); }
+    }
+    changed ctx-show => {
+        if (root.has-file && !root.ctx-show && root.active-panel == "") { keyfocus.focus(); }
+    }
+
+    // A transparent control layer above the bottom shade.
+    if root.has-file && root.bar-t > 0.001: dock-rect := Rectangle {
+        x: root.width < 780px ? Ts.space-3 : Theme.chrome-inset;
+        width: parent.width - 2 * self.x;
+        y: parent.height - self.height - Ts.space-5 + (1 - root.bar-t) * Ts.space-4 + (1 - chrome.progress) * 8px;
+        opacity: root.bar-t;
+        height: dockbox.preferred-height;
+        TouchArea {
+            changed has-hover => { root.bottom-hovered = self.has-hover; }
+            dockbox := VerticalLayout {
+            spacing: Ts.space-2;
+
+            // A-B loop bar
+            if root.ab-enabled: HorizontalLayout {
+                spacing: 6px;
+                height: 32px;
+                Rectangle {
+                    width: 64px;
+                    border-radius: Theme.radius-sm;
+                    background: root.ab-a >= 0 ? Theme.accent : #ffffff26;
+                    TouchArea { clicked => { root.ab-set-a(); } }
+                    Text {
+                        text: root.ab-a >= 0 ? "A \{Catalog.fmt-time(root.ab-a)}" : "A";
+                        color: root.ab-a >= 0 ? black : white;
+                        font-size: 12px; font-weight: 600;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                }
+                Rectangle {
+                    width: 64px;
+                    border-radius: Theme.radius-sm;
+                    background: root.ab-b >= 0 ? Theme.accent : #ffffff26;
+                    opacity: root.ab-a >= 0 ? 1.0 : 0.3;
+                    TouchArea { clicked => { if (root.ab-a >= 0) { root.ab-set-b(); } } }
+                    Text {
+                        text: root.ab-b >= 0 ? "B \{Catalog.fmt-time(root.ab-b)}" : "B";
+                        color: root.ab-b >= 0 ? black : white;
+                        font-size: 12px; font-weight: 600;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                }
+                CtrlButton { icon: Ic.close-x; icon-size: 16px; width: 32px; height: 32px; clicked => { root.ab-clear(); } }
+                Rectangle {}
+            }
+
+            // Seek row: elapsed · bar · total/remaining
+            HorizontalLayout {
+                spacing: 12px;
+                height: 26px;
+                Text {
+                    text: Catalog.fmt-time(root.current-time);
+                    color: root.p-fg2; font-size: Ts.type-secondary; font-weight: 600;
+                    vertical-alignment: center;
+                    min-width: 44px;
+                }
+                seekbox := Rectangle {
+                    horizontal-stretch: 1;
+                    // GL lens up: it draws the track and fill itself (refracted), so
+                    // ours steps aside instead of showing a second, offset copy.
+                    property <bool> lens: GlassState.gl-ready && !Ts.low-effects && (seek.pressed || GlassState.slider-press > 0.02);
+                    // Played part follows the pointer while dragging, not the last seek.
+                    property <float> played: seek.pressed && seek.width > 0 ? clamp(seek.mouse-x / seek.width, 0, 1) : (root.duration > 0 ? clamp(root.current-time / root.duration, 0, 1) : 0);
+                    seek := TouchArea {
+                        mouse-cursor: pointer;
+                        // Geometry for the hover tooltip, which is a top-level sibling of
+                        // the dock (the dock's opacity/shadow layer must not clip it).
+                        changed mouse-x => {
+                            root.tip-ax = self.absolute-position.x;
+                            root.tip-ay = self.absolute-position.y;
+                            root.tip-w = self.width;
+                            root.tip-mx = self.mouse-x;
+                        }
+                        changed pressed => {
+                            root.seeking = self.pressed;
+                            if (GlassState.gl-ready && !Ts.low-effects) {
+                                GlassState.slider-input(
+                                    root.duration > 0 ? clamp(self.mouse-x / max(self.width, 1px), 0, 1) : 0,
+                                    self.pressed,
+                                    self.width / 1px
+                                );
+                            }
+                        }
+                        changed has-hover => {
+                            root.tip-on = self.has-hover;
+                            root.tip-ax = self.absolute-position.x;
+                            root.tip-ay = self.absolute-position.y;
+                            root.tip-w = self.width;
+                            root.tip-mx = self.mouse-x;
+                            if (!self.has-hover) { root.seek-hover(-1); }
+                        }
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.move) { root.seek-hover(clamp(self.mouse-x / self.width, 0, 1)); }
+                            if (e.kind == PointerEventKind.move && self.pressed) {
+                                root.seek-to(clamp(self.mouse-x / self.width, 0, 1), false);
+                                if (GlassState.gl-ready && !Ts.low-effects) {
+                                    GlassState.slider-input(clamp(self.mouse-x / max(self.width, 1px), 0, 1), true, self.width / 1px);
+                                }
+                            } else if (e.kind == PointerEventKind.up) {
+                                root.seek-to(clamp(self.mouse-x / self.width, 0, 1), true);
+                                if (GlassState.gl-ready && !Ts.low-effects) {
+                                    GlassState.slider-input(clamp(self.mouse-x / max(self.width, 1px), 0, 1), false, self.width / 1px);
+                                }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        height: seek.has-hover || seek.pressed ? 7px : 3px;
+                        background: seekbox.lens ? transparent : #ffffff45;
+                        border-radius: self.height / 2;
+                        animate height { duration: Ts.d-hover; easing: Curves.ease-enter; }
+                        Rectangle {
+                            x: 0;
+                            width: clamp(seek.mouse-x, 0px, parent.width);
+                            background: #ffffff2e;
+                            border-radius: parent.height / 2;
+                            visible: seek.has-hover && !seekbox.lens;
+                        }
+                        // Buffer-only server: only the loaded parts can be reached.
+                        for b in root.seek-bands: Rectangle {
+                            visible: root.duration > 0;
+                            x: parent.width * clamp(b.lo / root.duration, 0, 1);
+                            width: parent.width * clamp((b.hi - b.lo) / root.duration, 0, 1);
+                            background: #ffffff59;
+                            border-radius: parent.height / 2;
+                        }
+                        if !seekbox.lens: Rectangle {
+                            x: 0;
+                            width: parent.width * seekbox.played;
+                            background: @linear-gradient(90deg, Theme.accent.darker(0.15) 0%, Theme.accent 100%);
+                            border-radius: parent.height / 2;
+                        }
+                        if root.ab-a >= 0 && root.duration > 0: Rectangle {
+                            x: parent.width * (root.ab-a / root.duration);
+                            width: parent.width * ((root.ab-b >= 0 ? root.ab-b / root.duration : 1) - root.ab-a / root.duration);
+                            background: #ffffff40;
+                        }
+                        for ch in root.chapters: Rectangle {
+                            x: parent.width * (root.duration > 0 ? ch.time / root.duration : 0);
+                            width: 2px;
+                            background: #00000080;
+                        }
+                    }
+                    // While dragging the seek bar, morph the thumb into the real GLSL
+                    // refractive Liquid Glass lens (`RangeSlider.tsx` physics & shader).
+                    if seekbox.lens: Image {
+                        x: -10px;
+                        y: (parent.height - 54px) / 2;
+                        width: parent.width + 20px;
+                        height: 54px;
+                        source: GlassState.slider-tex;
+                        image-fit: fill;
+                    }
+                    if !seekbox.lens: Rectangle {
+                        width: seek.has-hover || seek.pressed ? 14px : 10px;
+                        height: self.width;
+                        border-radius: self.width / 2;
+                        background: #f2efea;
+                        // Soft glow so the head reads on bright frames without a hard ring.
+                        drop-shadow-blur: Ts.low-effects ? 0px : (seek.has-hover ? 10px : 6px);
+                        drop-shadow-color: Ts.low-effects ? transparent : Theme.accent.with-alpha(0.55);
+                        x: (parent.width - self.width) * seekbox.played;
+                        y: (parent.height - self.height) / 2;
+                        animate width, drop-shadow-blur { duration: Ts.d-hover; easing: Curves.ease-enter; }
+                    }
+                }
+                TouchArea {
+                    width: max(44px, tt-total.preferred-width);
+                    clicked => { root.show-remaining = !root.show-remaining; }
+                    tt-total := Text {
+                        text: (root.show-remaining && root.duration > 0) ? "-\{Catalog.fmt-time(root.duration - root.current-time)}" : Catalog.fmt-time(root.duration);
+                        color: root.p-fg2; font-size: Ts.type-secondary; font-weight: 600;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Keep transport optically centred until the utility group needs room.
+            controls := Rectangle {
+                height: 54px;
+                property <length> unit: root.width < 790px ? 32px : root.width < 1000px ? 36px : 40px;
+                property <length> gap: root.width < 790px ? 0px : 4px;
+                CrystalGroup {
+                    x: 0; y: 3px; height: 48px; width: volume-control.width + 12px;
+                    volume-control := VolumeControl {
+                        x: 6px; y: 6px;
+                        expanded: root.width < 790px ? 92px : 128px;
+                        volume: root.volume;
+                        maximum: root.max-volume;
+                        muted: root.muted;
+                        icon-on: Ic.volume-on;
+                        icon-off: Ic.volume-off;
+                        toggle-mute => { root.toggle-mute(); }
+                        set-volume(v) => { root.set-volume(v); }
+                    }
+                }
+                transport := CrystalGroup {
+                    width: controls.unit * 4 + 60px + controls.gap * 4;
+                    x: min((parent.width - self.width) / 2, utilities.x - self.width - 8px);
+                    height: 54px;
+                    HorizontalLayout {
+                        alignment: center; spacing: controls.gap;
+                        VerticalLayout { alignment: center;
+                            IconBtn { size: controls.unit; icon-size: 20px; icon: Ti.prev; color: root.p-fg;
+                                enabled: !Shell.p-catalog || Shell.p-has-prev;
+                                clicked => { if (Shell.p-catalog) { Shell.prev-episode(); } else { root.prev-file(); } }
+                            }
+                        }
+                        VerticalLayout { alignment: center;
+                            IconBtn { size: controls.unit; icon-size: 22px; accessible-label: "10 saniye geri"; icon: Ti.back10; color: root.p-fg; clicked => { root.seek-relative(-10); } }
+                        }
+                        VerticalLayout { alignment: center;
+                            Rectangle {
+                                width: 46px; height: 46px; border-radius: 23px;
+                                background: @linear-gradient(160deg, white, #dce3ec);
+                                playback := ContentTransition { key: root.playing ? "play" : "pause"; timing: Ts.base; }
+                                IconBtn {
+                                    size: 46px; icon-size: 24px; filled: true; color: Theme.on-accent;
+                                    transform-scale: 0.8 + 0.2 * playback.progress;
+                                    accessible-label: root.playing ? "Duraklat" : "Oynat";
+                                    icon: root.playing ? Ti.pause : Ti.play;
+                                    clicked => { root.toggle-pause(); }
+                                }
+                            }
+                        }
+                        VerticalLayout { alignment: center;
+                            IconBtn { size: controls.unit; icon-size: 22px; accessible-label: "10 saniye ileri"; icon: Ti.fwd10; color: root.p-fg; clicked => { root.seek-relative(10); } }
+                        }
+                        VerticalLayout { alignment: center;
+                            IconBtn { size: controls.unit; icon-size: 20px; icon: Ti.next; color: root.p-fg;
+                                enabled: !Shell.p-catalog || Shell.p-has-next;
+                                clicked => { if (Shell.p-catalog) { Shell.next-episode(); } else { root.next-file(); } }
+                            }
+                        }
+                    }
+                }
+                utilities := CrystalGroup {
+                    x: parent.width - self.width; y: 3px;
+                    width: actions.preferred-width + 14px; height: 48px;
+                    actions := HorizontalLayout {
+                        alignment: center; spacing: controls.gap;
+                        VerticalLayout { alignment: center;
+                            IconBtn { size: controls.unit; icon-size: 20px; icon: Ti.subtitles; color: root.p-fg; active: root.active-panel == "sub"; clicked => { root.toggle-panel("sub"); } }
+                        }
+                        if Shell.p-catalog && Shell.sources.length > 0: VerticalLayout { alignment: center;
+                            IconBtn { size: controls.unit; icon-size: 20px; icon: Ti.server; color: root.p-fg; active: root.active-panel == "sources"; clicked => { root.toggle-panel("sources"); } }
+                        }
+                        VerticalLayout { alignment: center;
+                            IconBtn { size: controls.unit; icon-size: 20px; icon: Ti.sparkle; color: VisionState.enabled ? Theme.accent : root.p-fg; active: root.active-panel == "vision"; clicked => { root.toggle-panel("vision"); } }
+                        }
+                        VerticalLayout { alignment: center;
+                            IconBtn { size: controls.unit; icon-size: 20px; icon: Ti.audio; color: root.p-fg; active: root.active-panel == "audio"; clicked => { root.toggle-panel("audio"); } }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spdbtn := TouchArea {
+                                width: controls.unit + 4px; height: controls.unit;
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-panel("speed"); }
+                                Rectangle {
+                                    background: root.active-panel == "speed" ? #ffffff1f : (spdbtn.has-hover ? #ffffff1a : transparent);
+                                    border-radius: self.height / 2;
+                                    Text {
+                                        text: "\{root.speed}x";
+                                        color: root.active-panel == "speed" ? Theme.accent : root.p-fg;
+                                        font-size: 12.5px; font-weight: 700;
+                                        horizontal-alignment: center; vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                        if Shell.p-catalog && Shell.d-series: VerticalLayout { alignment: center;
+                            IconBtn { size: controls.unit; icon-size: 20px; icon: Ti.tv; color: root.p-fg; active: root.active-panel == "episodes"; clicked => { root.toggle-panel("episodes"); } }
+                        }
+                        if !Shell.p-catalog: VerticalLayout { alignment: center;
+                            IconBtn { size: controls.unit; icon-size: 20px; icon: Ti.list; color: root.p-fg; active: root.active-panel == "playlist"; clicked => { root.toggle-panel("playlist"); } }
+                        }
+                        VerticalLayout { alignment: center;
+                            IconBtn { size: controls.unit; icon-size: 20px; icon: Ti.tune; color: root.p-fg; active: root.active-panel == "settings"; clicked => { root.toggle-panel("settings"); } }
+                        }
+                        VerticalLayout { alignment: center;
+                            IconBtn { size: controls.unit; icon-size: 20px; icon: root.fullscreen ? Ti.exit-fullscreen : Ti.fullscreen; color: root.p-fg; clicked => { root.toggle-fullscreen(); } }
+                        }
+                    }
+                }
+            }
+            }
+        }
+    }
+
+    // --- Seek-bar hover tooltip: the time under the pointer, with a preview frame
+    // above it when one is available (see bridge/thumb.rs). A sibling of the dock,
+    // not its child, so the dock's opacity/shadow layer cannot clip it.
+    tip-motion := Presence { active: root.seek-bubble-visible; timing: Ts.fast; }
+    if tip-motion.mounted: Rectangle {
+        property <length> tw: root.thumb-avail ? 200px : max(54px, tt-time.preferred-width + 20px);
+        width: self.tw;
+        height: (root.thumb-avail ? root.thumb-h * 1px + 6px : 0px) + 24px + 6px;
+        x: clamp(root.tip-ax + root.tip-mx - self.tw / 2, root.tip-ax, max(root.tip-ax, root.tip-ax + root.tip-w - self.tw));
+        y: root.tip-ay - self.height - 10px;
+        opacity: root.bar-t * tip-motion.progress;
+        border-radius: Ts.r-md;
+        background: Theme.menu-bottom;
+        border-width: 1px;
+        border-color: #ffffff1f;
+        clip: true;
+        if root.thumb-avail: Rectangle {
+            x: 0; y: 0; width: parent.width; height: root.thumb-h * 1px;
+            background: #000000;
+            if root.thumb-ok: Image { source: root.thumb-img; width: parent.width; height: parent.height; image-fit: fill; }
+        }
+        tt-time := Text {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - 24px - 3px;
+            height: 24px;
+            text: Catalog.fmt-time(clamp(root.tip-mx / max(root.tip-w, 1px), 0, 1) * root.duration);
+            color: #f2efea; font-size: 12px; font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    // --- Transient toast (top-center, Liquid Glass optical pill; tap to dismiss) ---
+    toast-motion := NoticePresence { message: root.toast; }
+    if toast-motion.mounted: HorizontalLayout {
+        opacity: toast-motion.progress;
+        x: 0; y: 48px; width: 100%; height: 34px;
+        alignment: center;
+        toast-rect := Rectangle {
+            background: Theme.crystal;
+            border-radius: 17px;
+            border-width: 1px;
+            border-color: Theme.rim;
+            TouchArea { clicked => { root.toast = ""; } }
+            HorizontalLayout {
+                padding-left: 16px; padding-right: 16px;
+                Text { text: toast-motion.label; color: #ffffffe6; font-size: 12px; vertical-alignment: center; }
+            }
+        }
+    }
+
+    offer-motion := NoticePresence { message: root.has-file ? Shell.seek-offer : ""; }
+    // --- Seek offer while playing: the shell that owns this pill is hidden
+    // during playback, so the player shows its own (same text and actions).
+    if offer-motion.mounted: HorizontalLayout {
+        opacity: offer-motion.progress;
+        x: 0; y: 88px; width: 100%; height: 42px;
+        alignment: center;
+        Rectangle {
+            background: Theme.crystal;
+            border-radius: 21px;
+            border-width: 1px;
+            border-color: Theme.rim;
+            TouchArea {}
+            HorizontalLayout {
+                padding-left: 16px; padding-right: 8px;
+                spacing: 10px;
+                Text { text: offer-motion.label; color: #ffffffe6; font-size: 12.5px; vertical-alignment: center; }
+                pso := TouchArea {
+                    width: pso-t.preferred-width + 20px;
+                    mouse-cursor: pointer;
+                    clicked => { Shell.seek-offer-accept(); }
+                    Rectangle {
+                        y: 6px; height: 30px;
+                        border-radius: 15px;
+                        background: pso.has-hover ? #ffffff : #f2efea;
+                        pso-t := Text { text: "Bu konumu koru ve uyumlu kaynağa geç"; color: #141414; font-size: 12px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+                psx := TouchArea {
+                    width: 30px;
+                    mouse-cursor: pointer;
+                    clicked => { Shell.seek-offer = ""; }
+                    Rectangle {
+                        y: 6px; height: 30px;
+                        border-radius: 15px;
+                        background: psx.has-hover ? #ffffff26 : transparent;
+                        Text { text: "✕"; color: #ffffffb0; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+            }
+        }
+    }
+    Timer {
+        interval: 12s;
+        running: root.has-file && Shell.seek-offer != "";
+        triggered => { Shell.seek-offer = ""; }
+    }
+
+    // --- Volume OSD (transient): a minimal icon + percentage pill, top-center.
+    // No progress bar — just the level. The percentage has a fixed width so the
+    // pill never jitters as digits change while holding the key.
+    volume-motion := Presence { active: root.vol-osd-show; timing: Ts.base; }
+    if volume-motion.mounted: Rectangle {
+        opacity: volume-motion.progress; transform-scale: volume-motion.scale;
+        x: (root.width - self.width) / 2;
+        y: 44px;
+        height: 38px;
+        width: vol-osd-row.preferred-width;
+        background: Theme.crystal;
+        border-radius: self.height / 2;
+        border-width: 1px;
+        border-color: Theme.rim;
+        vol-osd-row := HorizontalLayout {
+            padding-left: 15px;
+            padding-right: 17px;
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                AppIcon {
+                    data: (root.muted || root.volume == 0) ? Ic.volume-off : Ic.volume-on;
+                    size: 19px;
+                    color: #ffffffe6;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.muted ? "0%" : "\{round(root.volume)}%";
+                    color: #ffffffe6;
+                    font-size: 15px;
+                    font-weight: 600;
+                    width: 42px;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+
+    // --- Speed dropdown ---
+    if speed-motion.mounted: MenuSurface {
+        pop: speed-motion.progress; leaving: !speed-motion.active;
+        x: parent.width - self.width - 92px + self.slide;
+        y: max(8px, parent.height - self.height - root.panel-gap + self.slide);
+        width: 150px;
+        height: min(speedlist.preferred-height, root.height - root.panel-gap - Ts.space-4);
+        anchor: 0.55;
+        VScroll {
+            speedlist := VerticalLayout {
+                padding-top: 6px; padding-bottom: 6px;
+                for s in Catalog.speeds: MenuItem {
+                    show-check: true; checked: root.speed == s; active: root.speed == s;
+                    label: "\{s}x";
+                    clicked => { root.pick-speed(s); root.close-panels(); }
+                }
+            }
+        }
+    }
+
+    // --- Vision panel: stable height & top coordinate so toggling Vision ON/OFF
+    // NEVER moves the Master Switch or hitbox vertically under the user's cursor. ---
+    if vision-motion.mounted: vp := VisionPanel {
+        anchor: 0.32;
+        pop: vision-motion.progress; leaving: !vision-motion.active;
+        property <length> stable-h: min(480px, max(200px, root.height - 136px));
+        close => { root.close-panels(); }
+        x: parent.width - self.width - Theme.chrome-inset + self.slide;
+        y: max(8px, parent.height - vp.stable-h - root.panel-gap + self.slide);
+        height: vp.stable-h;
+        max-body: max(180px, vp.stable-h - 44px);
+    }
+
+    if audio-motion.mounted: SidePanel {
+        anchor: 0.34;
+        pop: audio-motion.progress; leaving: !audio-motion.active;
+        heading: "Ses ve Audio Fusion";
+        close => { root.close-panels(); }
+        x: parent.width - self.width - Theme.chrome-inset + self.slide;
+        y: max(8px, parent.height - self.height - root.panel-gap + self.slide);
+        // Dubs that come as separate sources (not tracks inside one stream).
+        if Shell.p-catalog && Shell.sources.length > 0: VerticalLayout {
+            HorizontalLayout { padding-left: 16px; padding-right: 16px; Text { text: "Dublaj ve kaynaklar"; color: #f2efea73; font-size: 11px; font-weight: 600; height: 26px; vertical-alignment: center; } }
+            for g in Shell.audio-groups: MenuItem {
+                show-check: true; checked: g.current; active: g.current;
+                label: g.detail == "" ? g.name : "\{g.name} · \{g.detail}";
+                value-hint: g.quality;
+                clicked => { Shell.pick-source(g.idx); root.close-panels(); }
+            }
+            if Shell.audio-unlabelled > 0: HorizontalLayout {
+                padding: 8px; padding-left: 16px; padding-right: 16px;
+                Text { text: Shell.audio-groups.length == 0 ? "Kaynakların dili bilinmiyor. Kaynak panelinden \"Etiketle\" ile dublaj/orijinal olarak işaretleyebilirsin." : "\{Shell.audio-unlabelled} kaynağın dili bilinmiyor; Kaynak panelinden etiketleyebilirsin."; color: #f2efea73; font-size: 10.5px; wrap: word-wrap; }
+            }
+            MenuSep {}
+        }
+        VScroll {
+            // Cap relative to the window so the panel never overflows a short,
+            // non-maximized player (mirrors how the Settings modal sizes itself).
+            max-height: min(280px, root.height - 200px);
+            aulist := VerticalLayout {
+                for t in root.panel-audio-tracks: MenuItem { show-check: true; checked: t.selected; active: t.selected; label: t.label; clicked => { root.select-audio(t.id); } }
+            }
+        }
+        if root.panel-audio-tracks.length == 0: Text { text: @tr("No audio tracks"); color: #ffffff4d; font-size: 12px; height: 48px; horizontal-alignment: center; vertical-alignment: center; }
+        MenuSep {}
+        // Audio Fusion (Operation 05): another source's Turkish dub under this video.
+        VerticalLayout {
+            HorizontalLayout { padding-left: 16px; padding-right: 16px; Text { text: "Audio Fusion"; color: #f2efea73; font-size: 11px; font-weight: 600; height: 26px; vertical-alignment: center; } }
+            MenuItem {
+                active: Shell.fu-state == 1;
+                label: Shell.fu-state == 1 ? "Aramayı iptal et" : "Türkçe dublaj bul";
+                clicked => { if Shell.fu-state == 1 { Shell.fu-cancel(); } else { Shell.fu-find(); } }
+            }
+            if Shell.fu-status != "": HorizontalLayout {
+                padding: 4px; padding-left: 16px; padding-right: 16px;
+                Text {
+                    text: Shell.fu-status; wrap: word-wrap; font-size: 11px;
+                    animate color { duration: Ts.d-hover; }
+                    color: Shell.fu-state == 2 ? #8fd19e : Shell.fu-state == 3 ? #e8c27a : Shell.fu-state == 4 ? #e89a8a : #f2efeab3;
+                }
+            }
+            if Shell.fu-detail != "" || Shell.fu-items.length > 0: MenuItem {
+                label: root.fusion-expanded ? "Teknik ayrıntıları gizle" : "Teknik ayrıntılar";
+                clicked => { root.fusion-expanded = !root.fusion-expanded; }
+            }
+            if root.fusion-expanded && Shell.fu-detail != Shell.fu-status: Text {
+                text: Shell.fu-detail; color: #f2efeaad; font-size: 11px; wrap: word-wrap;
+            }
+            for it[i] in Shell.fu-items: VerticalLayout {
+                MenuItem {
+                    show-check: true; checked: it.applied; active: it.applied; enabled: it.can-apply;
+                    label: it.title;
+                    value-hint: it.can-apply && !it.applied ? "Uygula" : "";
+                    clicked => { Shell.fu-apply(i); }
+                }
+                if it.badge != "": HorizontalLayout {
+                    padding-left: 40px; padding-right: 16px; padding-bottom: root.fusion-expanded ? 2px : 4px;
+                    Text {
+                        text: it.badge;
+                        color: it.tone == 1 ? #8fd19e : it.tone == 2 ? #e8c27a : it.tone == 3 ? #e89a8a : #f2efea73;
+                        font-size: 10.5px;
+                        overflow: elide;
+                    }
+                }
+                if root.fusion-expanded && (it.verdict != "" || it.detail != ""): HorizontalLayout {
+                    padding-left: 40px; padding-right: 16px; padding-bottom: 4px;
+                    Text { text: it.verdict == "" ? it.detail : it.detail == "" ? it.verdict : "\{it.verdict}\n\{it.detail}"; color: #f2efea73; font-size: 10.5px; wrap: word-wrap; }
+                }
+            }
+            MenuItem { label: "Yerel ses dosyası seç…"; enabled: Shell.fu-state != 1; clicked => { Shell.fu-local(); } }
+            if Shell.fu-active: Stepper {
+                label: "Dublaj ofseti"; value: Shell.fu-offset;
+                dec => { Shell.fu-nudge(-0.05); }
+                inc => { Shell.fu-nudge(0.05); }
+            }
+            if Shell.fu-active: MenuItem { label: "Özgün sese dön"; clicked => { Shell.fu-original(); } }
+        }
+        MenuSep {}
+        Stepper {
+            label: @tr("Delay"); value: "\{round(root.audio-delay * 10) / 10}s";
+            active: root.audio-delay != 0;
+            dec => { root.audio-delay = round((root.audio-delay - 0.1) * 10) / 10; root.set-audio-delay(root.audio-delay); }
+            inc => { root.audio-delay = round((root.audio-delay + 0.1) * 10) / 10; root.set-audio-delay(root.audio-delay); }
+            reset => { root.audio-delay = 0; root.set-audio-delay(0); }
+        }
+    }
+
+    // --- Playlist panel ---
+    if playlist-motion.mounted: SidePanel {
+        anchor: 0.68;
+        pop: playlist-motion.progress; leaving: !playlist-motion.active;
+        heading: @tr("Playlist");
+        panel-width: 360px;
+        close => { root.close-panels(); }
+        x: parent.width - self.width - Theme.chrome-inset + self.slide;
+        y: max(8px, parent.height - self.height - root.panel-gap + self.slide);
+        VScroll {
+            // Hug the list up to a window-relative cap. Uses max-height (not a
+            // plain height) so the cap actually bounds the panel — a plain height
+            // lets VScroll's content-preferred height leak through and oversize it.
+            min-height: 40px;
+            max-height: min(420px, root.height - 200px);
+            pllist := VerticalLayout {
+                for item[i] in root.playlist-items: Rectangle {
+                    height: 32px;
+                    pa := TouchArea { double-clicked => { root.playlist-play(item.index); } }
+                    RowHover { fill: pa.has-hover ? Theme.hover : (item.current ? #ffffff0d : transparent); }
+                    HorizontalLayout {
+                        padding-left: 12px; padding-right: 6px; spacing: 8px;
+                        Rectangle {
+                            width: 18px;
+                            if item.current: AppIcon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                data: Ic.play; size: 11px; color: Theme.accent;
+                            }
+                            if !item.current: Text {
+                                width: 100%; height: 100%;
+                                text: "\{i + 1}"; color: #ffffff40; font-size: 12px;
+                                horizontal-alignment: center; vertical-alignment: center;
+                            }
+                        }
+                        Text { text: item.title; color: item.current ? Theme.accent : #ffffffcc; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                        // Remove-from-playlist X (always visible, brightens on row
+                        // hover, turns red when hovered directly).
+                        VerticalLayout {
+                            alignment: center;
+                            rmta := TouchArea {
+                                width: 26px; height: 26px;
+                                clicked => { root.playlist-remove(item.index); }
+                                Rectangle {
+                                    background: rmta.has-hover ? #ef444433 : transparent;
+                                    border-radius: self.height / 2;
+                                    AppIcon {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        data: Ic.close-x;
+                                        size: 13px;
+                                        color: rmta.has-hover ? #ef4444 : (pa.has-hover ? #ffffffcc : #ffffff45);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.playlist-items.length == 0: Text { text: @tr("Empty playlist"); color: #ffffff4d; font-size: 12px; height: 64px; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+        MenuSep {}
+        HorizontalLayout {
+            padding: 6px; spacing: 2px;
+            CtrlButton { width: 30px; height: 30px; icon-size: 16px; icon: Ic.shuffle; active: root.shuffle; clicked => { root.toggle-shuffle(); } }
+            CtrlButton { width: 30px; height: 30px; icon-size: 16px; icon: Ic.repeat; active: root.repeat-mode != "off"; clicked => { root.cycle-repeat(); } }
+            Rectangle {}
+            CtrlButton { width: 30px; height: 30px; icon-size: 16px; icon: Ic.plus; clicked => { root.playlist-add-files(); } }
+            CtrlButton { width: 30px; height: 30px; icon-size: 16px; icon: Ic.add-folder; clicked => { root.playlist-add-folder(); } }
+            CtrlButton { width: 30px; height: 30px; icon-size: 16px; icon: Ic.trash; clicked => { root.playlist-clear(); } }
+        }
+    }
+
+    // --- Media info panel ---
+    if info-motion.mounted: SidePanel {
+        anchor: 0.92;
+        pop: info-motion.progress; leaving: !info-motion.active;
+        heading: @tr("Media Info");
+        close => { root.close-panels(); }
+        x: parent.width - self.width - Theme.chrome-inset + self.slide;
+        y: max(8px, parent.height - self.height - root.panel-gap + self.slide);
+        VerticalLayout {
+            padding: Theme.pad; spacing: 6px;
+            for row in root.info-rows: HorizontalLayout {
+                spacing: 12px;
+                height: 18px;
+                Text { text: row.label; color: #ffffff80; font-size: 12px; vertical-alignment: center; }
+                Rectangle {}
+                Text { text: row.value; color: #ffffffe6; font-size: 12px; vertical-alignment: center; overflow: elide; max-width: 170px; }
+            }
+        }
+    }
+
+    // --- Subtitle panel (multi-page) ---
+    if sub-motion.mounted: SubtitlePanel {
+        pop: sub-motion.progress; leaving: !sub-motion.active;
+        x: parent.width - self.width - Theme.chrome-inset + self.slide;
+        y: max(8px, parent.height - self.height - root.panel-gap + self.slide);
+        reset-sub-style => { root.reset-sub-style(); }
+        reset-sub-color(t) => { root.reset-sub-color(t); }
+        select-sub(id) => { root.select-sub(id); }
+        load-external-sub => { root.load-external-sub(); }
+        do-search => { root.do-search(); }
+        apply-sub-style => { root.apply-sub-style(); }
+        pick-color(t) => { root.pick-color(t); }
+        apply-picked-color(t, c) => { root.apply-picked-color(t, c); }
+        set-sub-delay(v) => { root.set-sub-delay(v); }
+        download-sub(i) => { root.download-sub(i); }
+        sync-sub => { root.sync-sub(); }
+    }
+
+    // --- Settings (centered modal) ---
+    if settings-motion.mounted: SettingsPanel {
+        pop: settings-motion.progress;
+        toggle-auto-play => { root.toggle-auto-play(); }
+        toggle-remember-position => { root.toggle-remember-position(); }
+        toggle-remember-selections => { root.toggle-remember-selections(); }
+        reset-video => { root.reset-video(); }
+        set-brightness(v) => { root.set-brightness(v); }
+        set-contrast(v) => { root.set-contrast(v); }
+        set-saturation(v) => { root.set-saturation(v); }
+        set-gamma(v) => { root.set-gamma(v); }
+        set-vid-zoom(v) => { root.set-vid-zoom(v); }
+        toggle-deinterlace => { root.toggle-deinterlace(); }
+        set-def-volume(v) => { root.set-def-volume(v); }
+        toggle-volume-boost => { root.toggle-volume-boost(); }
+        toggle-normalization => { root.toggle-normalization(); }
+        toggle-eq => { root.toggle-eq(); }
+        set-eq-preset(p) => { root.set-eq-preset(p); }
+        reset-eq => { root.reset-eq(); }
+        set-eq(i, v) => { root.set-eq(i, v); }
+        reset-sub-style => { root.reset-sub-style(); }
+        apply-sub-style => { root.apply-sub-style(); }
+        pick-color(t) => { root.pick-color(t); }
+        toggle-embedded-styles => { root.toggle-embedded-styles(); }
+        reset-shortcuts => { root.reset-shortcuts(); }
+        open-release-page => { root.open-release-page(); }
+        relaunch-app => { root.relaunch-app(); }
+        install-update => { root.install-update(); }
+        check-updates => { root.check-updates(); }
+        restore-defaults => { root.restore-defaults(); }
+        set-ui-language(c) => { root.set-ui-language(c); }
+        set-def-speed(s) => { root.set-def-speed(s); }
+        set-pref-audio(c) => { root.set-pref-audio(c); }
+        set-pref-sub(c) => { root.set-pref-sub(c); }
+        set-sub-encoding(c) => { root.set-sub-encoding(c); }
+        set-hide-secs(n) => { root.set-hide-secs(n); }
+    }
+
+
+    // --- Open URL modal ---
+    url-motion := Presence { active: root.url-show; }
+    if url-motion.mounted: Rectangle {
+        background: #000000.with-alpha(0.4 * url-motion.progress);
+        TouchArea { clicked => { root.url-show = false; } }
+        MenuSurface {
+            pop: url-motion.progress; leaving: !url-motion.active;
+            width: 460px;
+            height: 130px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            TouchArea {}
+            VerticalLayout {
+                padding: 16px; spacing: 12px;
+                Text { text: @tr("Open URL"); color: #ffffffe6; font-size: 14px; font-weight: 600; }
+                UnderlineInput {
+                    text <=> root.url-text;
+                    accepted => { root.submit-url(root.url-text); root.url-text = ""; }
+                }
+                HorizontalLayout {
+                    spacing: 8px; alignment: end;
+                    TouchArea { width: 80px; height: 30px; clicked => { root.url-show = false; }
+                        Rectangle { background: #ffffff10; border-radius: Theme.radius-sm; Text { text: @tr("Cancel"); color: #ffffffb3; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } } }
+                    TouchArea { width: 80px; height: 30px; clicked => { root.submit-url(root.url-text); root.url-text = ""; }
+                        Rectangle { background: Theme.accent; border-radius: Theme.radius-sm; Text { text: @tr("OK"); color: black; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } } }
+                }
+            }
+        }
+    }
+
+    // --- Episodes of the playing series ---
+    if episodes-motion.mounted: SidePanel {
+        anchor: 0.68;
+        pop: episodes-motion.progress; leaving: !episodes-motion.active;
+        heading: "Bölümler";
+        panel-width: 380px;
+        close => { root.close-panels(); }
+        x: parent.width - self.width - Theme.chrome-inset + self.slide;
+        y: max(8px, parent.height - self.height - root.panel-gap + self.slide);
+        if Shell.p-sub != "": HorizontalLayout {
+            padding-left: 14px; padding-right: 14px; height: 24px;
+            Text { text: "Şu an · " + Shell.p-sub; color: #f2efea99; font-size: 11.5px; font-weight: 600; overflow: elide; vertical-alignment: center; }
+        }
+        if Shell.d-seasons.length > 1: HorizontalLayout {
+            padding-left: 14px; padding-right: 14px; padding-bottom: 6px;
+            SeasonBar { on-video: true; seasons: Shell.d-seasons; current: Shell.d-season; pick(i) => { Shell.pick-season(i); } }
+        }
+        VScroll {
+            max-height: min(440px, root.height - 220px);
+            VerticalLayout {
+                for ep in Shell.d-episodes: Rectangle {
+                    height: 52px;
+                    eta := TouchArea { mouse-cursor: pointer; clicked => { Shell.play-episode(ep.idx); root.close-panels(); } }
+                    RowHover { fill: eta.has-hover ? Theme.hover : (ep.idx == Shell.d-current-ep ? #ffffff0d : transparent); }
+                    HorizontalLayout {
+                        padding-left: 14px; padding-right: 14px; spacing: 12px;
+                        Text { width: 26px; text: ep.num; color: ep.idx == Shell.d-current-ep ? Theme.accent : #f2efea80; font-size: 14px; font-weight: 800; vertical-alignment: center; horizontal-alignment: center; }
+                        VerticalLayout {
+                            alignment: center; spacing: 2px; horizontal-stretch: 1;
+                            Text { text: ep.title; color: ep.idx == Shell.d-current-ep ? Theme.accent : #f2efeae6; font-size: 12.5px; font-weight: 600; overflow: elide; }
+                            if ep.meta != "": Text { text: ep.meta; color: #f2efea73; font-size: 11px; overflow: elide; }
+                        }
+                        if ep.watched: VerticalLayout { alignment: center; TsIcon { d: Ti.check; size: 15px; color: #7fc99a; } }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Video sources (servers) of the current episode ---
+    if sources-motion.mounted: SidePanel {
+        anchor: 0.2;
+        pop: sources-motion.progress; leaving: !sources-motion.active;
+        heading: "Kaynaklar";
+        panel-width: 360px;
+        close => { root.close-panels(); }
+        x: parent.width - self.width - Theme.chrome-inset + self.slide;
+        y: max(8px, parent.height - self.height - root.panel-gap + self.slide);
+        VScroll {
+            max-height: min(380px, root.height - 220px);
+            VerticalLayout {
+                for s in Shell.sources: VerticalLayout {
+                    property <bool> show: !s.hidden || Shell.sources-all;
+                    visible: show;
+                    height: show ? self.preferred-height : 0px;
+                    if s.header != "": Text {
+                        text: s.header; color: #f2efea80; font-size: 10.5px; font-weight: 700; letter-spacing: 0.6px;
+                        x: 16px; width: parent.width - 32px; height: 26px; vertical-alignment: bottom; overflow: elide;
+                    }
+                    Rectangle {
+                        height: max(48px, srow.preferred-height);
+                        sta := TouchArea { mouse-cursor: pointer; clicked => { Shell.pick-source(s.idx); root.close-panels(); } }
+                        RowHover { fill: sta.has-hover ? Theme.hover : (s.current ? #ffffff0d : transparent); }
+                        srow := HorizontalLayout {
+                            padding-left: s.hidden ? 28px : 16px; padding-right: 14px; padding-top: 6px; padding-bottom: 6px; spacing: 10px;
+                            VerticalLayout {
+                                alignment: center; spacing: 2px; horizontal-stretch: 1;
+                                Text { text: s.name; color: s.current ? Theme.accent : (s.warn ? #f2efea99 : #f2efeae6); font-size: 12.5px; font-weight: 600; overflow: elide; }
+                                if s.detail != "": Text { text: s.detail; color: #f2efea73; font-size: 11px; overflow: elide; }
+                                if s.seek != "" || s.last: HorizontalLayout {
+                                    alignment: start; spacing: Ts.space-1;
+                                    if s.seek != "": SourceBadge { label: s.seek; }
+                                    if s.last: SourceBadge { label: "Son kullanılan"; }
+                                }
+                                // The provider's own words, not checked.
+                                if root.source-details && s.tags != "": Text { text: s.tags; color: #f2efea66; font-size: 10.5px; overflow: elide; }
+                                if (root.source-details || s.warn) && s.note != "": Text { text: s.note; color: s.warn ? #e8b86bcc : #9fd3a8cc; font-size: 10.5px; overflow: elide; }
+                            }
+                            if s.mirrors > 0 && !Shell.sources-all: Text { text: "+\{s.mirrors}"; color: #f2efea80; font-size: 10.5px; font-weight: 700; vertical-alignment: center; }
+                            if s.quality != "": Text { text: s.quality; color: #f2efeab0; font-size: 11px; font-weight: 700; vertical-alignment: center; }
+                            // The language of a source can only be read from the provider's own
+                            // words; when they say nothing it is the user who labels it.
+                            VerticalLayout {
+                                alignment: center;
+                                lta := TouchArea {
+                                    width: 58px; height: 24px; mouse-cursor: pointer;
+                                    clicked => { Shell.label-source(s.idx); }
+                                    Rectangle {
+                                        border-radius: 12px;
+                                        background: lta.has-hover ? #ffffff26 : #ffffff12;
+                                        Text { text: s.manual ? "Değiştir" : (s.audio == "" ? "Etiketle" : "Etiket"); color: #f2efeab0; font-size: 10.5px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                }
+                            }
+                            if s.current: VerticalLayout { alignment: center; TsIcon { d: Ti.check; size: 15px; color: Theme.accent; } }
+                        }
+                    }
+                }
+                if Shell.sources-folded > 0: Rectangle {
+                    height: 36px;
+                    fta := TouchArea { mouse-cursor: pointer; clicked => { Shell.sources-all = !Shell.sources-all; } }
+                    RowHover { fill: fta.has-hover ? Theme.hover : transparent; }
+                    Text {
+                        x: 16px;
+                        text: Shell.sources-all ? "Aynı dosyanın diğer sunucularını gizle" : "Tüm kaynaklar (+\{Shell.sources-folded} sunucu)";
+                        color: #f2efeab0; font-size: 11.5px; font-weight: 600; vertical-alignment: center;
+                    }
+                }
+                TouchArea {
+                    height: 36px; mouse-cursor: pointer;
+                    clicked => { root.source-details = !root.source-details; }
+                    Text {
+                        x: Ts.space-4; vertical-alignment: center; color: #f2efeac0; font-size: Ts.type-secondary;
+                        text: root.source-details ? "Teknik ayrıntıları gizle" : "Teknik ayrıntılar";
+                    }
+                }
+                if root.source-details: Text {
+                    x: Ts.space-4; width: parent.width - 32px; height: self.preferred-height + Ts.space-2;
+                    text: "Yeşil satırlar oynatıcı ölçümlerini, gri etiketler sağlayıcının bilgilerini gösterir.";
+                    color: #f2efeab0; font-size: Ts.type-secondary; wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    // --- SmartSkip: skip panel (intro/recap) ---
+    // Bottom-right, above the dock; stays when the controls hide. The
+    // countdown is driven from Rust on media time (pause/buffering hold it).
+    skip-motion := Presence { active: root.has-file && Shell.sk-show; timing: Ts.base; }
+    if skip-motion.mounted: Rectangle {
+        opacity: skip-motion.progress;
+        transform-scale: skip-motion.scale;
+        if !skip-motion.active: TouchArea { z: 10; }
+        x: parent.width - self.width - 24px;
+        y: parent.height - self.height - root.panel-gap - Ts.space-3 + skip-motion.lift;
+        width: skrow.preferred-width;
+        height: skrow.preferred-height;
+        border-radius: 18px;
+        background: Theme.sheet;
+        border-width: 1px;
+        border-color: Theme.rim;
+        drop-shadow-blur: Ts.low-effects ? 0px : 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: #00000066;
+        if !Ts.low-effects: Rectangle { x: 18px; y: 0.5px; width: parent.width - 36px; height: 1px; background: @linear-gradient(90deg, #ffffff00 0%, #ffffff59 50%, #ffffff00 100%); }
+        TouchArea {}
+        skrow := HorizontalLayout {
+            padding: 10px;
+            spacing: 8px;
+            if Shell.sk-count: TouchArea {
+                width: 104px; height: 38px; mouse-cursor: pointer;
+                clicked => { Shell.sk-watch(); }
+                Rectangle { border-radius: 19px; background: parent.has-hover ? #ffffff26 : #ffffff12; Text { text: Shell.sk-watch-label; color: #f2efead0; font-size: 12.5px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } }
+            }
+            sktap := TouchArea {
+                width: 168px; height: 38px; mouse-cursor: pointer;
+                clicked => { Shell.sk-skip(); }
+                Rectangle {
+                    border-radius: 19px;
+                    clip: true;
+                    background: sktap.has-hover ? #ffffff : #f2efea;
+                    // Countdown fill: drains from left to right.
+                    if Shell.sk-count: Rectangle { x: 0; width: parent.width * Shell.sk-frac; height: parent.height; background: #14141420; }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 6px;
+                        Text { text: Shell.sk-label; color: #141414; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+                        if Shell.sk-count: Text { text: "\{Shell.sk-secs}"; color: #14141499; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                        TsIcon { d: Ti.next; size: 14px; color: #141414; y: (parent.height - self.height) / 2; }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- SmartSkip: undo after an automatic skip ---
+    undo-motion := Presence { active: root.has-file && Shell.sk-undo; timing: Ts.base; }
+    if undo-motion.mounted: Rectangle {
+        opacity: undo-motion.progress;
+        transform-scale: undo-motion.scale;
+        if !undo-motion.active: TouchArea { z: 10; }
+        x: parent.width - self.width - 24px;
+        y: parent.height - self.height - root.panel-gap - Ts.space-3 + undo-motion.lift;
+        width: unrow.preferred-width;
+        height: unrow.preferred-height;
+        border-radius: 18px;
+        background: Theme.sheet;
+        border-width: 1px;
+        border-color: Theme.rim;
+        drop-shadow-blur: Ts.low-effects ? 0px : 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: #00000066;
+        TouchArea {}
+        unrow := HorizontalLayout {
+            padding: 10px;
+            padding-left: 16px;
+            spacing: 10px;
+            Text { text: "Atlandı"; color: #f2efeab0; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
+            TouchArea {
+                width: 84px; height: 34px; mouse-cursor: pointer;
+                clicked => { Shell.sk-undo-press(); }
+                Rectangle { border-radius: 17px; background: parent.has-hover ? #ffffff30 : #ffffff1a; Text { text: "Geri al"; color: root.p-fg; font-size: 12.5px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; } }
+            }
+        }
+    }
+
+    // --- Next episode card (SmartSkip credits, chapter credits or EOF) ---
+    next-card-motion := Presence { active: root.has-file && Shell.autonext-show; timing: Ts.base; }
+    if next-card-motion.mounted: Rectangle {
+        opacity: next-card-motion.progress;
+        transform-scale: next-card-motion.scale;
+        if !next-card-motion.active: TouchArea { z: 10; }
+        x: parent.width - self.width - 24px;
+        y: parent.height - self.height - root.panel-gap - Ts.space-3 + next-card-motion.lift;
+        width: 340px;
+        height: anrow.preferred-height;
+        border-radius: 18px;
+        clip: true;
+        background: Theme.sheet;
+        border-width: 1px;
+        border-color: Theme.rim;
+        drop-shadow-blur: Ts.low-effects ? 0px : 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: #00000066;
+        if !Ts.low-effects: Rectangle { x: 18px; y: 0.5px; width: parent.width - 36px; height: 1px; background: @linear-gradient(90deg, #ffffff00 0%, #ffffff59 50%, #ffffff00 100%); }
+        TouchArea {}
+        anrow := VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 12px;
+                if Shell.p-next-image.width > 0: Rectangle {
+                    width: 112px; height: 63px;
+                    border-radius: 10px;
+                    clip: true;
+                    background: #ffffff10;
+                    Image { width: parent.width; height: parent.height; source: Shell.p-next-image; image-fit: cover; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    Text { text: Shell.autonext-count ? "Sonraki Bölüm · \{Shell.autonext-secs} sn" : "Sonraki Bölüm"; color: #f2efeab0; font-size: 12px; font-weight: 600; }
+                    Text { text: Shell.p-next-label; color: root.p-fg; font-size: 14px; font-weight: 700; overflow: elide; wrap: word-wrap; max-height: 40px; }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                TouchArea {
+                    width: 112px; height: 34px; mouse-cursor: pointer;
+                    clicked => { Shell.autonext-show = false; Shell.next-dismiss(); }
+                    Rectangle { border-radius: 17px; background: parent.has-hover ? #ffffff26 : #ffffff14; Text { text: Shell.autonext-sk ? "Jeneriği İzle" : "İptal"; color: root.p-fg; font-size: 12.5px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } }
+                }
+                nxtap := TouchArea {
+                    width: 124px; height: 34px; mouse-cursor: pointer;
+                    clicked => {
+                        Shell.autonext-show = false;
+                        if (Shell.autonext-sk) { Shell.sk-next(); } else { Shell.next-episode(); }
+                    }
+                    Rectangle {
+                        border-radius: 17px;
+                        clip: true;
+                        background: nxtap.has-hover ? #ffffff : #f2efea;
+                        if Shell.autonext-sk && Shell.autonext-count: Rectangle { x: 0; width: parent.width * Shell.autonext-frac; height: parent.height; background: #14141420; }
+                        Text { text: "Sonraki Bölüm"; color: #141414; font-size: 12.5px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+            }
+        }
+        // The plain (EOF / chapter) countdown; SmartSkip counts on media time.
+        Timer {
+            interval: 1s;
+            running: Shell.autonext-show && Shell.autonext-count && !Shell.autonext-sk;
+            triggered => {
+                Shell.autonext-secs -= 1;
+                if (Shell.autonext-secs <= 0) { Shell.autonext-show = false; Shell.next-episode(); }
+            }
+        }
+    }
+
+    // --- Context menu (right-click / hamburger) ---
+    ctx-motion := Presence { active: root.ctx-show; }
+    if ctx-motion.mounted: ContextMenu {
+        pop: ctx-motion.progress;
+        open-info => { root.open-info(); }
+        set-display-profile(id) => { root.set-display-profile(id); }
+        seek-chapter(i) => { root.seek-chapter(i); }
+        set-aspect(v) => { root.set-aspect(v); }
+        set-sleep(m) => { root.set-sleep(m); }
+        cancel-sleep => { root.cancel-sleep(); }
+    }
+
+    // Colour picker overlay, above all panels/menus.
+    cp-motion := Presence { active: root.cp-show; }
+    if cp-motion.mounted: Rectangle {
+        background: #000000.with-alpha(0.4 * cp-motion.progress);
+        TouchArea { clicked => { root.cp-show = false; } }
+        ColorPicker {
+            pop: cp-motion.progress; leaving: !cp-motion.active;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            hue <=> root.cp-hue;
+            sat <=> root.cp-sat;
+            val <=> root.cp-val;
+            done => {
+                root.apply-picked-color(root.cp-target, self.current);
+                root.cp-show = false;
+            }
+            cancel => { root.cp-show = false; }
+        }
+    }
+
+    // Fade over both the shell and native video without sampling video frames.
+    curtain := Rectangle {
+        opacity: root.closing || root.entering ? 1 : 0;
+        animate opacity {
+            duration: root.closing ? root.exit-duration : Ts.d-window-in;
+            easing: root.closing ? Curves.ease-standard : Curves.ease-enter;
+        }
+        visible: self.opacity > 0 || root.closing;
+        background: #08090b;
+        TouchArea { enabled: root.closing; }
+    }
+}

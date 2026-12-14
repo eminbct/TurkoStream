@@ -1,0 +1,854 @@
+use super::*;
+use services::{
+    opensubtitles as os, settings::PlayerSettings, subtitle_extract::SubDoc, tracks::TrackInfo,
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct Policy {
+    pub blocked: Option<&'static str>,
+    pub translate: bool,
+    pub find: bool,
+    pub sync: bool,
+    pub manual: bool,
+    pub translate_only: bool,
+}
+impl Policy {
+    pub fn read(s: &PlayerSettings, picked: bool, manual: bool) -> Self {
+        let smart = &s.smart_sub;
+        let blocked = if manual {
+            None
+        } else if picked {
+            Some("Elle yapılan seçim korunuyor.")
+        } else if wants_tr(s) {
+            None
+        } else if s.remember_selections && s.remembered_sub_lang == "off" {
+            Some("Altyazılar kapalı olarak hatırlanıyor.")
+        } else {
+            Some("Başka bir altyazı dili tercih edilmiş.")
+        };
+        let allowed = blocked.is_none();
+        Self {
+            blocked,
+            manual,
+            translate_only: false,
+            translate: allowed && !manual && smart.auto_translate_embedded,
+            find: manual || (allowed && smart.auto_find_tr),
+            sync: manual || smart.auto_sync,
+        }
+    }
+
+    pub fn translate_only(s: &PlayerSettings) -> Self {
+        Self {
+            blocked: None,
+            translate: true,
+            find: s.smart_sub.auto_find_tr,
+            sync: s.smart_sub.auto_sync,
+            manual: true,
+            translate_only: true,
+        }
+    }
+}
+
+pub(super) struct Window {
+    pub doc: SubDoc,
+    pub cached: bool,
+    pub until: f64,
+}
+
+pub(super) enum Target {
+    Native(i64),
+    Translation(PathBuf),
+    Online(PathBuf),
+    Replace(PathBuf, PathBuf),
+}
+
+pub(super) trait Io {
+    fn current(&self) -> bool;
+    fn note(&self, note: &'static str);
+    async fn show(&mut self, target: Target) -> bool;
+    async fn window(&mut self, track: &TrackInfo) -> Option<Window>;
+    fn read_deferred(&self) -> bool;
+    async fn wait_for_read(&mut self) -> Option<f64>;
+    async fn translate(&mut self, doc: &mut SubDoc, group: &[usize], lang: &str) -> bool;
+    fn publish(&mut self, doc: &SubDoc, complete: bool) -> Option<PathBuf>;
+    fn resume_at(&self, time: f64);
+    fn preloaded(&self) -> Option<PathBuf>;
+    async fn search(&mut self, fit: &Fit) -> Result<Vec<SubResult>, &'static str>;
+    async fn download(&mut self, r: &SubResult, fit: &Fit) -> Result<PathBuf, &'static str>;
+    fn valid(&self, file: &std::path::Path) -> bool;
+    async fn sync(&mut self, path: &std::path::Path) -> Option<AutoSync>;
+    /// Read the external track at `original` from its aligned copy instead.
+    fn aligned_source(&mut self, original: &str, aligned: PathBuf);
+    /// Download a remote external text subtitle URL to a local file for sync/translation.
+    async fn materialize_external(&mut self, _track: &TrackInfo) -> Option<PathBuf> {
+        None
+    }
+    /// Whether reading `track` requires fetching from a remote server.
+    fn is_remote_source(&self, track: &TrackInfo) -> bool {
+        track.external && track.external_filename.contains("://")
+    }
+    /// Whether this source already has published translated cues in the current session.
+    fn continuing(&self, _t: &TrackInfo) -> bool {
+        false
+    }
+    /// A non-Turkish subtitle found online, aligned and added as a track, to
+    /// translate when the file has no readable text track of its own.
+    async fn online_source(&mut self, _fit: &Fit) -> Option<TrackInfo> {
+        None
+    }
+    /// Before a downloaded track replaces the primary subtitle: keep the
+    /// file's best embedded text track cached as the sync reference.
+    fn prepare_reference(&mut self, _tracks: &[TrackInfo]) {}
+    /// Current live track list (used when another external Turkish track
+    /// finishes downloading while the first one is being checked).
+    async fn latest_tracks(&mut self) -> Vec<TrackInfo> {
+        Vec::new()
+    }
+    /// Whether a local external subtitle's duration span plausibly matches the
+    /// video (`>= 65%` and `<= 125%` for feature-length videos).
+    fn span_ok(&self, _path: &std::path::Path, _duration_s: f64) -> bool {
+        true
+    }
+}
+
+pub(super) const NO_TEXT_SOURCE: &str = "Çevrilebilir gömülü metin altyazı bulunamadı.";
+const REMOTE_READ_FAILED: &str = "Gömülü altyazı bu sunucudan okunamadı.";
+const LOCAL_READ_FAILED: &str = "Altyazı metni bu konumda okunamadı.";
+const NO_BUFFER: &str = "Çeviri için yeterli oynatma tamponu oluşmadı.";
+
+/// An explicit translation that could not read the file's own text goes on
+/// with a subtitle found online.
+fn online_retry(reason: &str, source: Option<&TrackInfo>) -> bool {
+    source.is_none_or(|t| !t.external)
+        && [NO_TEXT_SOURCE, REMOTE_READ_FAILED, LOCAL_READ_FAILED, NO_BUFFER].contains(&reason)
+}
+
+pub(super) const NEXT_WINDOW_FAILED: &str = "Sonraki altyazı aralığı okunamadı.";
+const WINDOW_READ_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// How long embedded-subtitle translation waits for buffer / Fusion when
+/// OpenSubtitles fallback is enabled vs disabled.
+pub(super) const TRANSLATE_WAIT_WITH_FIND: Duration = Duration::from_secs(20);
+pub(super) const TRANSLATE_WAIT_NO_FIND: Duration = Duration::from_secs(120);
+
+pub(super) fn translate_wait_limit(find: bool) -> Duration {
+    if find {
+        TRANSLATE_WAIT_WITH_FIND
+    } else {
+        TRANSLATE_WAIT_NO_FIND
+    }
+}
+
+async fn translate(
+    io: &mut impl Io,
+    t: &TrackInfo,
+    mut near: f64,
+    find: bool,
+    explicit_translate: bool,
+) -> Result<(), &'static str> {
+    io.note("Türkçe çeviri hazırlanıyor…");
+    // A closed playback budget is temporary. Wait outside the extraction
+    // timeout, then re-read the current position and validate the same track.
+    let mut window = tokio::time::timeout(WINDOW_READ_TIMEOUT, io.window(t)).await;
+    // Playback pressure and filling a newly pinned secondary track are
+    // separate deferrals. Share a single wait budget across both.
+    let deadline = tokio::time::Instant::now() + translate_wait_limit(find);
+    for _ in 0..2 {
+        if !matches!(window, Ok(None)) || !io.current() || !io.read_deferred() { break; }
+        io.note("Çeviri için oynatma tamponu ve ses analizi bekleniyor…");
+        near = tokio::time::timeout_at(deadline, io.wait_for_read()).await.ok().flatten()
+            .filter(|_| io.current()).ok_or(NO_BUFFER)?;
+        io.note("Türkçe çeviri hazırlanıyor…");
+        window = tokio::time::timeout(WINDOW_READ_TIMEOUT, io.window(t)).await;
+    }
+    let Ok(Some(Window {
+        mut doc,
+        cached,
+        until,
+    })) = window
+    else {
+        return Err(if io.continuing(t) {
+            NEXT_WINDOW_FAILED
+        } else if explicit_translate && io.is_remote_source(t) {
+            REMOTE_READ_FAILED
+        } else {
+            LOCAL_READ_FAILED
+        });
+    };
+    if !io.current() {
+        return Err("Çeviri iptal edildi.");
+    }
+    let mut ids: Vec<_> = doc
+        .cues
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.anchor.should_translate)
+        .map(|(i, _)| i)
+        .collect();
+    if ids.is_empty() {
+        // A whole track with nothing to translate is an answer; an empty
+        // window (silent or action stretch) only waits for the next one.
+        if !until.is_finite() {
+            return Err("Bu aralıkta çevrilebilir metin yok.");
+        }
+        io.resume_at(until);
+        return Ok(());
+    }
+    let now = (near * 1000.) as u64;
+    ids.sort_by_key(|&i| {
+        let c = &doc.cues[i];
+        (c.end_ms < now, c.start_ms.abs_diff(now))
+    });
+    let mut done = vec![cached; doc.cues.len()];
+    let mut n = if cached { ids.len() } else { 0 };
+    loop {
+        if !io.current() {
+            return Err("Çeviri iptal edildi.");
+        }
+        if n < ids.len() {
+            let end = ids.len().min(n + if n == 0 { 6 } else { 18 });
+            if !tokio::time::timeout(
+                Duration::from_secs(12),
+                io.translate(&mut doc, &ids[n..end], &t.lang),
+            )
+            .await
+            .unwrap_or(false)
+            {
+                return Err("Çeviri hizmetinden geçerli yanıt alınamadı.");
+            }
+            for &i in &ids[n..end] {
+                done[i] = true;
+            }
+            n = end;
+        }
+        if !io.current() {
+            return Err("Çeviri iptal edildi.");
+        }
+        let complete = n == ids.len();
+        let mut i = 0;
+        let partial;
+        let ready = if complete {
+            &doc
+        } else {
+            partial = doc.subset(|c| {
+                let keep = done[i] || !c.anchor.should_translate;
+                i += 1;
+                keep
+            });
+            &partial
+        };
+        let Some(path) = io.publish(ready, complete && !cached) else {
+            return Err("Çeviri dosyası yazılamadı.");
+        };
+        if !io.current() || !io.show(Target::Translation(path)).await {
+            return Err("Çeviri izi etkinleştirilemedi.");
+        }
+        io.note("Türkçe çeviri izi seçildi.");
+        if complete {
+            io.resume_at(until);
+            return Ok(());
+        }
+    }
+}
+
+const UNVERIFIED: &str = SYNC_NOTE_LOW_CONF;
+
+/// What [`align`] left selected.
+#[derive(Debug, PartialEq)]
+enum Aligned {
+    /// In sync, or its synced copy is shown.
+    Verified,
+    /// Shown, its timing not proven (the note already given).
+    Unverified(&'static str),
+    /// The session moved on.
+    Stopped,
+}
+
+async fn align(io: &mut impl Io, path: PathBuf, fit: &Fit, alternatives: &[SubResult]) -> Aligned {
+    if !io.current() {
+        return Aligned::Stopped;
+    }
+    io.note("Türkçe iz seçildi. Eşitleme denetleniyor…");
+    let mut chosen = path.clone();
+    let mut result = io.sync(&path).await;
+    if matches!(result, Some(AutoSync::Unverified(_))) {
+        for alt in alternatives.iter().take(2) {
+            if !io.current() {
+                return Aligned::Stopped;
+            }
+            let Ok(next) = io.download(alt, fit).await else {
+                continue;
+            };
+            if !io.current() || !io.valid(&next) || next == path {
+                continue;
+            }
+            let evidence = io.sync(&next).await;
+            if matches!(evidence, Some(AutoSync::Synced(..) | AutoSync::InSync)) {
+                result = evidence;
+                chosen = next;
+                break;
+            }
+        }
+    }
+    if !io.current() {
+        return Aligned::Stopped;
+    }
+    let next = match result {
+        Some(AutoSync::Synced(out)) => out,
+        Some(AutoSync::InSync) if chosen != path => chosen,
+        Some(AutoSync::InSync) => {
+            io.note("Türkçe iz seçildi. Eşitleme doğrulandı.");
+            return Aligned::Verified;
+        }
+        Some(AutoSync::Unverified(note)) => {
+            io.note(note);
+            return Aligned::Unverified(note);
+        }
+        None => {
+            io.note(UNVERIFIED);
+            return Aligned::Unverified(UNVERIFIED);
+        }
+    };
+    if io.show(Target::Replace(path, next)).await {
+        io.note("Eşitlenmiş Türkçe iz seçildi.");
+        Aligned::Verified
+    } else {
+        io.note("Eşitlenmiş iz seçilemedi.");
+        Aligned::Unverified("Eşitlenmiş iz seçilemedi.")
+    }
+}
+
+/// An external text subtitle on this machine: its timing can be checked.
+fn alignable(t: &TrackInfo) -> bool {
+    t.external && is_text_sub_codec(&t.codec) && !t.external_filename.contains("://")
+}
+
+async fn translate_source(
+    io: &mut impl Io,
+    sync: bool,
+    t: &TrackInfo,
+    near: f64,
+    find: bool,
+    explicit_translate: bool,
+) -> Result<(), &'static str> {
+    // An external source has its own timing (a sidecar or another
+    // release): align it first, so the translation inherits the
+    // corrected timing instead of the offset.
+    if sync && t.external && is_text_sub_codec(&t.codec) {
+        let remote = t.external_filename.contains("://");
+        let local = if remote {
+            io.materialize_external(t).await
+        } else {
+            Some(PathBuf::from(&t.external_filename))
+        };
+        if let Some(local_path) = local {
+            if !io.current() {
+                return Err("Çeviri iptal edildi.");
+            }
+            io.note("Çeviri kaynağı sesle eşitleniyor…");
+            if let Some(AutoSync::Synced(out)) = io.sync(&local_path).await {
+                io.aligned_source(&t.external_filename, out);
+            } else if remote {
+                io.aligned_source(&t.external_filename, local_path);
+            }
+            if !io.current() {
+                return Err("Çeviri iptal edildi.");
+            }
+        }
+    }
+    translate(io, t, near, find, explicit_translate).await
+}
+
+/// The production decision and commit loop. Only player, disk and network
+/// operations are supplied by the adapter. Alternatives never cross sessions.
+pub(super) async fn run(
+    io: &mut impl Io,
+    policy: Policy,
+    tracks: &[TrackInfo],
+    fit: &Fit,
+    near: f64,
+) {
+    if let Some(note) = policy.blocked {
+        return io.note(note);
+    }
+    if !io.current() {
+        return;
+    }
+    let mut failure = if !policy.translate {
+        "Çeviri ve çevrimiçi arama kapalı."
+    } else {
+        "Uygun metin izi yok. Çevrimiçi arama kapalı."
+    };
+    if policy.translate_only {
+        let picked = pick_selected_or_translate_source(tracks);
+        let mut result = match picked {
+            Some(t) => translate_source(io, policy.sync, t, near, false, true).await,
+            None => Err(NO_TEXT_SOURCE),
+        };
+        if let Err(reason) = result {
+            if online_retry(reason, picked) && io.current() {
+                if let Some(t) = io.online_source(fit).await {
+                    // Already aligned to the audio by `online_source`.
+                    result = translate_source(io, false, &t, near, false, true).await;
+                } else if picked.is_none() {
+                    result = Err(no_source_note(tracks));
+                }
+            }
+        }
+        match result {
+            Ok(()) => return,
+            Err(reason) if reason == NEXT_WINDOW_FAILED && policy.find => {
+                io.note(reason);
+                failure = reason;
+            }
+            Err(reason) => {
+                io.note(reason);
+                return;
+            }
+        }
+    }
+    let mut source_unreadable = pick_translate_source(tracks).is_none();
+    if !policy.manual {
+        let mut pool: Vec<TrackInfo> = tracks.to_vec();
+        let mut tried: Vec<i64> = Vec::new();
+        let mut prepared = false;
+        // An external track whose timing was not proven: the next external
+        // Turkish text track (another release, `.srt` → `.vtt`, including one
+        // that finished downloading while the first was checked) is tried;
+        // with none proven, the first stays selected.
+        let mut first_unverified: Option<(TrackInfo, &'static str)> = None;
+        let mut last_shown = None;
+        let mut refreshed = false;
+        while tried.len() < 4 {
+            if !io.current() {
+                return;
+            }
+            let next = pool
+                .iter()
+                .filter(|t| is_full_tr(t) && !tried.contains(&t.id))
+                .filter(|t| first_unverified.is_none() || (policy.sync && alignable(t)))
+                .min_by_key(|t| {
+                    let bad_span = alignable(t)
+                        && !t.external_filename.contains("://")
+                        && !io.span_ok(std::path::Path::new(&t.external_filename), fit.duration);
+                    (bad_span, native_rank(t))
+                })
+                .cloned();
+            let Some(t) = next else {
+                if first_unverified.is_some() && policy.sync && !refreshed {
+                    refreshed = true;
+                    let fresh = io.latest_tracks().await;
+                    if !fresh.is_empty() {
+                        pool = fresh;
+                        continue;
+                    }
+                }
+                break;
+            };
+            tried.push(t.id);
+            if policy.sync && alignable(&t) && !prepared {
+                // The embedded reference stays cached while an external
+                // track replaces the primary subtitle (as on the online path).
+                io.prepare_reference(&pool);
+                prepared = true;
+            }
+            if io.show(Target::Native(t.id)).await {
+                last_shown = Some(t.id);
+                io.note("Türkçe iz seçildi.");
+                if !(policy.sync && alignable(&t)) {
+                    return;
+                }
+                match align(io, t.external_filename.clone().into(), fit, &[]).await {
+                    Aligned::Verified | Aligned::Stopped => return,
+                    Aligned::Unverified(note) => {
+                        if first_unverified.is_none() {
+                            first_unverified = Some((t, note));
+                        }
+                        let fresh = io.latest_tracks().await;
+                        if !fresh.is_empty() {
+                            pool = fresh;
+                        }
+                    }
+                }
+                continue;
+            }
+            if first_unverified.is_none() {
+                failure = "Türkçe iz etkinleştirilemedi.";
+            }
+        }
+        if let Some((t, note)) = first_unverified {
+            if io.current() && last_shown != Some(t.id) && io.show(Target::Native(t.id)).await {
+                io.note(note);
+            }
+            return;
+        }
+        if policy.translate && io.current() {
+            if let Some(t) = pick_translate_source(tracks) {
+                match translate_source(io, policy.sync, t, near, policy.find, false).await {
+                    Ok(()) => return,
+                    Err(reason) => {
+                        source_unreadable = [LOCAL_READ_FAILED, REMOTE_READ_FAILED, NO_BUFFER, NEXT_WINDOW_FAILED].contains(&reason);
+                        if reason == NEXT_WINDOW_FAILED {
+                            io.note(NEXT_WINDOW_FAILED);
+                        }
+                        failure = reason;
+                    }
+                }
+            }
+        }
+    }
+    if !io.current() {
+        return;
+    }
+    if !policy.find {
+        return io.note(failure);
+    }
+    if fit.series
+        && (fit.episode == 0 || fit.season == 0 || os::double_ep_covers(&fit.release, fit.episode))
+    {
+        return io.note(os::MISSING_EP);
+    }
+    io.note("OpenSubtitles üzerinden Türkçe altyazı aranıyor…");
+    if policy.sync {
+        // Pinned now, its cache fills while the search and download run.
+        io.prepare_reference(tracks);
+    }
+    if let Some(p) = io.preloaded() {
+        if io.valid(&p) && io.current() && io.show(Target::Online(p.clone())).await {
+            io.note("Türkçe iz seçildi.");
+            if policy.sync {
+                align(io, p, fit, &[]).await;
+            }
+            return;
+        }
+    }
+    if !io.current() {
+        return;
+    }
+    let results = match io.search(fit).await {
+        Err(e) if !policy.manual => return io.note(e),
+        // Manual: a search error still falls back to embedded translation.
+        Err(e) => {
+            failure = e;
+            Vec::new()
+        }
+        Ok(v) if v.is_empty() => {
+            failure = "OpenSubtitles sonuç bulamadı.";
+            v
+        }
+        Ok(v) => v,
+    };
+    if !results.is_empty() {
+        let candidates = os::pick_auto_tr_with_alternates(&results, fit);
+        let relaxed = candidates.as_ref().is_some_and(|p| p.relaxed);
+        let results: Vec<_> = candidates
+            .into_iter()
+            .flat_map(|p| std::iter::once(p.best).chain(p.alternates))
+            .cloned()
+            .collect();
+        failure = if fit.series {
+            "Bu bölüme uygun Türkçe altyazı bulunamadı."
+        } else {
+            "Uygun Türkçe altyazı bulunamadı."
+        };
+        for (i, r) in results.iter().enumerate() {
+            if !io.current() {
+                return;
+            }
+            let p = match io.download(r, fit).await {
+                Ok(p) => p,
+                Err(e) => {
+                    failure = e;
+                    continue;
+                }
+            };
+            if !io.current() {
+                return;
+            }
+            if !io.valid(&p) {
+                failure = "Altyazı dosyası okunamadı.";
+                continue;
+            }
+            // A relaxed (< -15) pick is never auto-applied unsynced: require a
+            // verified sync plan before showing it, otherwise mark Unverified.
+            if relaxed {
+                if !policy.sync {
+                    failure = UNVERIFIED;
+                    break;
+                }
+                io.note("Türkçe iz eşitleme denetleniyor…");
+                match io.sync(&p).await {
+                    Some(AutoSync::Synced(out)) => {
+                        if io.current() && io.show(Target::Online(out)).await {
+                            io.note("Eşitlenmiş Türkçe iz seçildi.");
+                            return;
+                        }
+                        failure = "Eşitlenmiş iz seçilemedi.";
+                        break;
+                    }
+                    Some(AutoSync::InSync) => {
+                        if io.current() && io.show(Target::Online(p)).await {
+                            io.note("Türkçe iz seçildi. Eşitleme doğrulandı.");
+                            return;
+                        }
+                        failure = "Türkçe iz etkinleştirilemedi.";
+                        break;
+                    }
+                    Some(AutoSync::Unverified(note)) => {
+                        failure = note;
+                        break;
+                    }
+                    None => {
+                        failure = UNVERIFIED;
+                        break;
+                    }
+                }
+            }
+            if !io.show(Target::Online(p.clone())).await {
+                failure = "Türkçe iz etkinleştirilemedi.";
+                continue;
+            }
+            io.note("OpenSubtitles Türkçe izi seçildi.");
+            if policy.sync {
+                align(io, p, fit, &results[i + 1..]).await;
+            }
+            return;
+        }
+    }
+    // A release can have English subtitles only. Never translate an
+    // unverified online timeline automatically, or retry a failed MT service.
+    if !policy.manual && policy.translate && policy.sync && io.current()
+        && source_unreadable && !tracks.iter().any(|t| t.external && t.title == "İngilizce · OpenSubtitles")
+    {
+        if let Some(t) = io.online_source(fit).await {
+            match translate_source(io, false, &t, near, true, false).await {
+                Ok(()) => return,
+                Err(reason) => failure = reason,
+            }
+        }
+    }
+    if policy.manual && !policy.translate_only && io.current() {
+        if let Some(t) = pick_translate_source(tracks) {
+            match translate_source(io, policy.sync, t, near, false, false).await {
+                Ok(()) => return,
+                Err(reason) => failure = reason,
+            }
+        }
+    }
+    io.note(failure);
+}
+
+#[cfg(test)]
+#[path = "flow_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+mod empty_window_tests {
+    use super::*;
+    use std::path::Path;
+
+    struct EmptyWindowIo {
+        until: f64,
+        translated: bool,
+        published: bool,
+        shown: bool,
+        searched: bool,
+        resume: Cell<Option<f64>>,
+        notes: RefCell<Vec<&'static str>>,
+    }
+
+    impl EmptyWindowIo {
+        fn new(until: f64) -> Self {
+            Self {
+                until,
+                translated: false,
+                published: false,
+                shown: false,
+                searched: false,
+                resume: Cell::new(None),
+                notes: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Io for EmptyWindowIo {
+        fn current(&self) -> bool { true }
+        fn note(&self, note: &'static str) { self.notes.borrow_mut().push(note); }
+        async fn show(&mut self, _target: Target) -> bool {
+            self.shown = true;
+            true
+        }
+        async fn window(&mut self, _track: &TrackInfo) -> Option<Window> {
+            let doc = SubDoc::parse_bytes(b"", Some("srt"), "", false).unwrap();
+            Some(Window { doc, cached: false, until: self.until })
+        }
+        fn read_deferred(&self) -> bool { false }
+        async fn wait_for_read(&mut self) -> Option<f64> { None }
+        async fn translate(&mut self, _doc: &mut SubDoc, _group: &[usize], _lang: &str) -> bool {
+            self.translated = true;
+            true
+        }
+        fn publish(&mut self, _doc: &SubDoc, _complete: bool) -> Option<PathBuf> {
+            self.published = true;
+            Some(PathBuf::from("unused.srt"))
+        }
+        fn resume_at(&self, time: f64) { self.resume.set(Some(time)); }
+        fn preloaded(&self) -> Option<PathBuf> { None }
+        async fn search(&mut self, _fit: &Fit) -> Result<Vec<SubResult>, &'static str> {
+            self.searched = true;
+            Ok(Vec::new())
+        }
+        async fn download(&mut self, _r: &SubResult, _fit: &Fit) -> Result<PathBuf, &'static str> {
+            Err("unused")
+        }
+        fn valid(&self, _file: &Path) -> bool { true }
+        async fn sync(&mut self, _path: &Path) -> Option<AutoSync> { None }
+        fn aligned_source(&mut self, _original: &str, _aligned: PathBuf) {}
+    }
+
+    #[tokio::test]
+    async fn empty_125s_window_advances_without_error_or_fallback() {
+        let track: TrackInfo = serde_json::from_value(serde_json::json!({
+            "type": "sub", "id": 4, "lang": "eng", "codec": "subrip", "title": "", "ff-index": 2
+        }))
+        .unwrap();
+        let fit = build_fit(&SubHint::default(), "", 24.0, 1800.0);
+        let mut s = PlayerSettings::default();
+        s.smart_sub.translate_consent = true;
+        s.smart_sub.auto_find_tr = true;
+
+        for policy in [Policy::read(&s, false, false), Policy::translate_only(&s)] {
+            let mut io = EmptyWindowIo::new(215.0);
+            run(&mut io, policy, std::slice::from_ref(&track), &fit, 125.0).await;
+            assert!(!io.translated, "empty window must not call translate");
+            assert!(!io.published, "empty window must not publish");
+            assert!(!io.shown, "empty window must not show a new track");
+            assert!(!io.searched, "empty window must not fall back to OpenSubtitles");
+            assert_eq!(io.resume.get(), Some(215.0), "empty window must advance resume_at");
+            assert!(
+                !io.notes.borrow().iter().any(|n| *n == NEXT_WINDOW_FAILED || n.contains("yok") || n.contains("okunamadı")),
+                "empty window must not emit an error note: {:?}",
+                io.notes.borrow()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn late_arriving_vtt_is_tried_after_srt_fails_sync() {
+        struct LateVttIo {
+            late: Vec<TrackInfo>,
+            shown: Vec<i64>,
+            notes: RefCell<Vec<&'static str>>,
+        }
+        impl Io for LateVttIo {
+            fn current(&self) -> bool { true }
+            fn note(&self, note: &'static str) { self.notes.borrow_mut().push(note); }
+            async fn show(&mut self, target: Target) -> bool {
+                if let Target::Native(id) = target {
+                    self.shown.push(id);
+                }
+                true
+            }
+            async fn window(&mut self, _track: &TrackInfo) -> Option<Window> { None }
+            fn read_deferred(&self) -> bool { false }
+            async fn wait_for_read(&mut self) -> Option<f64> { None }
+            async fn translate(&mut self, _doc: &mut SubDoc, _group: &[usize], _lang: &str) -> bool { false }
+            fn publish(&mut self, _doc: &SubDoc, _complete: bool) -> Option<PathBuf> { None }
+            fn resume_at(&self, _time: f64) {}
+            fn preloaded(&self) -> Option<PathBuf> { None }
+            async fn search(&mut self, _fit: &Fit) -> Result<Vec<SubResult>, &'static str> { Ok(Vec::new()) }
+            async fn download(&mut self, _r: &SubResult, _fit: &Fit) -> Result<PathBuf, &'static str> { Err("unused") }
+            fn valid(&self, _file: &Path) -> bool { true }
+            async fn sync(&mut self, path: &Path) -> Option<AutoSync> {
+                if path.to_string_lossy().ends_with(".vtt") {
+                    Some(AutoSync::InSync)
+                } else {
+                    Some(AutoSync::Unverified(UNVERIFIED))
+                }
+            }
+            fn aligned_source(&mut self, _original: &str, _aligned: PathBuf) {}
+            async fn latest_tracks(&mut self) -> Vec<TrackInfo> {
+                self.late.clone()
+            }
+        }
+        let srt: TrackInfo = serde_json::from_value(serde_json::json!({
+            "type": "sub", "id": 5, "lang": "tr", "codec": "subrip", "title": "",
+            "external": true, "external-filename": "C:/cache/3376896c42293d88.srt"
+        }))
+        .unwrap();
+        let vtt: TrackInfo = serde_json::from_value(serde_json::json!({
+            "type": "sub", "id": 6, "lang": "tr", "codec": "webvtt", "title": "",
+            "external": true, "external-filename": "C:/cache/72d77e40b35d78a2.vtt"
+        }))
+        .unwrap();
+        let fit = build_fit(&SubHint::default(), "", 24.0, 1800.0);
+        let s = PlayerSettings::default();
+        let policy = Policy::read(&s, false, false);
+        let mut io = LateVttIo {
+            late: vec![srt.clone(), vtt],
+            shown: Vec::new(),
+            notes: RefCell::new(Vec::new()),
+        };
+        // Initial snapshot only had `.srt`; `.vtt` arrived asynchronously during align.
+        run(&mut io, policy, std::slice::from_ref(&srt), &fit, 10.0).await;
+        assert_eq!(io.shown, vec![5, 6], "must fall through to late-arriving synced .vtt");
+        assert!(io.notes.borrow().last().is_some_and(|n| n.contains("doğrulandı")));
+    }
+
+    #[tokio::test]
+    async fn duration_matching_vtt_beats_already_selected_short_srt() {
+        struct SpanIo {
+            shown: Vec<i64>,
+            notes: RefCell<Vec<&'static str>>,
+        }
+        impl Io for SpanIo {
+            fn current(&self) -> bool { true }
+            fn note(&self, note: &'static str) { self.notes.borrow_mut().push(note); }
+            async fn show(&mut self, target: Target) -> bool {
+                if let Target::Native(id) = target {
+                    self.shown.push(id);
+                }
+                true
+            }
+            async fn window(&mut self, _track: &TrackInfo) -> Option<Window> { None }
+            fn read_deferred(&self) -> bool { false }
+            async fn wait_for_read(&mut self) -> Option<f64> { None }
+            async fn translate(&mut self, _doc: &mut SubDoc, _group: &[usize], _lang: &str) -> bool { false }
+            fn publish(&mut self, _doc: &SubDoc, _complete: bool) -> Option<PathBuf> { None }
+            fn resume_at(&self, _time: f64) {}
+            fn preloaded(&self) -> Option<PathBuf> { None }
+            async fn search(&mut self, _fit: &Fit) -> Result<Vec<SubResult>, &'static str> { Ok(Vec::new()) }
+            async fn download(&mut self, _r: &SubResult, _fit: &Fit) -> Result<PathBuf, &'static str> { Err("unused") }
+            fn valid(&self, _file: &Path) -> bool { true }
+            async fn sync(&mut self, _path: &Path) -> Option<AutoSync> {
+                Some(AutoSync::Unverified(UNVERIFIED))
+            }
+            fn aligned_source(&mut self, _original: &str, _aligned: PathBuf) {}
+            fn span_ok(&self, path: &Path, _duration_s: f64) -> bool {
+                path.to_string_lossy().ends_with(".vtt")
+            }
+        }
+        let srt: TrackInfo = serde_json::from_value(serde_json::json!({
+            "type": "sub", "id": 5, "lang": "tr", "codec": "subrip", "title": "",
+            "selected": true, "external": true, "external-filename": "C:/cache/3376896c42293d88.srt"
+        }))
+        .unwrap();
+        let vtt: TrackInfo = serde_json::from_value(serde_json::json!({
+            "type": "sub", "id": 6, "lang": "tr", "codec": "webvtt", "title": "",
+            "selected": false, "external": true, "external-filename": "C:/cache/72d77e40b35d78a2.vtt"
+        }))
+        .unwrap();
+        let fit = build_fit(&SubHint::default(), "", 24.0, 8700.0);
+        let s = PlayerSettings::default();
+        let policy = Policy::read(&s, false, false);
+        let mut io = SpanIo {
+            shown: Vec::new(),
+            notes: RefCell::new(Vec::new()),
+        };
+        run(&mut io, policy, &[srt, vtt], &fit, 10.0).await;
+        // Even when sync cannot verify either track, the 145-min `.vtt` is tried
+        // first and restored as `first_unverified` instead of the 46-min `.srt`.
+        assert_eq!(io.shown.first(), Some(&6), "matching-span .vtt must be tried first");
+        assert_eq!(io.shown.last(), Some(&6), "matching-span .vtt must stay selected on fallback");
+    }
+}

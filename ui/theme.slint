@@ -1,0 +1,84 @@
+import { Ts } from "ts.slint";
+// Player palette (always dark: it sits over video). Smoked glass + frost,
+// matching the shell tokens in ts.slint.
+// One source of truth for colours/shape/motion so components don't hardcode hex.
+export global Theme {
+    // Local contrast over the independent video HWND. No backdrop reads.
+    out property <brush> crystal: Ts.low-effects ? panel-solid : @linear-gradient(167deg, #505967c4 0%, #242933b8 34%, #10131bbd 78%, #282d36bf 100%);
+    out property <brush> rim: Ts.low-effects ? menu-border : @linear-gradient(146deg, #ffffff99 0%, #ffffff3b 22%, #ffffff16 55%, #ffffff54 100%);
+    out property <brush> glint: @linear-gradient(90deg, transparent 0%, #ffffff70 23%, #ffffff0a 68%, transparent 100%);
+    out property <brush> sheet: Ts.low-effects ? panel-solid : @linear-gradient(158deg, panel-top 0%, menu-top 38%, menu-bottom 92%, #22252beb 100%);
+    out property <length> panel-gap: 118px;
+    out property <length> chrome-inset: 28px;
+    out property <color> panel-solid: #191b20;
+    out property <color> panel-top: #343a46ee;
+    out property <color> panel-rim: #ffffff47;
+    out property <brush> top-shade: @linear-gradient(180deg, #000000cf 0%, #000000c6 12.5%, #000000af 25%, #0000008d 37.5%, #00000068 50%, #00000042 62.5%, #00000020 75%, #00000009 87.5%, transparent 100%);
+    out property <brush> caption-tail: @linear-gradient(180deg, #040610bd 0%, #040610a0 25%, #0406105f 50%, #0406101d 75%, #04061000 100%);
+    out property <brush> bottom-shade: @linear-gradient(0deg, #040610bd 0%, #040610b8 12.5%, #040610ad 25%, #04061092 37.5%, #00000076 50%, #0000004a 62.5%, #00000025 75%, #0000000a 87.5%, transparent 100%);
+
+    // Brand
+    out property <color> accent: #f2f4f7;
+    out property <color> on-accent: #111214;
+
+    // Surfaces (M3 hierarchy)
+    out property <color> surface-container-highest: #2e2e2e; // slider tracks
+
+    // Outlines
+    out property <color> outline: #8e8e8e;
+
+    // Floating surfaces (menus, dropdowns, pickers): a subtle tonal gradient
+    // (lighter at the top), a hairline border + a 1px highlight along the top
+    // edge, and a directional shadow — the macOS/Fluent "lifted glass" recipe.
+    out property <color> menu-top: #1e222cea;
+    out property <color> menu-bottom: #10131bee;
+    out property <color> menu-border: #ffffff1c;
+    out property <color> menu-highlight: #ffffff14;
+    out property <color> shadow: #000000b3;
+
+    // Hover states (shared by menu rows and buttons).
+    out property <color> hover: #ffffff1a;
+    out property <color> hover-strong: #ffffff2e;
+    // Horizontal inset of a row's rounded hover pill from the menu/panel edges,
+    // so the highlight floats clear of the edges and of the overlay scrollbar.
+    //
+    // Sized against VScroll's thumb, which is centred in a 12px bar: 4px wide at
+    // rest, so its left edge sits 8px from the panel edge, and 6px while the
+    // pointer is on it, so 9px. At 9px the pill clears the resting thumb by a
+    // pixel and meets the widened one without ever running under it.
+    out property <length> hover-inset: 9px;
+
+    // The same idea on the other axis, but for a different reason and at a
+    // different scale. Horizontally the pill dodges the scrollbar; vertically it
+    // only has to stop short of the separator above and below, which a full-height
+    // pill sits flush against.
+    //
+    // 2px, not the half pixel this started as: at 10% opacity a sub-pixel edge is
+    // resolved by antialiasing into something nobody can see. The gap has to land
+    // on whole pixels to read as a gap at all. On a 36px row this leaves 32px of
+    // pill, which still reads as a full row rather than a floating chip.
+    out property <length> hover-inset-y: 2px;
+
+    // Spacing rhythm shared by menus, panels and rows, so a row's label lines up
+    // with the headings above it.
+    //
+    // `pad` is measured from the surface edge, but a row's label is read against
+    // the hover pill around it, which starts `hover-inset` further in: the gap
+    // the eye actually sees is the difference between the two, currently 11px.
+    // Raise this, not `hover-inset`, to give a label more room — the inset is
+    // pinned to the scrollbar's geometry.
+    out property <length> pad: 20px;       // content inset for panels/menus/settings (the "drops")
+    out property <length> gap: 12px;       // icon ↔ label gap (gap-3)
+    out property <length> row-h: 36px;     // menu/list row height
+    out property <length> setting-h: 44px; // settings row height
+
+    // Shape
+    out property <length> radius-sm: 9px;
+    out property <length> radius-md: 14px;
+
+    // Motion
+    out property <duration> fast: Ts.fast;
+
+    // The UI font is not a constant here: it depends on the platform, so it is
+    // pushed from Rust into PlayerState.ui-font and read from there.
+}

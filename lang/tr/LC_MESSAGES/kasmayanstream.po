@@ -1,0 +1,394 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: tr\n"
+
+msgid "A-B Loop"
+msgstr "A-B Döngüsü"
+
+msgid "About"
+msgstr "Hakkında"
+
+msgid "Always on Top"
+msgstr "Her Zaman Üstte"
+
+msgid "Application updates"
+msgstr "Uygulama güncellemeleri"
+
+msgid "Apply Embedded Styles"
+msgstr "Gömülü Stilleri Uygula"
+
+msgid "Aspect Ratio"
+msgstr "En/Boy Oranı"
+
+msgid "Vision On/Off"
+msgstr "Vision Aç/Kapat"
+
+msgid "Audio"
+msgstr "Ses"
+
+msgid "Auto Play"
+msgstr "Otomatik Oynat"
+
+msgid "Auto"
+msgstr "Otomatik"
+
+msgid "Bass"
+msgstr "Bas"
+
+msgid "Bold"
+msgstr "Kalın"
+
+msgid "Border Color"
+msgstr "Kenarlık Rengi"
+
+msgid "Border Size"
+msgstr "Kenarlık Boyutu"
+
+msgid "Border"
+msgstr "Kenarlık"
+
+msgid "Brightness"
+msgstr "Parlaklık"
+
+msgid "Cancel"
+msgstr "İptal"
+
+msgid "Chapters"
+msgstr "Bölümler"
+
+msgid "Check for updates"
+msgstr "Güncellemeleri denetle"
+
+msgid "Check whether a newer version is available."
+msgstr "Daha yeni bir sürüm olup olmadığını denetle."
+
+msgid "Checking…"
+msgstr "Denetleniyor…"
+
+msgid "Color"
+msgstr "Renk"
+
+msgid "Contrast"
+msgstr "Karşıtlık"
+
+msgid "Couldn't update: {}"
+msgstr "Güncellenemedi: {}"
+
+msgid "Cycle Audio"
+msgstr "Sesi Değiştir"
+
+msgid "Cycle Subtitles"
+msgstr "Altyazıyı Değiştir"
+
+msgid "Default Speed"
+msgstr "Varsayılan Hız"
+
+msgid "Default Volume"
+msgstr "Varsayılan Ses Düzeyi"
+
+msgid "Deinterlace"
+msgstr "Görüntü Taramasını Düzelt"
+
+msgid "Delay"
+msgstr "Gecikme"
+
+msgid "Disable"
+msgstr "Kapat"
+
+msgid "Done"
+msgstr "Bitti"
+
+msgid "Downloading and verifying…"
+msgstr "İndiriliyor ve doğrulanıyor…"
+
+msgid "Empty playlist"
+msgstr "Oynatma listesi boş"
+
+msgid "Equalizer"
+msgstr "Ekolayzır"
+
+msgid "Extracting subtitles…"
+msgstr "Altyazılar çıkarılıyor…"
+
+msgid "Flat"
+msgstr "Düz"
+
+msgid "Font"
+msgstr "Yazı Tipi"
+
+msgid "Frame Back"
+msgstr "Kare Geri"
+
+msgid "Frame Step"
+msgstr "Kare İleri"
+
+msgid "Fullscreen"
+msgstr "Tam Ekran"
+
+msgid "General"
+msgstr "Genel"
+
+msgid "Hide Controls"
+msgstr "Kontrolleri Gizle"
+
+msgid "Install"
+msgstr "Yükle"
+
+msgid "Installed system-wide — updates come from your package manager."
+msgstr "Sistem genelinde yüklü — güncellemeler paket yöneticinizden gelir."
+
+msgid "Installed through Flatpak — updates come from your software centre."
+msgstr "Flatpak ile yüklü — güncellemeler yazılım merkezinizden gelir."
+
+msgid "Installing…"
+msgstr "Yükleniyor…"
+
+msgid "Interface"
+msgstr "Arayüz"
+
+msgid "Language"
+msgstr "Dil"
+
+msgid "Media Info"
+msgstr "Medya Bilgisi"
+
+msgid "Mute"
+msgstr "Sesi Kapat"
+
+msgid "Navigation"
+msgstr "Gezinme"
+
+msgid "Never"
+msgstr "Hiçbir zaman"
+
+msgid "Next"
+msgstr "Sonraki"
+
+msgid "No audio tracks"
+msgstr "Ses parçası yok"
+
+msgid "No file is playing."
+msgstr "Oynatılan dosya yok."
+
+msgid "No results"
+msgstr "Sonuç yok"
+
+msgid "No subtitle text found to translate."
+msgstr "Çevrilecek altyazı metni bulunamadı."
+
+msgid "No subtitle track selected."
+msgstr "Altyazı parçası seçilmedi."
+
+msgid "Normalization"
+msgstr "Ses Normalleştirme"
+
+msgid "OK"
+msgstr "Tamam"
+
+msgid "Off"
+msgstr "Kapalı"
+
+msgid "Open File"
+msgstr "Dosya Aç"
+
+msgid "Open URL"
+msgstr "URL Aç"
+
+msgid "Open local subtitle"
+msgstr "Yerel altyazı aç"
+
+msgid "Open releases page"
+msgstr "Sürümler sayfasını aç"
+
+msgid "Output"
+msgstr "Çıkış"
+
+msgid "Play / Pause"
+msgstr "Oynat / Duraklat"
+
+msgid "Playback"
+msgstr "Oynatma"
+
+msgid "Playlist"
+msgstr "Oynatma Listesi"
+
+msgid "Position"
+msgstr "Konum"
+
+msgid "Preferred Audio Language"
+msgstr "Tercih Edilen Ses Dili"
+
+msgid "Preferred Subtitle Language"
+msgstr "Tercih Edilen Altyazı Dili"
+
+msgid "Press a key..."
+msgstr "Bir tuşa basın..."
+
+msgid "Previous"
+msgstr "Önceki"
+
+msgid "Remember Audio/Subtitle"
+msgstr "Ses/Altyazı Seçimini Hatırla"
+
+msgid "Remember Position"
+msgstr "Konumu Hatırla"
+
+msgid "Reset All Shortcuts"
+msgstr "Tüm Kısayolları Sıfırla"
+
+msgid "Reset every setting to its default value."
+msgstr "Tüm ayarları varsayılan değerlerine döndür."
+
+msgid "Reset"
+msgstr "Sıfırla"
+
+msgid "Restart now"
+msgstr "Şimdi yeniden başlat"
+
+msgid "Restore Defaults"
+msgstr "Varsayılanları Geri Yükle"
+
+msgid "Restore defaults"
+msgstr "Varsayılanları geri yükle"
+
+msgid "Rock"
+msgstr "Rock"
+
+msgid "Saturation"
+msgstr "Doygunluk"
+
+msgid "Screenshot"
+msgstr "Ekran Görüntüsü"
+
+msgid "Search Online"
+msgstr "Çevrimiçi Ara"
+
+msgid "Search online..."
+msgstr "Çevrimiçi ara..."
+
+msgid "Sync with audio"
+msgstr "Sesle senkronize et"
+
+msgid "Searching..."
+msgstr "Aranıyor..."
+
+msgid "Seek Back (30s)"
+msgstr "30 sn Geri"
+
+msgid "Seek Back (5s)"
+msgstr "5 sn Geri"
+
+msgid "Seek Forward (30s)"
+msgstr "30 sn İleri"
+
+msgid "Seek Forward (5s)"
+msgstr "5 sn İleri"
+
+msgid "Settings"
+msgstr "Ayarlar"
+
+msgid "Shadow"
+msgstr "Gölge"
+
+msgid "Shortcuts"
+msgstr "Kısayollar"
+
+msgid "Size"
+msgstr "Boyut"
+
+msgid "Sleep Timer"
+msgstr "Uyku Zamanlayıcısı"
+
+msgid "Some lines could not be translated — the service was busy. Translate again to fill them in."
+msgstr "Bazı satırlar çevrilemedi — hizmet meşguldü. Doldurmak için yeniden çevirin."
+
+msgid "Speed Down"
+msgstr "Hızı Azalt"
+
+msgid "Speed Up"
+msgstr "Hızı Artır"
+
+msgid "Speed"
+msgstr "Hız"
+
+msgid "Style"
+msgstr "Stil"
+
+msgid "Subtitle Encoding"
+msgstr "Altyazı Kodlaması"
+
+msgid "Subtitle Style"
+msgstr "Altyazı Stili"
+
+msgid "Subtitles"
+msgstr "Altyazılar"
+
+msgid "Text Color"
+msgstr "Metin Rengi"
+
+msgid "Text"
+msgstr "Metin"
+
+msgid "The file changed while its subtitles were being translated."
+msgstr "Altyazılar çevrilirken dosya değişti."
+
+msgid "These subtitles are image-based and can't be translated."
+msgstr "Bu altyazılar görüntü tabanlı (PGS) ve dosyada metin altyazı yok; çevrilemez. Çevrim içi arama ile metin altyazı bulabilirsiniz."
+
+msgid "Tracks"
+msgstr "Parçalar"
+
+msgid "Translate"
+msgstr "Çevir"
+
+msgid "Translation failed — the service is busy. Try again in a moment."
+msgstr "Çeviri başarısız — hizmet meşgul. Biraz sonra tekrar deneyin."
+
+msgid "Treble"
+msgstr "Tiz"
+
+msgid "Update installed — restart to apply."
+msgstr "Güncelleme yüklendi — uygulamak için yeniden başlatın."
+
+msgid "Updates"
+msgstr "Güncellemeler"
+
+msgid "Version {} is available."
+msgstr "{} sürümü mevcut."
+
+msgid "Video playback is unavailable"
+msgstr "Video oynatma kullanılamıyor"
+
+msgid "Video player"
+msgstr "Video oynatıcı"
+
+msgid "Video"
+msgstr "Video"
+
+msgid "Vocal"
+msgstr "Vokal"
+
+msgid "Volume Boost"
+msgstr "Ses Yükseltme"
+
+msgid "Volume Down"
+msgstr "Sesi Kıs"
+
+msgid "Volume Up"
+msgstr "Sesi Aç"
+
+msgid "Volume"
+msgstr "Ses Düzeyi"
+
+msgid "You're on the latest version."
+msgstr "En son sürümü kullanıyorsunuz."
+
+msgid "Zoom"
+msgstr "Yakınlaştırma"
+
+msgid "sec"
+msgstr "sn"
+
+msgid "{} min"
+msgstr "{} dk"

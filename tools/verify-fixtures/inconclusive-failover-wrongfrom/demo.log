@@ -1,0 +1,18 @@
+home-state at start: 2
+search: ok | first: Game of Thrones [2011] x
+open key 1: Some(("Game of Thrones", "<url>", "DDizimag"))
+source list:
+    0:Instant Download | 1080p | 1080p *
+    1:Pixeldrain | 1080p | 1080p
+pick source 'pixeldrain' -> 0
+[pick] 2.10s
+[  5s] t+ host=h.example pts=105 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 10s] t+ host=h.example pts=110 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 15s] t+ host=h.example pts=115 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 20s] t+ host=h.example pts=120 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 25s] t+ host=h.example pts=125 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 30s] t+ host=h.example pts=130 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+mpv frame-drop-count = 1
+mpv decoder-frame-drop-count = 0
+after back: has-file=false page=home continue=1
+DONE

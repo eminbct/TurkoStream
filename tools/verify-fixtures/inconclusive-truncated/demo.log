@@ -1,0 +1,9 @@
+home-state at start: 2
+search: ok | first: Game of Thrones [2011] x
+source list:
+    0:Instant Download | 1080p | 1080p *
+    1:Pixeldrain | 1080p | 1080p
+pick source 'pixeldrain' -> 1
+[pick] 2.10s
+[  5s] t+ host=h.example pts=100 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 10s] t+ host=h.example pts=105 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no

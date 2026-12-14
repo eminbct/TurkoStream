@@ -1,0 +1,29 @@
+# Derleme / paket çıktıları
+/target/
+/dist/
+/binaries/
+/engine/
+/media/
+/data/
+/references/
+/assets/nv-probe.mp4
+/srv.pid
+
+# Gizli anahtarlar
+/.keys/
+*.key
+*.pem
+
+# Yerel araç / oturum dosyaları
+/.claude/
+/.agents/
+/.gemini/
+/.cbmignore
+/.work/
+/CLAUDE.md
+/AGENTS.md
+/docs/CLAUDE_DEVIR.md
+/docs/OPERATION_*.md
+/docs/NVIDIA_MOTION.md
+/docs/NVIDIA_TEST_TR.md
+/docs/codex-plan/

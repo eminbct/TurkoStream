@@ -1,0 +1,118 @@
+import { ContentTransition } from "ts.slint";
+import { Ic } from "icons.slint";
+import { MenuItem, MenuSep, MenuSurface, VScroll } from "widgets.slint";
+import { Shell } from "shell.slint";
+import { PlayerState, RatioRow, Catalog } from "state.slint";
+
+// The right-click / hamburger context menu. Subtitles, audio and speed live
+// on the bottom bar only (no duplicates here). Reads/writes shared state through
+// PlayerState; the actions it triggers are declared as callbacks here and
+// forwarded to the window's handlers at the instantiation site.
+export component ContextMenu inherits Rectangle {
+    section := ContentTransition { key: PlayerState.ctx-page; }
+
+    in property <float> pop;
+    callback open-info();
+    callback set-display-profile(string);
+    callback seek-chapter(int);
+    callback set-aspect(string);
+    callback set-sleep(int);
+    callback cancel-sleep();
+
+    property <[RatioRow]> ratios: [
+        { value: "-1", label: "Auto" }, { value: "16:9", label: "16:9" }, { value: "4:3", label: "4:3" },
+        { value: "21:9", label: "21:9" }, { value: "16:10", label: "16:10" }, { value: "5:4", label: "5:4" },
+        { value: "1:1", label: "1:1" }, { value: "2.35:1", label: "2.35:1" }, { value: "2.39:1", label: "2.39:1" },
+    ];
+    // What each profile is for, shown beside its name.
+    property <[{ id: string, label: string, hint: string }]> profiles: [
+        { id: "original", label: "Orijinal", hint: "Nötr" }, { id: "cinematic", label: "Sinematik", hint: "Yumuşak renk" },
+        { id: "vivid", label: "Canlı", hint: "Doygun" }, { id: "dark", label: "Karanlık sahneler", hint: "Gölge detayı" },
+        { id: "night", label: "Gece", hint: "Göz yormaz" }, { id: "custom", label: "Özel", hint: "Kendi ayarın" },
+    ];
+    property <[int]> sleep-options: [5, 10, 15, 20, 30, 45, 60, 90];
+
+    // Backdrop: a click anywhere off the card dismisses.
+    TouchArea {
+        enabled: PlayerState.ctx-show;
+        clicked => { PlayerState.ctx-show = false; }
+        pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { PlayerState.ctx-show = false; } }
+    }
+    card := MenuSurface {
+        anchor: clamp((PlayerState.ctx-x - self.x) / self.width, 0, 1);
+        anchor-y: clamp((PlayerState.ctx-y - self.y) / max(self.height, 1px), 0, 1);
+        pop: root.pop; leaving: !PlayerState.ctx-show;
+        width: 244px;
+        // Never taller than the window — scroll the body when the menu doesn't fit.
+        height: min(pinned.preferred-height + menucol.preferred-height, root.height - 16px);
+        x: clamp(PlayerState.ctx-x, 8px, root.width - self.width - 8px);
+        y: (PlayerState.ctx-y + self.height > root.height - 8px) ? max(8px, PlayerState.ctx-y - self.height) : min(PlayerState.ctx-y, root.height - self.height - 8px);
+        VerticalLayout {
+        // Pinned actions: on the main page the Open items stay put while the rest
+        // of the menu scrolls beneath them. Zero-height on sub-pages.
+        pinned := VerticalLayout {
+            if PlayerState.ctx-page == "main": VerticalLayout {
+                opacity: 0.25 + 0.75 * section.progress;
+                padding-top: 8px;
+                MenuItem { icon: Ic.arrow-back; label: "Kataloğa dön"; key-hint: "Ctrl+K"; clicked => { PlayerState.ctx-show = false; Shell.player-back(); } }
+                MenuSep {}
+            }
+        }
+        VScroll {
+        vertical-stretch: 1;
+        menucol := VerticalLayout {
+            padding-top: PlayerState.ctx-page == "main" ? 0px : 8px; padding-bottom: 8px;
+            if PlayerState.ctx-page == "main": VerticalLayout {
+                opacity: 0.25 + 0.75 * section.progress;
+                if PlayerState.chapters.length > 0: MenuItem { icon: Ic.segment; label: @tr("Chapters"); arrow: true; clicked => { PlayerState.ctx-page = "chapters"; } }
+                MenuItem { icon: Ic.aspect; label: @tr("Aspect Ratio"); arrow: true; clicked => { PlayerState.ctx-page = "aspect"; } }
+                MenuSep {}
+                MenuItem { icon: Ic.tune; label: "Görüntü profili"; value-hint: PlayerState.profile-label; arrow: true; clicked => { PlayerState.ctx-page = "profile"; } }
+                MenuItem { icon: Ic.info; label: @tr("Media Info"); key-hint: "I"; clicked => { root.open-info(); PlayerState.ctx-show = false; } }
+                MenuSep {}
+                MenuItem {
+                    icon: Ic.timer; label: @tr("Sleep Timer"); active: PlayerState.sleep-remaining != "";
+                    value-hint: PlayerState.sleep-remaining; arrow: PlayerState.sleep-remaining == "";
+                    clicked => { PlayerState.ctx-page = "sleep"; }
+                }
+                MenuItem { icon: Ic.settings; label: @tr("Settings"); clicked => { PlayerState.active-panel = "settings"; PlayerState.ctx-show = false; } }
+            }
+            if PlayerState.ctx-page == "chapters": VerticalLayout {
+                opacity: 0.25 + 0.75 * section.progress;
+                MenuItem { label: "←  " + @tr("Chapters"); clicked => { PlayerState.ctx-page = "main"; } }
+                MenuSep {}
+                for ch[i] in PlayerState.chapters: MenuItem {
+                    show-check: true; checked: ch.current;
+                    label: ch.title; key-hint: Catalog.fmt-time(ch.time); active: ch.current;
+                    clicked => { root.seek-chapter(i); PlayerState.ctx-show = false; }
+                }
+            }
+            if PlayerState.ctx-page == "aspect": VerticalLayout {
+                opacity: 0.25 + 0.75 * section.progress;
+                MenuItem { label: "←  " + @tr("Aspect Ratio"); clicked => { PlayerState.ctx-page = "main"; } }
+                MenuSep {}
+                for r in root.ratios: MenuItem { show-check: true; checked: r.value == PlayerState.current-aspect; active: r.value == PlayerState.current-aspect; label: r.value == "-1" ? @tr("Auto") : r.label; clicked => { root.set-aspect(r.value); PlayerState.ctx-show = false; } }
+            }
+            if PlayerState.ctx-page == "profile": VerticalLayout {
+                opacity: 0.25 + 0.75 * section.progress;
+                MenuItem { label: "←  Görüntü profili"; clicked => { PlayerState.ctx-page = "main"; } }
+                MenuSep {}
+                for p in root.profiles: MenuItem {
+                    show-check: true; checked: p.id == PlayerState.display-profile; active: p.id == PlayerState.display-profile;
+                    label: p.label; enabled: !PlayerState.hdr || p.id == "original" || p.id == "custom";
+                    value-hint: (PlayerState.hdr && p.id != "original" && p.id != "custom") ? "HDR'de kapalı" : p.hint;
+                    clicked => { root.set-display-profile(p.id); PlayerState.ctx-show = false; }
+                }
+            }
+            if PlayerState.ctx-page == "sleep": VerticalLayout {
+                opacity: 0.25 + 0.75 * section.progress;
+                MenuItem { label: "←  " + @tr("Sleep Timer"); clicked => { PlayerState.ctx-page = "main"; } }
+                MenuSep {}
+                if PlayerState.sleep-remaining != "": MenuItem { icon: Ic.close-x; label: @tr("Cancel"); value-hint: PlayerState.sleep-remaining; clicked => { root.cancel-sleep(); PlayerState.ctx-show = false; } }
+                for m in root.sleep-options: MenuItem { show-check: true; checked: PlayerState.sleep-min == m; active: PlayerState.sleep-min == m; label: @tr("{} min", m); clicked => { root.set-sleep(m); PlayerState.ctx-show = false; } }
+            }
+        }
+        }
+        }
+    }
+}

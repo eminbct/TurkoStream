@@ -1,0 +1,29 @@
+home-state at start: 2
+search: ok | first: Game of Thrones [2011] x
+open key 123: Some(("Game of Thrones (Season 1-8) (2011)", "<url>", "UHDmovies"))
+picked: season="1. Sezon" ep-num=2
+now=S1 · B2 — The Kingsroad | prev=true next=true next-label=S1 · B3 — Lord Snow | info=8 sezon · 73 bölüm
+source list:
+    0:Driveseed[Cloud] | Driveseed[Cloud] | 1080p *
+[play-5s] 1.22s
+fusion-trigger round=0: now=S1 · B2 — The Kingsroad | prev=true next=true next-label=S1 · B3 — Lord Snow
+[  5s] t+ host=h.example pts=1106.315 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 10s] t+ host=h.example pts=1111.320 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 15s] t+ host=h.example pts=1116.325 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 20s] t+ host=h.example pts=1121.330 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 25s] t+ host=h.example pts=1126.335 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 30s] t+ host=h.example pts=1131.340 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[next] 4.21s
+now=S1 · B3 — Lord Snow | prev=true next=true next-label=S1 · B4 — Cripples | info=8 sezon · 73 bölüm
+[play-5s] 6.06s
+fusion-trigger round=1: now=S1 · B3 — Lord Snow | prev=true next=true next-label=S1 · B4 — Cripples
+[  5s] t+ host=h.example pts=10.135 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 10s] t+ host=h.example pts=15.140 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 15s] t+ host=h.example pts=100.621 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 20s] t+ host=h.example pts=105.626 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 25s] t+ host=h.example pts=110.631 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 30s] t+ host=h.example pts=115.636 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+mpv frame-drop-count = 0
+mpv decoder-frame-drop-count = 0
+after back: has-file=false page=detail continue=2
+DONE

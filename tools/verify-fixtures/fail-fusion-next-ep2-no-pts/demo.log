@@ -1,0 +1,23 @@
+home-state at start: 2
+search: ok | first: Game of Thrones [2011] x
+open key 123: Some(("Game of Thrones (Season 1-8) (2011)", "<url>", "UHDmovies"))
+picked: season="1. Sezon" ep-num=2
+now=S1 · B2 — The Kingsroad | prev=true next=true next-label=S1 · B3 — Lord Snow
+source list:
+    0:Driveseed[Cloud] | Driveseed[Cloud] | 1080p *
+[play-5s] 1.22s
+fusion-trigger round=0: now=S1 · B2 — The Kingsroad | prev=true
+[  5s] t+ host=h.example pts=105.0 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 10s] t+ host=h.example pts=110.0 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 15s] t+ host=h.example pts=115.0 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 20s] t+ host=h.example pts=120.0 paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[next] 4.21s
+now=S1 · B3 — Lord Snow | prev=true next=true
+[play-5s] 6.06s
+fusion-trigger round=1: now=S1 · B3 — Lord Snow | prev=true
+[  5s] t+ host=h.example pts=- paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+[ 10s] t+ host=h.example pts=- paused-for-cache=no cache-duration=30 cache-speed=1 idle=no fw-bytes=1 dropped=0 dec-dropped=0 seekable=yes eof=no
+mpv frame-drop-count = 0
+mpv decoder-frame-drop-count = 0
+after back: has-file=false page=detail continue=2
+DONE
