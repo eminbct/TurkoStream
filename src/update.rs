@@ -1,12 +1,11 @@
 //! Self-update. The app checks a small JSON feed published with each GitHub
-//! release and, when a newer build exists, downloads just the new binary,
-//! verifies its SHA-256 digest against the feed and swaps it in place (the
-//! per-user install dir is writable without elevation). The download is only
-//! accepted from this repository's release URLs over HTTPS, and a binary whose
-//! digest is missing or does not match is never installed.
-//!
-//! Only the app binary is fetched; the bundled `libmpv-2.dll` / `ffmpeg.exe`
-//! stay untouched (a libmpv bump ships a fresh installer).
+//! release and, when a newer build exists, downloads it, verifies its SHA-256
+//! digest against the feed and installs it. On Windows the download is the
+//! release's `TurkoStream-<ver>-Setup.exe`, which is run silently over the
+//! current install directory (so the DLLs and engine files update together);
+//! on Unix the single binary is swapped in place. The download is only accepted
+//! from this repository's release URLs over HTTPS, and a file whose digest is
+//! missing or does not match is never run.
 
 use std::sync::OnceLock;
 
@@ -20,17 +19,18 @@ const REPO: &str = "eminbct/TurkoStream";
 /// platform reads as "no update" for the others rather than as a broken feed.
 const PLATFORM_KEY: &str = if cfg!(windows) { "windows-x86_64" } else { "linux-x86_64" };
 
-/// Name for the downloaded binary while it is staged in the temp directory.
-/// Windows refuses to execute an extension-less file, and `self_replace` runs
-/// it; Unix has no such rule and an `.exe` there would just be a lie.
+/// Name for the downloaded file while it is staged in the temp directory.
+/// Windows refuses to execute an extension-less file; Unix has no such rule
+/// and an `.exe` there would just be a lie.
 #[cfg(windows)]
-const STAGED_NAME: &str = "turkostream-update.exe";
+const STAGED_NAME: &str = "turkostream-setup-update.exe";
 #[cfg(unix)]
 const STAGED_NAME: &str = "turkostream-update";
 
 /// The release feed: a small JSON manifest uploaded with each GitHub release.
 /// Schema: `{ version, platforms: { "windows-x86_64": { url, sha256 } } }`, where
-/// `sha256` is the lowercase hex SHA-256 of that platform's binary.
+/// `sha256` is the lowercase hex SHA-256 of the file at `url` (the Setup.exe on
+/// Windows).
 const UPDATE_FEED: &str = "https://github.com/eminbct/TurkoStream/releases/latest/download/latest.json";
 
 /// The only URL prefix a binary may be downloaded from.
@@ -124,11 +124,36 @@ pub async fn download_and_apply(info: &UpdateInfo) -> Result<(), String> {
     verify_sha256(&bytes, &info.sha256)?;
     let staged = std::env::temp_dir().join(STAGED_NAME);
     std::fs::write(&staged, &bytes).map_err(|e| format!("Güncelleme dosyası yazılamadı: {e}"))?;
-    let swapped = self_replace::self_replace(&staged).map_err(|e| describe_replace_error(&e));
-    // Remove the staging copy either way — a failed swap should not leave a
-    // verified binary sitting in the temp directory.
-    let _ = std::fs::remove_file(&staged);
-    swapped
+    #[cfg(windows)]
+    {
+        // The installer runs on relaunch(); remember which digest it must still have.
+        *STAGED_SHA256.lock().unwrap_or_else(|e| e.into_inner()) = Some(info.sha256.clone());
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        let swapped = self_replace::self_replace(&staged).map_err(|e| describe_replace_error(&e));
+        // A failed swap should not leave a verified binary in the temp directory.
+        let _ = std::fs::remove_file(&staged);
+        swapped
+    }
+}
+
+/// Digest of the staged Setup.exe, set once it has been downloaded and verified.
+#[cfg(windows)]
+static STAGED_SHA256: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Arguments for the silent in-place installer run: keeps the user's install
+/// directory and has Setup close the running app's files.
+#[cfg(any(windows, test))]
+fn installer_args(install_dir: &std::path::Path) -> Vec<String> {
+    vec![
+        "/SILENT".into(),
+        "/SUPPRESSMSGBOXES".into(),
+        "/NORESTART".into(),
+        "/CLOSEAPPLICATIONS".into(),
+        format!("/DIR=\"{}\"", install_dir.display()),
+    ]
 }
 
 /// How this build is installed, as the token the About page switches on:
@@ -181,6 +206,7 @@ fn exe_dir_accepts_new_files(exe: &std::path::Path) -> bool {
 /// there is unusual. On Unix the binary is as likely to sit under `/usr`, owned
 /// by root and managed by a package — where no retry will ever succeed and the
 /// honest answer is to say so and point at the release page.
+#[cfg(unix)]
 fn describe_replace_error(e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::PermissionDenied {
         return "Çalışan uygulama dosyasını değiştirme izni yok; yeni sürümü sürüm sayfasından elle indirin".to_owned();
@@ -200,21 +226,41 @@ fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
     }
 }
 
-/// Relaunch the (just-replaced) executable and let the caller quit the current
-/// one, so the new image takes over. TurkoStream isn't single-instance, so a plain
-/// fresh launch is all that's needed.
+/// Hand over to the new build and let the caller quit the current one.
+/// Windows: run the verified, staged Setup.exe silently over the current
+/// install directory (Setup relaunches the app when it finishes). Unix: the
+/// binary was already swapped, so just start it again.
 pub fn relaunch() {
     let Ok(exe) = std::env::current_exe() else { return };
-    let mut child = std::process::Command::new(exe);
-    // Detach, so the new image is not tied to this process's console or job. A
-    // Unix child already outlives its parent, so there is nothing to add there.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        child.creation_flags(DETACHED_PROCESS);
+        let staged = std::env::temp_dir().join(STAGED_NAME);
+        let expected = STAGED_SHA256.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let intact = match (expected, std::fs::read(&staged)) {
+            (Some(want), Ok(bytes)) => verify_sha256(&bytes, &want).is_ok(),
+            _ => false,
+        };
+        if intact {
+            if let Some(dir) = exe.parent() {
+                let mut cmd = std::process::Command::new(&staged);
+                for a in installer_args(dir) {
+                    cmd.raw_arg(a);
+                }
+                cmd.creation_flags(DETACHED_PROCESS);
+                if cmd.spawn().is_ok() {
+                    return;
+                }
+            }
+        }
+        // No usable installer: never run an unverified file — just reopen the app.
+        let _ = std::process::Command::new(exe).creation_flags(DETACHED_PROCESS).spawn();
     }
-    let _ = child.spawn();
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new(exe).spawn();
+    }
 }
 
 /// Open the releases page in the default browser (no console window). Offered as
@@ -241,7 +287,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const URL: &str = "https://github.com/eminbct/TurkoStream/releases/download/v9.0.0/TurkoStream.exe";
+    const URL: &str = "https://github.com/eminbct/TurkoStream/releases/download/v9.0.0/TurkoStream-9.0.0-Setup.exe";
     const H: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
     fn feed(version: &str, url: &str, sha: serde_json::Value) -> serde_json::Value {
@@ -276,6 +322,16 @@ mod tests {
         assert!(parse_feed(&feed("0.3.0", URL, json!(null)), "0.2.1").is_err());
         assert!(parse_feed(&feed("0.3.0", URL, json!("abc")), "0.2.1").is_err());
         assert!(parse_feed(&feed("0.3.0", "https://evil.io/a.exe", json!(H)), "0.2.1").is_err());
+    }
+
+    #[test]
+    fn installer_args_keep_install_dir_and_close_apps() {
+        let a = installer_args(std::path::Path::new(r"C:\Users\x y\TurkoStream"));
+        assert!(a.contains(&"/SILENT".to_owned()));
+        assert!(a.contains(&"/CLOSEAPPLICATIONS".to_owned()));
+        assert!(a.contains(&"/NORESTART".to_owned()));
+        assert!(a.contains(&"/SUPPRESSMSGBOXES".to_owned()));
+        assert_eq!(a.last().unwrap(), r#"/DIR="C:\Users\x y\TurkoStream""#);
     }
 
     #[test]

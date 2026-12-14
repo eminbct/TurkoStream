@@ -116,8 +116,8 @@ pub(crate) fn spawn_mpv(
         // The condition is the point. Registration rewrites the machine's
         // associations to whichever executable is running, and doing that at
         // startup meant any copy claimed every video on the system before
-        // knowing whether it could open one. The release publishes a bare
-        // `TurkoStream.exe` for the updater to swap in; downloaded and run from a
+        // knowing whether it could open one. A bare
+        // `TurkoStream.exe`, downloaded and run from a
         // folder with no libmpv beside it, that copy left every film pointing at
         // a program that cannot play films — worse than the error window it
         // shows for itself, because the damage outlives the process. Reaching

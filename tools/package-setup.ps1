@@ -30,17 +30,18 @@ if (!$iscc) { throw 'ISCC.exe yok: winget install --id JRSoftware.InnoSetup -e' 
 & $iscc "/DAppVersion=$ver" 'installer\turkostream.iss'
 if ($LASTEXITCODE) { throw 'ISCC başarısız' }
 
-# Güncelleme paketi: TurkoStream.exe + latest.json (SHA-256 zorunlu doğrulama).
+# Güncelleme paketi: yalnızca Setup.exe + latest.json (SHA-256 zorunlu doğrulama).
 New-Item -ItemType Directory -Force dist | Out-Null
-Copy-Item "$rel\TurkoStream.exe" 'dist\TurkoStream.exe' -Force
-$sha = (Get-FileHash 'dist\TurkoStream.exe' -Algorithm SHA256).Hash.ToLower()
+$setup = "dist\TurkoStream-$ver-Setup.exe"
+if (Test-Path 'dist\TurkoStream.exe') { Remove-Item 'dist\TurkoStream.exe' -Force }
+$sha = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
 $feed = [ordered]@{
   version   = $ver
   platforms = [ordered]@{ 'windows-x86_64' = [ordered]@{
-    url    = "https://github.com/eminbct/TurkoStream/releases/download/v$ver/TurkoStream.exe"
+    url    = "https://github.com/eminbct/TurkoStream/releases/download/v$ver/TurkoStream-$ver-Setup.exe"
     sha256 = $sha } }
 }
 [IO.File]::WriteAllText((Join-Path $root 'dist\latest.json'), ($feed | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
-foreach ($f in "dist\TurkoStream-$ver-Setup.exe", 'dist\TurkoStream.exe', 'dist\latest.json') {
+foreach ($f in "dist\TurkoStream-$ver-Setup.exe", 'dist\latest.json') {
   Get-Item $f | ForEach-Object { '{0} {1:N1} MB' -f $_.FullName, ($_.Length/1MB) }
 }

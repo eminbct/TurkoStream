@@ -26,6 +26,8 @@ Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+CloseApplicationsFilter=*.exe,*.dll
+RestartApplications=no
 
 [Languages]
 Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
@@ -43,3 +45,4 @@ Name: "{autodesktop}\TurkoStream"; Filename: "{app}\TurkoStream.exe"; Tasks: des
 
 [Run]
 Filename: "{app}\TurkoStream.exe"; Description: "{cm:LaunchProgram,TurkoStream}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\TurkoStream.exe"; Flags: nowait skipifnotsilent

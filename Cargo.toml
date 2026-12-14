@@ -1,6 +1,6 @@
 [package]
 name = "kasmayanstream"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "TurkoStream — video player and CloudStream catalog (libmpv + Slint). Single window, frameless, GPU video."
 authors = ["Ohgawa"]
@@ -42,7 +42,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # (verify-only — no signing, keeps the binary lean).
 minisign-verify = "0.2"
 # Swap the running exe in place for the downloaded update (rename-self trick),
-# so a self-update fetches just TurkoStream.exe, not the whole installer.
+# so a Unix self-update swaps just the binary (Windows runs the Setup.exe instead).
 self-replace = "1"
 urlencoding = "2"
 flate2 = "1"
