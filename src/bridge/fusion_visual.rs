@@ -50,6 +50,12 @@ pub(crate) struct Shared {
     /// A main-source prefill was started for this capture (once per capture).
     pub prefill: std::sync::atomic::AtomicBool,
     pub extended: std::sync::atomic::AtomicBool,
+    /// One bounded, independently decoded window per uninterrupted capture.
+    pub still_window: tokio::sync::OnceCell<Option<Vec<visual::Frame>>>,
+    /// The playing video's own window inside the film (start, frames): read
+    /// once per capture, shared by the candidates; a failure is not kept.
+    pub interior_main: tokio::sync::OnceCell<(f64, Vec<visual::Frame>)>,
+    pub interior_ahead: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -282,6 +288,8 @@ pub(crate) struct RefStats {
     /// A local film-rate mismatch needs an independent, distant offset.
     pub verify_rate: bool,
     pub second_live: bool,
+    /// The lock came from an interior scene after a weak opening.
+    pub interior_lock: bool,
     pub tempo: Option<f64>,
     pub original_clock: Option<visual::Outcome>,
     /// The candidate's average rate (bits/s): size over duration, or the HLS
@@ -425,6 +433,8 @@ impl RefReader {
         // (libmpv, untimed + cache: 147 of 250 frames). After it, the queue is
         // drained without waiting until it is empty.
         let mut ended = false;
+        // A cut download mpv's ffmpeg has not said it resumes.
+        let mut cut = false;
         loop {
             if !alive() {
                 return Err("iptal".into());
@@ -445,6 +455,10 @@ impl RefReader {
                     if prefix == "overflow" {
                         st.overflow = true;
                         progress(&st);
+                    } else if text.contains("Will reconnect at") {
+                        cut = false;
+                    } else if text.contains("Stream ends prematurely") {
+                        cut = true;
                     } else if let Some(why) = (prefix != "vf" && prefix != "cplayer").then(|| crate::services::fusion::sync::damaged_read(&text)).flatten() {
                         // A skipped HLS segment or a cut read: the frames
                         // around the hole are no evidence (same rule as the
@@ -483,6 +497,10 @@ impl RefReader {
                 MPV_EVENT_SHUTDOWN => return Err("mpv kapandı".into()),
                 _ => {}
             }
+        }
+        if cut {
+            tracing::info!("fusion: visual reference read cut short");
+            return Err("referans okuması bozuk: akış erken bitti".into());
         }
         st.frames += cap.lock().map_or(0, |mut c| c.add(batch));
     }

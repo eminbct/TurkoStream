@@ -72,6 +72,7 @@ fn demote_self() {
 
 /// Build isolated HTTP input arguments for ffmpeg. Only called for HTTP(S) URLs
 /// (local files fail on `-reconnect` with "Option reconnect not found").
+/// No `-reconnect_streamed`: a playlist without a length would loop forever.
 fn http_input_args(ctx: &HttpCtx) -> Vec<String> {
     if !ctx.is_http() {
         return Vec::new();
@@ -84,8 +85,6 @@ fn http_input_args(ctx: &HttpCtx) -> Vec<String> {
         "-rw_timeout",
         "15000000",
         "-reconnect",
-        "1",
-        "-reconnect_streamed",
         "1",
         "-reconnect_delay_max",
         "3",
@@ -2266,7 +2265,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-extension_picky", "0"]));
         assert!(args.windows(2).any(|w| w == ["-rw_timeout", "15000000"]));
         assert!(args.windows(2).any(|w| w == ["-reconnect", "1"]));
-        assert!(args.windows(2).any(|w| w == ["-reconnect_streamed", "1"]));
+        assert!(!args.iter().any(|a| a == "-reconnect_streamed"));
         assert!(args.windows(2).any(|w| w == ["-reconnect_delay_max", "3"]));
         assert!(args.windows(2).any(|w| w == ["-tls_verify", "1"]));
         assert!(args.windows(2).any(|w| w == ["-user_agent", "CustomUA/1.0"]));

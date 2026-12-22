@@ -147,6 +147,46 @@ pub(crate) fn remember_hls_for_test(ctx: &HttpCtx) {
     remember_hls(ctx);
 }
 
+// Contexts whose body was a checked playlist. Only for these (and the relaxed
+// ones) may HLS demuxer options be passed: ffmpeg fails any other input on them.
+static HLS_SEEN: std::sync::LazyLock<Mutex<HashSet<u64>>> = std::sync::LazyLock::new(Default::default);
+
+fn hls_certain(ctx: &HttpCtx) -> bool {
+    lax_hls(ctx) || HLS_SEEN.lock().is_ok_and(|s| s.contains(&digest((&ctx.url, &ctx.headers))))
+}
+
+fn seen_hls(ctx: &HttpCtx) {
+    if let Ok(mut s) = HLS_SEEN.lock() {
+        if s.len() >= 256 { s.clear(); }
+        s.insert(digest((&ctx.url, &ctx.headers)));
+    }
+}
+
+/// A rendition of a checked master: a playlist too, read with its parent's
+/// demuxer mode (a master's relaxed mode does not follow by url).
+fn child_ctx(parent: &HttpCtx, url: String) -> HttpCtx {
+    let child = HttpCtx { headers: headers_for(parent, &url), url };
+    if lax_hls(parent) { remember_hls(&child) } else { seen_hls(&child) }
+    child
+}
+
+/// ffmpeg's HLS demuxer refusing a segment by its name.
+fn extension_refused(stderr: &str) -> bool {
+    ["allowed_segment_extensions", "allowed_extensions", "mismatches allowed extensions"].iter().any(|m| stderr.contains(m))
+}
+
+/// A refusal of a strict run (`args` without the relaxed mode): the mode is
+/// turned on for this url and the caller runs once more. The next run's args
+/// have it, so this is true once per read.
+fn lift(src: &Source, args: &[String], stderr: &str) -> bool {
+    let refused = src.ctx.is_http() && !args.iter().any(|a| a == "-extension_picky") && extension_refused(stderr);
+    if refused {
+        tracing::debug!(host = %host(src), "fusion: hls segment extensions lifted");
+        remember_hls(&src.ctx);
+    }
+    refused
+}
+
 fn remember_hls(ctx: &HttpCtx) {
     if let Some(origin) = super::origin(&ctx.url) {
         if let Ok(mut origins) = HLS_ORIGINS.lock() {
@@ -175,12 +215,29 @@ pub(super) fn input_args(src: &Source, start: f64, len: Option<f64>, audio_only:
         if src.ctx.url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
             a.extend(["-tls_verify", "1"].map(String::from));
         }
-        a.extend(["-rw_timeout", "15000000", "-reconnect", "0"].map(String::from));
-        if !src.ctx.headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
-            a.push("-user_agent".into());
-            a.push(crate::mpv::player::DEFAULT_USER_AGENT.into());
+        a.extend(["-rw_timeout", "15000000"].map(String::from));
+        // A playlist is never reconnected: without a Content-Length ffmpeg takes
+        // its end for a cut (measured: ~2000 requests in 12 s with
+        // `-reconnect_streamed`, no segment ever read). Segments are asked for
+        // again by the demuxer. An unknown body may still be a playlist, hence
+        // no `-reconnect_streamed` there either.
+        if hls_certain(&src.ctx) {
+            a.extend(["-seg_max_retry", "4"].map(String::from));
+        } else {
+            a.extend(["-reconnect", "1", "-reconnect_delay_max", "2"].map(String::from));
         }
-        let h = src.ctx.ffmpeg_headers();
+        // A value with CR/LF would add header lines of its own.
+        let clean = |v: &str| !v.contains(['\r', '\n']);
+        a.push("-user_agent".into());
+        a.push(src.ctx.header("user-agent").filter(|v| clean(v)).unwrap_or(crate::mpv::player::DEFAULT_USER_AGENT).into());
+        if let Some(r) = src.ctx.header("referer").filter(|v| clean(v)) {
+            a.push("-referer".into());
+            a.push(r.into());
+        }
+        let h: String = src.ctx.headers.iter()
+            .filter(|(k, v)| !k.eq_ignore_ascii_case("user-agent") && !k.eq_ignore_ascii_case("referer") && clean(k) && clean(v))
+            .map(|(k, v)| format!("{}: {v}\r\n", super::canonical(k)))
+            .collect();
         if !h.is_empty() {
             a.push("-headers".into());
             a.push(h);
@@ -291,7 +348,8 @@ fn tap(tag: &str) -> String {
 /// read as another cut (`OtherEdit`). A read cut by the network mid-stream
 /// is no window either. Either way: no evidence, a failed read.
 pub(crate) fn damaged_read(stderr: &str) -> Option<&'static str> {
-    const MARKS: [(&str, &str); 6] = [
+    const MARKS: [(&str, &str); 7] = [
+        ("Failed to reconnect", "bağlantı kesildi"),
         ("Failed to open segment", "segment atlandı"),
         ("failed too many times, skipping", "segment atlandı"),
         ("Stream ends prematurely", "akış erken bitti"),
@@ -300,6 +358,37 @@ pub(crate) fn damaged_read(stderr: &str) -> Option<&'static str> {
         ("Connection reset", "bağlantı kesildi"),
     ];
     MARKS.iter().find(|(m, _)| stderr.contains(m)).map(|(_, why)| *why)
+}
+
+/// The HTTP status or demuxer refusal behind a failed read.
+fn http_fault(stderr: &str) -> Option<&'static str> {
+    if extension_refused(stderr) {
+        return Some("uzantı reddi");
+    }
+    let has = |code: &str| stderr.contains(&format!("HTTP error {code}")) || stderr.contains(&format!("Server returned {code}"));
+    [("403", "403"), ("404", "404"), ("5", "5xx")].into_iter().find(|(c, _)| has(c)).map(|(_, why)| why)
+}
+
+/// [`damaged_read`] over one run's whole log, with the server's status. Two
+/// lines that are no damage (measured, every byte back): a cut download that
+/// `-reconnect` resumed, and, `retried` (`-seg_max_retry`), a segment's failed
+/// attempt that was not the last (the given-up one says "skipping").
+fn run_damage(stderr: &str, retried: bool) -> Option<String> {
+    let mut cut: Vec<&str> = Vec::new();
+    let mut kept = String::new();
+    for l in stderr.lines() {
+        let at = l.split_once("] ").map_or("", |(c, _)| c);
+        if l.contains("Stream ends prematurely") {
+            cut.push(at);
+        } else if l.contains("Will reconnect at") {
+            cut.retain(|c| *c != at);
+        } else if !(retried && l.contains("Failed to open segment")) {
+            kept.push_str(l);
+            kept.push('\n');
+        }
+    }
+    let why = damaged_read(&kept).or_else(|| (!cut.is_empty()).then_some("akış erken bitti"))?;
+    Some(http_fault(stderr).map_or_else(|| why.to_owned(), |f| format!("{why}: {f}")))
 }
 
 /// `len` seconds of stereo-downmixed audio from `start`, 8 kHz, as mid/side,
@@ -311,24 +400,39 @@ async fn pcm(src: &Source, start: f64, len: f64) -> Result<(Pcm, u64), String> {
     let ff = ffmpeg_path().await?;
     let map = src.track();
     let graph = format!("[{map}]{};[ow]aformat=channel_layouts=stereo,aresample={RATE},aformat=sample_fmts=flt[out]", tap("w"));
-    let mut c = cmd(&ff);
-    // `-copyts`: without it ffmpeg's HLS input seek lands on the segment's
-    // start and is not trimmed to `start` (seconds off, measured on a local
-    // HLS copy of a file); with it the cut is exact for every container.
-    c.kill_on_drop(true)
-        .args(["-hide_banner", "-nostdin", "-loglevel", "verbose", "-copyts"])
-        .args(input_args(src, start, Some(len), true))
-        .args(["-filter_complex", &graph, "-map", "[out]", "-f", "f32le", "-threads", "1", "pipe:1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let out = c.output().await.map_err(|e| e.to_string())?;
-    let err = String::from_utf8_lossy(&out.stderr);
-    let bytes = read_bytes(src, &err);
-    if let Some(why) = damaged_read(&err) {
+    let mut bytes = 0;
+    let (out, err, retried) = loop {
+        let args = input_args(src, start, Some(len), true);
+        let mut c = cmd(&ff);
+        // `-copyts`: without it ffmpeg's HLS input seek lands on the segment's
+        // start and is not trimmed to `start` (seconds off, measured on a local
+        // HLS copy of a file); with it the cut is exact for every container.
+        c.kill_on_drop(true)
+            .args(["-hide_banner", "-nostdin", "-loglevel", "verbose", "-copyts"])
+            .args(&args)
+            .args(["-filter_complex", &graph, "-map", "[out]", "-f", "f32le", "-threads", "1", "pipe:1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = c.output().await.map_err(|e| e.to_string())?;
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        bytes += read_bytes(src, &err);
+        if !lift(src, &args, &err) {
+            break (out, err, args.iter().any(|a| a == "-seg_max_retry"));
+        }
+    };
+    if let Some(why) = run_damage(&err, retried) {
+        tracing::info!(host = %host(src), why, "fusion: read damaged");
         return Err(format!("{}: okuma eksik ({why})", host(src)));
     }
     if ((out.stdout.len() / 8) as f64) < len * f64::from(RATE) * 0.5 {
+        // An http input that did not open at all is a failed read too.
+        let fault = http_fault(&err);
+        if src.ctx.is_http() && (fault.is_some() || err.contains("Error opening input")) {
+            let why = fault.map_or_else(|| "açılamadı".to_owned(), |f| format!("açılamadı: {f}"));
+            tracing::info!(host = %host(src), why, "fusion: read failed");
+            return Err(format!("{}: okuma eksik ({why})", host(src)));
+        }
         return Err(format!("{}: ses okunamadı", host(src)));
     }
     // An HLS input seek may land on the next segment (measured: 0.3–2.4 s
@@ -384,16 +488,23 @@ async fn pcm_many(src: &Source, wins: &[(f64, f64)]) -> Result<(Vec<Pcm>, u64), 
         graph.push_str(&format!("[a{k}]"));
     }
     graph.push_str(&format!("concat=n={}:v=0:a=1[out]", wins.len()));
-    let mut c = cmd(&ff);
-    c.kill_on_drop(true).args(["-hide_banner", "-nostdin", "-loglevel", "verbose", "-copyts"]);
-    for &(start, len) in wins {
-        c.args(input_args(src, start, Some(len), true));
-    }
-    c.args(["-filter_complex", &graph, "-map", "[out]", "-f", "f32le", "-threads", "1", "pipe:1"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let out = c.output().await.map_err(|e| e.to_string())?;
-    let err = String::from_utf8_lossy(&out.stderr);
-    let bytes = read_bytes(src, &err);
-    if let Some(why) = damaged_read(&err) {
+    let mut bytes = 0;
+    let (out, err, retried) = loop {
+        let mut c = cmd(&ff);
+        c.kill_on_drop(true).args(["-hide_banner", "-nostdin", "-loglevel", "verbose", "-copyts"]);
+        let mut args = Vec::new();
+        for &(start, len) in wins {
+            args.extend(input_args(src, start, Some(len), true));
+        }
+        c.args(&args).args(["-filter_complex", &graph, "-map", "[out]", "-f", "f32le", "-threads", "1", "pipe:1"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let out = c.output().await.map_err(|e| e.to_string())?;
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        bytes += read_bytes(src, &err);
+        if !lift(src, &args, &err) {
+            break (out, err, args.iter().any(|a| a == "-seg_max_retry"));
+        }
+    };
+    if let Some(why) = run_damage(&err, retried) {
         return Err(format!("{}: toplu okuma eksik ({why})", host(src)));
     }
     // `atrim` only shortens: the exact total means every window is whole.
@@ -664,6 +775,11 @@ type Key = (u64, Option<u32>, i64, i64);
 /// Cap of a background probe of a found candidate (`Reads::prefetch`).
 pub const PREFETCH_CAP: Duration = Duration::from_secs(8);
 
+/// A packet read is cut at [`PROBE_SOFT`] while the host is silent, at
+/// [`PROBE_HARD`] once ffmpeg has listed the input's streams.
+const PROBE_SOFT: Duration = Duration::from_secs(12);
+const PROBE_HARD: Duration = Duration::from_secs(25);
+
 /// A probe's input analysis bound (input options, before `-i`): 1.5 s of
 /// stream / 1 MB is enough for codec, channels, language and title, and
 /// stops ffmpeg's default 5 s / 5 MB scan of a slow host (~5.5 s per probe).
@@ -690,6 +806,8 @@ enum Flow {
 /// A failure is kept too (not retried in this search); a deadline is not.
 #[derive(Default)]
 pub struct Reads {
+    /// Test override of a packet read's (soft, hard) caps.
+    probe_caps: Option<(Duration, Duration)>,
     // Session-local only. A different header context may work on a shared CDN.
     denied: Mutex<HashMap<String, HashSet<u64>>>,
     shared: Option<Arc<shared::Windows>>,
@@ -718,6 +836,10 @@ pub struct Reads {
     /// Probes by context: a prefetched one is shared with the candidate's
     /// own turn (a failure is not kept; the next caller probes again).
     probes: Mutex<HashMap<u64, Arc<tokio::sync::OnceCell<ProbeInfo>>>>,
+    /// First picture PTS of a separate HLS video variant, by context: read
+    /// beside the audio child's probe, awaited by the candidate's turn (a
+    /// failure is not kept).
+    video_starts: Mutex<HashMap<u64, Arc<tokio::sync::OnceCell<f64>>>>,
     /// The player waits for the network (set by the player side): no new
     /// remote read starts meanwhile.
     waiting: Mutex<Option<Waiting>>,
@@ -1205,6 +1327,7 @@ impl Reads {
         // A playlist behind an opaque url (no `.m3u8`) is not auto-detected
         // by ffmpeg either: checked here by its own `#EXTM3U` body.
         if info.masked || info.nested || !hls_master_candidate(ctx) { remember_hls(ctx); }
+        seen_hls(ctx);
         Some(info)
     }
 
@@ -1218,29 +1341,46 @@ impl Reads {
     /// the same child, its own ff-index and its own time base throughout.
     /// Also returns the master's lowest-bandwidth video variant when present
     /// so visual matching can run without losing the master video context.
-    pub async fn light_src_with_video(&self, ctx: &HttpCtx, deadline: Instant) -> Option<(HttpCtx, Option<HttpCtx>)> {
+    /// That variant's first PTS, needed right after the audio probe, is read
+    /// beside it instead of after it.
+    pub async fn light_src_with_video(self: &Arc<Self>, ctx: &HttpCtx, deadline: Instant) -> Option<(HttpCtx, Option<HttpCtx>)> {
+        self.light(ctx, deadline, |video| {
+            let me = self.clone();
+            tokio::spawn(async move { me.video_start_pts(&video, deadline).await; });
+        }).await
+    }
+
+    async fn light(&self, ctx: &HttpCtx, deadline: Instant, early: impl FnOnce(HttpCtx)) -> Option<(HttpCtx, Option<HttpCtx>)> {
         if !Self::check_manifest(ctx) || !self.flowing(deadline).await { return None; }
         let manifest = self.manifest(ctx, deadline).await?;
         let url = manifest.audio?;
+        let video = manifest.video.map(|u| child_ctx(ctx, u));
+        if let Some(v) = &video { early(v.clone()); }
         // A rendition on a CDN host gets no credential header of the page's origin.
-        let child = HttpCtx { headers: headers_for(ctx, &url), url };
+        let child = child_ctx(ctx, url);
         let p = self.probe(&Source { ctx: child.clone(), stream: None }, deadline).await.ok()?;
         if p.video || p.audio.len() != 1 { return None; }
         let track = &p.audio[0];
         let lang = super::Lang::of(track.lang.as_deref().unwrap_or(""), "");
         if matches!(lang, super::Lang::Tagged(_)) && !lang.turkish() { return None; }
-        let video = manifest.video.map(|u| HttpCtx { headers: headers_for(ctx, &u), url: u });
         super::Lang::Tagged("tr".into()).names_untagged(&track.title).then_some((child, video))
     }
 
     pub async fn light_src(&self, ctx: &HttpCtx, deadline: Instant) -> Option<HttpCtx> {
-        self.light_src_with_video(ctx, deadline).await.map(|(audio, _)| audio)
+        self.light(ctx, deadline, |_| ()).await.map(|(audio, _)| audio)
     }
 
     /// First video packet PTS (or container start time) of a separate HLS
     /// video variant, used to independently verify timeline alignment with a
     /// separate audio rendition (`shared_timeline_ok`).
     pub async fn video_start_pts(&self, ctx: &HttpCtx, deadline: Instant) -> Option<f64> {
+        let cell = self.video_starts.lock().ok()?.entry(digest((&ctx.url, &ctx.headers))).or_default().clone();
+        tokio::time::timeout_at(deadline.into(), cell.get_or_try_init(|| async {
+            self.read_video_start(ctx, deadline).await.ok_or(())
+        })).await.ok()?.ok().copied()
+    }
+
+    async fn read_video_start(&self, ctx: &HttpCtx, deadline: Instant) -> Option<f64> {
         let src = Source { ctx: ctx.clone(), stream: None };
         let mut end = deadline.min(Instant::now() + Duration::from_secs(6));
         if src.ctx.is_http() && self.wait_flow(&src, end).await != Flow::Go {
@@ -1250,14 +1390,13 @@ impl Reads {
         let _ = self.manifest(ctx, end).await;
         if self.forbidden(ctx) || Instant::now() >= end { return None; }
         let ff = tokio::time::timeout_at(end.into(), ffmpeg_path()).await.ok()?.ok()?;
-        let mut lifted = false;
         let (err, packets) = loop {
             let mut c = cmd(&ff);
             let args = input_args(&src, 0.0, Some(0.85), false);
             c.kill_on_drop(true)
                 .args(["-hide_banner", "-nostdin", "-loglevel", "verbose", "-copyts"])
                 .args(PROBE_LIMITS)
-                .args(args)
+                .args(&args)
                 .args(["-map", "0:v:0", "-c", "copy", "-f", "framecrc", "pipe:1"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1273,10 +1412,8 @@ impl Reads {
                 self.forbid(ctx);
                 return None;
             }
-            if !lifted && src.ctx.is_http() && !lax_hls(&src.ctx) && err.contains("allowed_segment_extensions") {
-                remember_hls(&src.ctx);
-                lifted = true;
-                // Its own window for the relaxed read (see `retry_end`).
+            if lift(&src, &args, &err) {
+                // Its own window for the relaxed read.
                 end = deadline.min(Instant::now() + Duration::from_secs(6));
                 continue;
             }
@@ -1765,8 +1902,13 @@ impl Reads {
                 if let Some(url) = manifest.audio {
                     // Same probe cell as light_src. Foreground still validates
                     // language, track count and isolation before using the child.
-                    let child = HttpCtx { headers: headers_for(&src.ctx, &url), url };
-                    let _ = me.probe_as(&Source { ctx: child, stream: None }, end, true).await;
+                    let child = child_ctx(&src.ctx, url);
+                    let video = manifest.video.map(|u| child_ctx(&src.ctx, u));
+                    let audio = Source { ctx: child, stream: None };
+                    let _ = tokio::join!(
+                        me.probe_as(&audio, end, true),
+                        async { if let Some(v) = &video { me.video_start_pts(v, end).await; } },
+                    );
                     return;
                 }
             }
@@ -1777,7 +1919,7 @@ impl Reads {
 
     async fn probe_now(&self, src: &Source, deadline: Instant, background: bool) -> Result<ProbeInfo, String> {
         if self.forbidden(&src.ctx) { return Err(format!("{}: erişim reddedildi (403)", host(src))); }
-        let end = deadline.min(Instant::now() + Duration::from_secs(12));
+        let end = deadline.min(Instant::now() + PROBE_SOFT);
         // A probe is a short read: it waits for room, it is not cut. Only a
         // candidate's own probe that waited through a real, uninterrupted
         // stall judges the playing host (never a prefetch, never a low
@@ -1805,7 +1947,8 @@ impl Reads {
         let hls_in = src.ctx.url.to_ascii_lowercase().contains(".m3u8") || manifest.is_some() || lax_hls(&src.ctx);
         let audio_map = if hls_in { "0:a:0?" } else { "0:a?" };
         let maps = ["0:v:0?".to_owned(), audio_map.to_owned()];
-        let (err, packets) = self.packet_read(&ff, src, &maps, end, deadline, manifest.is_some()).await?;
+        // The manifest's time is not the packet read's: it gets its own windows.
+        let (err, packets) = self.packet_read(&ff, src, &maps, deadline, manifest.is_some()).await?;
         let mut p = parse_probe(&err);
         if let Some(bytes) = packets { packet_evidence(&mut p, &err, &bytes); }
         // Multi-audio HLS whose Turkish rendition is not `0:a:0`: its packets
@@ -1814,8 +1957,7 @@ impl Reads {
         if hls_in && p.video {
             if let Some((v, a)) = unread_turkish(&p, &err) {
                 let maps = [format!("0:{v}"), format!("0:{a}")];
-                let end2 = deadline.min(Instant::now() + Duration::from_secs(12));
-                match self.packet_read(&ff, src, &maps, end2, deadline, manifest.is_some()).await {
+                match self.packet_read(&ff, src, &maps, deadline, manifest.is_some()).await {
                     Ok((err2, Some(bytes2))) => {
                         let sample = p.sample;
                         packet_evidence(&mut p, &err2, &bytes2);
@@ -1837,11 +1979,19 @@ impl Reads {
         Ok(p)
     }
 
+    /// One packet read's own windows from `now`: cut at the first while ffmpeg
+    /// has not listed the streams (a silent host), else at the second; never
+    /// past the caller's deadline.
+    fn probe_windows(&self, deadline: Instant, now: Instant) -> (Instant, Instant) {
+        let (soft, hard) = self.probe_caps.unwrap_or((PROBE_SOFT, PROBE_HARD));
+        (deadline.min(now + soft), deadline.min(now + hard))
+    }
+
     /// One 0.85 s packet-copy read of `src` with `maps`: ffmpeg's stderr and
     /// its framecrc lines. An HLS input whose segments ffmpeg refused by
-    /// extension is read once more, relaxed, with a fresh window (not what
-    /// the refused read left of `end`).
-    async fn packet_read(&self, ff: &str, src: &Source, maps: &[String], mut end: Instant, deadline: Instant, playlist: bool) -> Result<(String, Option<Vec<u8>>), String> {
+    /// extension is read once more, relaxed. Every attempt has its own windows
+    /// (`probe_windows`).
+    async fn packet_read(&self, ff: &str, src: &Source, maps: &[String], deadline: Instant, playlist: bool) -> Result<(String, Option<Vec<u8>>), String> {
         let preselected = lax_hls(&src.ctx);
         let mut lifted = false;
         loop {
@@ -1851,7 +2001,7 @@ impl Reads {
             let args = input_args(src, 0.0, Some(0.85), false);
             c.kill_on_drop(true).args(["-hide_banner", "-nostdin", "-loglevel", "verbose", "-copyts"])
                 .args(PROBE_LIMITS)
-                .args(args);
+                .args(&args);
             for m in maps {
                 c.args(["-map", m.as_str()]);
             }
@@ -1859,13 +2009,13 @@ impl Reads {
                 .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             self.spawns.fetch_add(1, Ordering::Relaxed);
             let t = Instant::now();
-            let soft = end.min(t + Duration::from_secs(12));
-            let out = run_probe(c, soft, end).await;
+            let (soft, hard) = self.probe_windows(deadline, t);
+            let out = run_probe(c, soft, hard).await;
             self.probe_ms.fetch_add(ms(t), Ordering::Relaxed);
             tracing::info!(host = %host(src), ms = ms(t), lifted, preselected, playlist, done = out.is_ok(), "fusion: probe");
             let out = out.map_err(|_| {
                 // At its own cap, not the caller's deadline: the host stalled.
-                if end < deadline { mark_stalled(src); }
+                if Instant::now() < deadline { mark_stalled(src); }
                 format!("{}: probe süresi doldu", host(src))
             })?.map_err(|e| e.to_string())?;
             let err = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -1875,22 +2025,13 @@ impl Reads {
                 self.forbid(&src.ctx);
                 return Err(format!("{}: erişim reddedildi (403)", host(src)));
             }
-            if !lifted && src.ctx.is_http() && !lax_hls(&src.ctx) && err.contains("allowed_segment_extensions") {
-                tracing::debug!(host = %host(src), "fusion: hls segment extensions lifted");
-                remember_hls(&src.ctx);
+            if lift(src, &args, &err) {
                 lifted = true;
-                end = retry_end(deadline, Instant::now());
                 continue;
             }
             return Ok((err, out.status.success().then_some(out.stdout)));
         }
     }
-}
-
-/// The relaxed HLS read after a refusal gets its own window (12 s, never
-/// past the caller's deadline), not the 3-4 s the refused read left.
-fn retry_end(deadline: Instant, now: Instant) -> Instant {
-    deadline.min(now + Duration::from_secs(12))
 }
 
 /// A Turkish audio stream (tag, or the rendition's own NAME) the first
@@ -2055,24 +2196,35 @@ impl Source {
     }
 }
 
+static FFT: std::sync::LazyLock<std::sync::Arc<dyn rustfft::Fft<f32>>> =
+    std::sync::LazyLock::new(|| FftPlanner::<f32>::new().plan_fft_forward(WIN));
+static HANN: std::sync::LazyLock<Vec<f32>> = std::sync::LazyLock::new(|| {
+    (0..WIN)
+        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / WIN as f32).cos())
+        .collect()
+});
+static FILTERBANK: std::sync::LazyLock<Vec<Vec<(usize, f32)>>> =
+    std::sync::LazyLock::new(filterbank);
+
 pub fn features(x: &[f32]) -> Feat {
     if x.len() < WIN + HOP {
         return Vec::new();
     }
-    let fft = FftPlanner::<f32>::new().plan_fft_forward(WIN);
-    let hann: Vec<f32> = (0..WIN).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / WIN as f32).cos()).collect();
-    let fb = filterbank();
+    let fft = &*FFT;
+    let hann = &*HANN;
+    let fb = &*FILTERBANK;
     let n = (x.len() - WIN) / HOP + 1;
     let mut buf = vec![Complex::new(0.0f32, 0.0); WIN];
+    let mut scratch = vec![Complex::new(0.0f32, 0.0); fft.get_inplace_scratch_len()];
     let mut logmel: Vec<[f32; BANDS]> = Vec::with_capacity(n);
     for f in 0..n {
         let s = &x[f * HOP..f * HOP + WIN];
-        for (b, (v, w)) in buf.iter_mut().zip(s.iter().zip(&hann)) {
+        for (b, (v, w)) in buf.iter_mut().zip(s.iter().zip(hann)) {
             *b = Complex::new(v * w, 0.0);
         }
-        fft.process(&mut buf);
+        fft.process_with_scratch(&mut buf, &mut scratch);
         let mut row = [0f32; BANDS];
-        for (r, filt) in row.iter_mut().zip(&fb) {
+        for (r, filt) in row.iter_mut().zip(fb) {
             let e: f32 = filt.iter().map(|&(k, w)| w * buf[k].norm_sqr()).sum();
             *r = (e + 1e-9).ln();
         }
@@ -2106,18 +2258,17 @@ fn speech_band_share(pcm: &[f32]) -> f32 {
     if pcm.len() < WIN {
         return 0.0;
     }
-    let fft = FftPlanner::<f32>::new().plan_fft_forward(WIN);
-    let hann: Vec<f32> = (0..WIN)
-        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / WIN as f32).cos())
-        .collect();
+    let fft = &*FFT;
+    let hann = &*HANN;
     let mut buf = vec![Complex::new(0.0f32, 0.0); WIN];
+    let mut scratch = vec![Complex::new(0.0f32, 0.0); fft.get_inplace_scratch_len()];
     let mut speech = 0.0f64;
     let mut total = 0.0f64;
     for chunk in pcm.chunks_exact(WIN) {
-        for (b, (&v, &w)) in buf.iter_mut().zip(chunk.iter().zip(&hann)) {
+        for (b, (&v, &w)) in buf.iter_mut().zip(chunk.iter().zip(hann)) {
             *b = Complex::new(v * w, 0.0);
         }
-        fft.process(&mut buf);
+        fft.process_with_scratch(&mut buf, &mut scratch);
         for (k, c) in buf.iter().enumerate().take(WIN / 2 + 1).skip(1) {
             let e = f64::from(c.norm_sqr());
             total += e;
@@ -2441,6 +2592,12 @@ fn predict(anchors: &[Anchor], v: f64, rate: f64) -> (f64, f64) {
 const FAR_AFTER_NEAR: usize = 2;
 const NEAR: usize = 3;
 
+/// A read that failed to get the media itself (cut, refused, segments
+/// skipped), not a deadline, silence or a window that did not match.
+fn transport_failure(e: &str) -> bool {
+    e.contains("okuma eksik") || e.contains("erişim reddedildi")
+}
+
 /// When an analysis ends. `near`: the buffered windows (around the playback
 /// position) start and read only until then; `end`: the spread windows after
 /// them have their own time up to here. One `Instant` is both (no separate
@@ -2479,6 +2636,8 @@ pub async fn analyse(main: &Source, cand: &Source, duration: f64, mode: Mode, b:
     // ones then check drift and cuts. Asked anew each time: the buffer moves.
     let mut misses = 0;
     let mut far_after_near = 0usize;
+    // Consecutive windows whose candidate read failed in transport.
+    let mut broken = 0;
     let exit;
     loop {
         if Instant::now() >= end || out.windows.len() >= b.max_windows {
@@ -2592,9 +2751,21 @@ pub async fn analyse(main: &Source, cand: &Source, duration: f64, mode: Mode, b:
             }
             out.near.push(v);
         }
+        match &rc {
+            Err(e) if transport_failure(e) => broken += 1,
+            Ok(Some(_)) => broken = 0,
+            _ => {}
+        }
         let w = match (rm, rc) {
-            // The session's time ran out (a read waiting for the player's
-            // buffer, or cut short): no evidence either way.
+            // One side finished. Preserve which read failed for the report
+            // while keeping the successful PCM available for the next try.
+            // Failed windows never count as a comparison or poison the cache.
+            (Err(e), Ok(Some(_))) | (Ok(_), Err(e)) if Instant::now() >= end => {
+                out.windows.push((v, Window::Failed(e)));
+                exit = "read_deadline";
+                break;
+            }
+            // Neither side completed: a deadline alone isn't a host failure.
             (Err(_), _) | (_, Err(_)) if Instant::now() >= end => {
                 // Keep a proven stall in the report. A budget/deadline alone
                 // still gives no window and cannot penalise the next attempt.
@@ -2669,6 +2840,12 @@ pub async fn analyse(main: &Source, cand: &Source, duration: f64, mode: Mode, b:
             }
         };
         out.windows.push((v, w));
+        // A candidate that cannot be read twice running is not read further:
+        // the spread windows would spend the other candidates' time on it.
+        if broken >= 2 {
+            exit = "cand_broken";
+            break;
+        }
         // Early exits: nothing lined up in the first two windows (the
         // buffered ones: all of them), or the original's own mix three times
         // away from the playback position with no differing dialogue.
@@ -2828,12 +3005,49 @@ v.m3u8"#;
         assert!(!opaque_path("not a url"));
     }
 
-    /// The relaxed retry gets its own 12 s, never past the caller's deadline.
+    /// Each packet read (first, relaxed retry, second rendition) gets 12 s of
+    /// silence and 25 s in all from its own start, never past the deadline.
     #[test]
-    fn lifted_retry_gets_a_fresh_window() {
+    fn a_packet_read_gets_its_own_windows() {
         let now = Instant::now();
-        assert_eq!(retry_end(now + Duration::from_secs(30), now), now + Duration::from_secs(12));
-        assert_eq!(retry_end(now + Duration::from_secs(5), now), now + Duration::from_secs(5));
+        let s = Duration::from_secs;
+        assert_eq!(Reads::default().probe_windows(now + s(60), now), (now + s(12), now + s(25)));
+        assert_eq!(Reads::default().probe_windows(now + s(20), now), (now + s(12), now + s(20)));
+        assert_eq!(Reads::default().probe_windows(now + s(5), now), (now + s(5), now + s(5)));
+    }
+
+    /// A probe that listed its streams runs on to the hard cap; a silent one
+    /// is cut at the soft cap, and a silent host is marked stalled. The first
+    /// half is a stand-in process: ffmpeg lists a slow PCM input's streams
+    /// only once it holds about as much as the packet read itself takes.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_probe_outlasts_the_soft_cap_only_once_the_host_answered() {
+        let run = |script: &str| {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/d", "/c", script]).kill_on_drop(true).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let now = Instant::now();
+            run_probe(c, now + Duration::from_millis(1500), now + Duration::from_secs(10))
+        };
+        let t = Instant::now();
+        let out = run("echo Stream #0:0 1>&2 & ping -n 4 127.0.0.1 >nul").await.expect("streams listed");
+        assert!(out.unwrap().status.success() && t.elapsed() >= Duration::from_secs(2), "{:?}", t.elapsed());
+        let t = Instant::now();
+        assert!(run("ping -n 6 127.0.0.1 >nul").await.is_err());
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+
+        let Ok(ff) = ffmpeg_path().await else { return };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.wav", listener.local_addr().unwrap());
+        // Accepted and held open, never answered.
+        std::thread::spawn(move || listener.incoming().flatten().collect::<Vec<_>>());
+        let reads = Reads { probe_caps: Some((Duration::from_millis(1500), Duration::from_secs(8))), ..Reads::default() };
+        let silent = Source { ctx: HttpCtx::from_pairs(&url, [], None), stream: None };
+        let t = Instant::now();
+        let got = reads.packet_read(&ff, &silent, &["0:a?".to_owned()], t + Duration::from_secs(30), false).await;
+        assert!(got.is_err_and(|e| e.ends_with("probe süresi doldu")));
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(stalled(&silent.ctx));
     }
 
     /// An HLS rendition's NAME (FFmpeg: `comment`) titles an untitled stream;
@@ -2909,6 +3123,27 @@ v720.m3u8
         assert_eq!(damaged_read("[hls @ 0x1] Opening 'https://h/seg9.ts' for reading
 size=N/A time=00:00:30.00"), None);
         assert_eq!(damaged_read(""), None);
+    }
+
+    /// The whole run's log: a recovered attempt is no damage, a given-up one
+    /// is, with the server's status.
+    #[test]
+    fn run_damage_keeps_recovered_reads_and_names_the_status() {
+        let retry = "[http @ 0x2] HTTP error 403 Forbidden\n[in#0/hls @ 0x1] Failed to open segment 2 of playlist 0\n";
+        assert_eq!(run_damage(retry, true), None);
+        assert_eq!(run_damage(retry, false).as_deref(), Some("segment atlandı: 403"));
+        let gone = format!("{retry}[in#0/hls @ 0x1] Segment 2 of playlist 0 failed too many times, skipping\n");
+        assert_eq!(run_damage(&gone, true).as_deref(), Some("segment atlandı: 403"));
+        let cut = "[http @ 0x3] Stream ends prematurely at 9588, should be 19176\n";
+        assert_eq!(run_damage(cut, false).as_deref(), Some("akış erken bitti"));
+        let resumed = format!("{cut}[http @ 0x3] Will reconnect at 9588 in 0 second(s), error=I/O error.\n");
+        assert_eq!(run_damage(&resumed, false), None);
+        assert!(run_damage(&format!("{resumed}[http @ 0x3] Failed to reconnect at 9588.\n"), false).is_some());
+        assert!(run_damage(&format!("{cut}[http @ 0x4] Will reconnect at 1 in 0 second(s)\n"), false).is_some(), "another connection");
+        for refusal in ["URL x is not in allowed_segment_extensions", "URL x is not in allowed_extensions", "detected format mpegts extension png mismatches allowed extensions in url x"] {
+            assert!(extension_refused(refusal), "{refusal}");
+        }
+        assert_eq!(http_fault("Server returned 5XX Server Error reply"), Some("5xx"));
     }
 
     #[test]
@@ -2997,6 +3232,45 @@ size=N/A time=00:00:30.00"), None);
         let a = rt.block_on(analyse(&main, &cand, 2400.0, Mode::Side, Budget::default(), &r, Instant::now() + Duration::from_millis(300)));
         assert!(a.windows.is_empty() && a.near.is_empty());
         assert_eq!((r.cost().spawns, r.deferred.load(Ordering::Relaxed)), (0, 2));
+    }
+
+    /// Two candidate reads failing in transport end the analysis; a healthy
+    /// read between them or a deadline does not. Every window here is held
+    /// (no ffmpeg): the buffered three, with no spread ones after them.
+    #[test]
+    fn analyse_exits_early_after_consecutive_candidate_transport_failures() {
+        const CUT: &str = "h: okuma eksik (segment atlandı: 403)";
+        let src = |n: &str| Source { ctx: HttpCtx::from_pairs(&format!("http://127.0.0.1:9/{n}"), std::iter::empty(), None), stream: Some(0) };
+        let (main, cand) = (src("main.mkv"), src("cand.mkv"));
+        let pcm = |secs: f64, seed: u64| {
+            let n = (secs * f64::from(RATE)) as usize;
+            Arc::new(Pcm { mid: noise(n, seed, 0.2), side: noise(n, seed + 1, 0.2), lead: 0. })
+        };
+        let key = |s: &Source, start: f64, len: f64| -> Key { (identity(&s.ctx), s.stream, (start * 1000.0).round() as i64, (len * 1000.0).round() as i64) };
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        // How many windows were tried, the candidate's reads being `outcomes`.
+        let run = |outcomes: [Option<&str>; 3]| {
+            let (r, b) = (Reads::default(), Budget::default());
+            let dump: Dump = Arc::new(|_, _| Box::pin(async { Err("unused".to_owned()) }));
+            r.use_cache(&main, dump, Arc::new(|| Some((vec![(100.0, 160.0)], 150.0))));
+            r.main_from_start.store(true, Ordering::Relaxed);
+            let mut taken = Vec::new();
+            for (i, outcome) in outcomes.into_iter().enumerate() {
+                let v = r.near_window(&main, b.window, &taken).expect("buffered");
+                taken.push(v);
+                let t_start = (v - b.radius).max(0.0);
+                let t_len = b.window + (v - t_start) + b.radius;
+                let mut held = r.pcm.lock().unwrap();
+                held.insert(key(&main, v, b.window), Ok(pcm(b.window, 10 + i as u64 * 2)));
+                held.insert(key(&cand, t_start, t_len), outcome.map_or_else(|| Ok(pcm(t_len, 100)), |e| Err(e.to_owned())));
+            }
+            let a = rt.block_on(analyse(&main, &cand, 2400.0, Mode::Side, b, &r, Instant::now() + Duration::from_secs(30)));
+            assert_eq!(r.cost().spawns, 0);
+            a.windows.len()
+        };
+        assert_eq!(run([Some(CUT), Some(CUT), Some(CUT)]), 2);
+        assert_eq!(run([Some(CUT), None, Some(CUT)]), 3);
+        assert_eq!(run([Some("h: süre doldu"), Some("h: süre doldu"), Some("h: süre doldu")]), 3);
     }
 
     /// A video whose host serves only from the start: nothing outside its
@@ -3433,22 +3707,79 @@ size=N/A time=00:00:30.00"), None);
         let a = input_args(&http, 12.0, Some(10.0), true);
         assert!(a.windows(2).any(|w| w[0] == "-tls_verify" && w[1] == "1"));
         assert!(a.windows(2).any(|w| w[0] == "-user_agent" && w[1] == crate::mpv::player::DEFAULT_USER_AGENT));
-        assert!(a.windows(2).any(|w| w[0] == "-headers" && w[1] == "Referer: https://r/\r\n"));
-        // When User-Agent is already present in ctx.headers, never duplicate via -user_agent.
+        assert!(a.windows(2).any(|w| w[0] == "-referer" && w[1] == "https://r/") && !a.iter().any(|s| s == "-headers"));
+        for (k, v) in [("-reconnect", "1"), ("-reconnect_delay_max", "2")] {
+            assert!(a.windows(2).any(|w| w[0] == k && w[1] == v), "{k}");
+        }
+        assert!(!a.iter().any(|s| s == "-reconnect_streamed"), "loops on a playlist without a length");
+        assert!(!a.iter().any(|s| s == "-seg_max_retry"), "not known to be HLS");
+        // Its own User-Agent goes the same way, once; CR/LF never goes.
         let with_ua = Source { ctx: HttpCtx::from_pairs("https://a.example/x.m4a", [("User-Agent".to_owned(), "CustomUA/1.0".to_owned())], None), stream: None };
         let ua_args = input_args(&with_ua, 0.0, None, true);
-        assert!(!ua_args.iter().any(|s| s == "-user_agent"));
-        assert!(ua_args.windows(2).any(|w| w[0] == "-headers" && w[1].contains("User-Agent: CustomUA/1.0\r\n")));
+        assert_eq!(ua_args.iter().filter(|s| s.contains("CustomUA/1.0")).count(), 1);
+        assert!(ua_args.windows(2).any(|w| w[0] == "-user_agent" && w[1] == "CustomUA/1.0"));
+        let split = Source { ctx: HttpCtx::from_pairs("https://a.example/x.m4a", [("X-A".to_owned(), "1\r\nCookie: s".to_owned()), ("X-B".to_owned(), "2".to_owned())], None), stream: None };
+        assert!(input_args(&split, 0.0, None, true).windows(2).any(|w| w[0] == "-headers" && w[1] == "X-B: 2\r\n"));
         assert_eq!(a.last().unwrap(), "https://a.example/x.m4a");
         assert!(!a.iter().any(|s| s == "-extension_picky"));
         remember_hls(&http.ctx);
         let lax = input_args(&http, 0.0, None, true);
         assert!(lax.windows(2).any(|w| w[0] == "-protocol_whitelist" && w[1] == "http,https,tls,tcp,crypto"));
         assert!(lax.windows(2).any(|w| w[0] == "-extension_picky" && w[1] == "0"));
+        assert!(lax.windows(2).any(|w| w[0] == "-seg_max_retry" && w[1] == "4"));
+        assert!(!lax.iter().any(|s| s.starts_with("-reconnect")), "a playlist is not reconnected");
+        // A checked playlist, and the renditions of one, keep their mode.
+        let master = HttpCtx::from_pairs("https://b.example/m.m3u8", [], None);
+        seen_hls(&master);
+        let child = child_ctx(&master, "https://b.example/a.m3u8".into());
+        assert!(hls_certain(&child) && !lax_hls(&child));
+        assert!(lax_hls(&child_ctx(&http.ctx, "https://a.example/child.m3u8".into())));
         let plain = Source { ctx: HttpCtx::from_pairs("http://127.0.0.1:9/x.m4a", [], None), stream: None };
         assert!(!input_args(&plain, 0.0, None, true).iter().any(|s| s == "-tls_verify"));
         let file = Source { ctx: HttpCtx::from_pairs("C:\\d.mka", [], None), stream: Some(2) };
         assert!(!input_args(&file, 0.0, None, true).iter().any(|s| s == "-headers" || s == "-ss"));
+    }
+
+    /// A playlist sent without a length is read once or a few times, not in a
+    /// loop, whether it is known to be HLS or not.
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn playlist_without_length_is_not_reread_forever() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { continue };
+                let mut req = [0u8; 4096];
+                let n = c.read(&mut req).unwrap_or(0);
+                let _ = if String::from_utf8_lossy(&req[..n]).lines().next().is_some_and(|l| l.contains(".m3u8")) {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nConnection: close\r\n\r\n#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\na.ts\n#EXT-X-ENDLIST\n")
+                } else {
+                    c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                };
+            }
+        });
+        let ff = find_ffmpeg_cached().expect("ffmpeg");
+        for (name, known) in [("new", false), ("known", true)] {
+            let ctx = HttpCtx::from_pairs(&format!("http://127.0.0.1:{port}/{name}.m3u8"), [], None);
+            if known { seen_hls(&ctx); }
+            hits.store(0, Ordering::SeqCst);
+            let mut c = std::process::Command::new(&ff);
+            c.args(["-v", "error", "-nostdin"]).args(input_args(&Source { ctx, stream: None }, 0.0, Some(0.85), true)).args(["-f", "null", "-"]);
+            let mut ch = c.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            let t = std::time::Instant::now();
+            let ended = loop {
+                if ch.try_wait().unwrap().is_some() { break true; }
+                if t.elapsed().as_secs() >= 8 { let _ = ch.kill(); break false; }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            let n = hits.load(Ordering::SeqCst);
+            assert!(ended && (1..=10).contains(&n), "{name}: ended={ended}, {n} playlist requests");
+        }
     }
 
     /// Time origin of a buffered window: mpv's `dump-cache` pieces as

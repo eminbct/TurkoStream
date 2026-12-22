@@ -186,7 +186,7 @@ pub fn forget_failure(url: &str) {
 // Include disk hits and queued compressed bytes. Blocking decoders own
 // their permits until they actually finish, even if the caller goes away.
 fn pipeline(prio: Prio) -> &'static tokio::sync::Semaphore {
-    static NORMAL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(20);
+    static NORMAL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(28);
     static CRITICAL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     match prio {
         Prio::Normal => &NORMAL,
@@ -198,6 +198,28 @@ fn disk_write_permits() -> &'static tokio::sync::Semaphore {
     static S: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     &S
 }
+
+/// Requests of the normal lane one server may hold at once, and the number of
+/// server gates kept before idle ones are dropped.
+const HOST_PARALLEL: usize = 8;
+const HOST_CAP: usize = 64;
+
+/// One server's share of the normal lane, so an unresponsive host cannot hold
+/// every network permit.
+fn host_gate(url: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
+    static H: OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>> = OnceLock::new();
+    let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+    let mut h = H.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if h.len() >= HOST_CAP && !h.contains_key(&host) {
+        // Holders and waiters keep a clone of their gate.
+        h.retain(|_, gate| std::sync::Arc::strong_count(gate) > 1);
+    }
+    h.entry(host).or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(HOST_PARALLEL))).clone()
+}
+
+/// A server that sends no response headers is given up on well before the
+/// whole-transfer timeout.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(8);
 
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 
@@ -338,14 +360,20 @@ async fn fetch_once(url: &str, headers: &[(String, String)], prio: Prio) -> Resu
         let mut attempt = 0u8;
         loop {
             let res: Result<Vec<u8>, (String, bool)> = async {
+                // Taken before the lane's permit: waiting for a slow server
+                // must not use up what other servers could.
+                let _host = match prio {
+                    Prio::Normal => Some(host_gate(url).acquire_owned().await.map_err(|e| (e.to_string(), false))?),
+                    Prio::Critical => None,
+                };
                 let _permit = permits(prio).acquire().await.map_err(|e| (e.to_string(), false))?;
                 let mut req = client().get(url).timeout(Duration::from_secs(25));
                 for (k, v) in headers {
                     req = req.header(k.as_str(), v.as_str());
                 }
-                let mut resp = req
-                    .send()
+                let mut resp = tokio::time::timeout(HEADER_TIMEOUT, req.send())
                     .await
+                    .map_err(|_| ("zaman aşımı".to_string(), is_retryable_status(None, true, false)))?
                     .and_then(reqwest::Response::error_for_status)
                     .map_err(|e| {
                         let retryable = is_retryable_error(&e);
@@ -757,6 +785,26 @@ mod tests {
         assert_eq!((a.width, a.height), (1280, 720));
         assert_eq!(a.fit.width(), 1280, "never upscaled");
         assert_eq!((a.ambient.width(), a.ambient.height()), (96, 54));
+    }
+
+    #[tokio::test]
+    async fn one_slow_host_cannot_take_the_whole_lane() {
+        let slow = "https://slow.invalid/poster.jpg";
+        let mut held = Vec::new();
+        for _ in 0..HOST_PARALLEL {
+            held.push(host_gate(slow).try_acquire_owned().unwrap());
+        }
+        // Same server, other path: full. Another server: not affected.
+        assert!(host_gate("https://slow.invalid/other.jpg").try_acquire_owned().is_err());
+        assert!(host_gate("https://fast.invalid/poster.jpg").try_acquire_owned().is_ok());
+        let waiter = tokio::spawn(host_gate(slow).acquire_owned());
+        // Idle gates are dropped at the cap; a busy one survives.
+        for i in 0..HOST_CAP * 3 {
+            host_gate(&format!("https://h{i}.invalid/a"));
+        }
+        assert!(host_gate(slow).try_acquire_owned().is_err());
+        held.pop();
+        assert!(waiter.await.unwrap().is_ok());
     }
 
     #[test]

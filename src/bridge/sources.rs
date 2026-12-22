@@ -214,7 +214,9 @@ pub(super) fn ranked(links: &[Value], labels: &[Option<(String, bool)>], pref: O
         let pin = pinned.is_some_and(|p| !p.host.is_empty() && p.height == height(l)
             && (p.host == host_of(l) || p.host == family(l, audio(i))));
         let success = last.is_some_and(|v| v == family(l, audio(i)));
-        std::cmp::Reverse((!bad.get(i).copied().unwrap_or(false), seek_score(ranged, i), pin, success, height(l)))
+        let seek = seek_score(ranged, i);
+        // For proven seekable sources, prefer resolution over passive history.
+        std::cmp::Reverse((!bad.get(i).copied().unwrap_or(false), seek, pin, seek != 2 && success, height(l), success))
     });
     indices
 }
@@ -736,6 +738,7 @@ mod tests {
         links[1]["url"] = json!("renewed");
         assert_eq!(ranked(&links, &[], None, None, Some(&last), &[], &[])[0], 1);
         assert_eq!(ranked(&links, &[], None, None, Some(&last), &[Some(true), None], &[])[0], 0);
+        assert_eq!(ranked(&links, &[], None, None, Some(&last), &[Some(true), Some(true)], &[])[0], 0);
     }
 
     #[test]

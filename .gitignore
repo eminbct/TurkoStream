@@ -14,16 +14,5 @@
 *.key
 *.pem
 
-# Yerel araç / oturum dosyaları
-/.claude/
-/.agents/
-/.gemini/
-/.cbmignore
+# Yerel çalışma dosyaları
 /.work/
-/CLAUDE.md
-/AGENTS.md
-/docs/CLAUDE_DEVIR.md
-/docs/OPERATION_*.md
-/docs/NVIDIA_MOTION.md
-/docs/NVIDIA_TEST_TR.md
-/docs/codex-plan/

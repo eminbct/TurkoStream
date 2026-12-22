@@ -54,6 +54,11 @@ const HOME_SECTIONS: usize = 3;
 /// A provider that has not answered a listing/search by then is shown as failed;
 /// the engine's own limit (for link extraction) is much longer.
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Providers searched at once.
+const SEARCH_PARALLEL: usize = 16;
+/// After this long a search that has results reads as usable, even though the
+/// slowest providers are still being waited for.
+const SEARCH_SOFT: Duration = Duration::from_secs(6);
 /// How long a provider-list request waits for a plugin load, counted from the
 /// load's start (a load already in flight that long is not waited for again). A
 /// plugin that takes longer joins the list (and the open views) when its load ends.
@@ -987,7 +992,9 @@ thread_local! {
 // Keep the existing image pipeline busy without spawning a task for every
 // card crossed during a fling. A finished decode still owns its slot until
 // the UI consumes it. There is no wakeup while waiting for network or decode.
-const POSTER_JOBS: usize = 20;
+const POSTER_JOBS: usize = 28;
+/// Slots one server may hold, so a silent one leaves room for the others.
+const POSTER_HOST_JOBS: usize = 12;
 const POSTER_BATCH_IDLE: usize = 10;
 const POSTER_BATCH_SCROLL: usize = 4;
 const POSTER_BUDGET_IDLE_US: u64 = 2500;
@@ -1014,6 +1021,42 @@ fn poster_pump_limits(scrolling: bool) -> (usize, Duration) {
     } else {
         (POSTER_BATCH_IDLE, Duration::from_micros(POSTER_BUDGET_IDLE_US))
     }
+}
+
+/// The server of an image address, as a borrowed slice.
+fn poster_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split(['/', '?', '#']).next().unwrap_or_default()
+}
+
+/// Which servers may start another poster job right now.
+struct PosterRoom {
+    free: bool,
+    full: Vec<String>,
+}
+
+impl PosterRoom {
+    fn of<'a>(urls: impl ExactSizeIterator<Item = &'a str>) -> Self {
+        let free = urls.len() < POSTER_JOBS;
+        let mut hosts: HashMap<&str, usize> = HashMap::new();
+        for url in urls { *hosts.entry(poster_host(url)).or_default() += 1; }
+        let full = hosts.into_iter().filter(|h| h.1 >= POSTER_HOST_JOBS).map(|h| h.0.to_owned()).collect();
+        Self { free, full }
+    }
+
+    fn now() -> Self {
+        INFLIGHT.with(|f| Self::of(f.borrow().keys().map(|k| k.0.as_str())))
+    }
+
+    fn admits(&self, host: &str) -> bool {
+        self.free && !self.full.iter().any(|h| h == host)
+    }
+}
+
+/// A poster request held back until its server may start another job.
+struct WaitingPoster {
+    request: (i32, i32, f32),
+    host: String,
 }
 
 struct PosterResult {
@@ -1044,7 +1087,7 @@ pub(crate) fn posters_after_render() {
 #[derive(Default)]
 struct PosterQueue {
     pending: VecDeque<(i32, i32, f32)>,
-    waiting: VecDeque<(i32, i32, f32)>,
+    waiting: VecDeque<WaitingPoster>,
     ready: VecDeque<PosterResult>,
     stills: VecDeque<Box<dyn FnOnce(&MainWindow)>>,
     priority: HashSet<i32>,
@@ -1062,7 +1105,7 @@ impl PosterQueue {
     }
 
     fn request(&mut self, key: i32, slot: i32, width: f32) {
-        self.waiting.retain(|e| e.1 != slot);
+        self.waiting.retain(|e| e.request.1 != slot);
         if let Some(entry) = self.pending.iter_mut().find(|e| e.1 == slot) {
             *entry = (key, slot, width);
         } else {
@@ -1073,23 +1116,24 @@ impl PosterQueue {
     fn cancel(&mut self, slot: i32) {
         self.priority.remove(&slot);
         self.pending.retain(|e| e.1 != slot);
-        self.waiting.retain(|e| e.1 != slot);
+        self.waiting.retain(|e| e.request.1 != slot);
     }
 
-    fn next(&mut self, active: usize) -> Option<(i32, i32, f32)> {
-        let available = active < POSTER_JOBS;
+    fn next(&mut self, room: &PosterRoom) -> Option<(i32, i32, f32)> {
         if let Some(i) = self.pending.iter().position(|r| self.priority.contains(&r.1)) {
             return self.pending.remove(i);
         }
-        if available && !self.waiting.is_empty() {
-            let i = self.waiting.iter().position(|r| self.priority.contains(&r.1)).unwrap_or(0);
-            return self.waiting.remove(i);
+        let admitted = |w: &WaitingPoster| room.admits(&w.host);
+        if let Some(i) = self.waiting.iter().position(|w| self.priority.contains(&w.request.1) && admitted(w))
+            .or_else(|| self.waiting.iter().position(admitted))
+        {
+            return self.waiting.remove(i).map(|w| w.request);
         }
         self.pending.pop_front()
     }
 
-    fn arm(&mut self, active: usize) -> bool {
-        let blocked = self.waiting.is_empty() || active >= POSTER_JOBS;
+    fn arm(&mut self, room: &PosterRoom) -> bool {
+        let blocked = !self.waiting.iter().any(|w| room.admits(&w.host));
         if self.scheduled || (self.ready.is_empty() && self.stills.is_empty() && self.pending.is_empty() && blocked) {
             return false;
         }
@@ -1099,8 +1143,8 @@ impl PosterQueue {
 }
 
 fn schedule_posters(ctx: &Arc<Ctx>, weak: &Weak<MainWindow>) {
-    let active = INFLIGHT.with(|f| f.borrow().len());
-    if !POSTERS.with(|p| p.borrow_mut().arm(active)) { return; }
+    let room = PosterRoom::now();
+    if !POSTERS.with(|p| p.borrow_mut().arm(&room)) { return; }
     let (ctx, weak) = (ctx.clone(), weak.clone());
     if FRAME_HOOK.with(|flag| flag.get()) {
         NEXT_FRAME.with(|next| next.replace(Some((ctx, weak.clone()))));
@@ -1191,12 +1235,12 @@ fn pump_posters(ctx: Arc<Ctx>, weak: Weak<MainWindow>) {
             if more { POSTERS.with(|p| p.borrow_mut().ready.push_back(result)); }
             processed += 1;
         } else {
-            let active = INFLIGHT.with(|f| f.borrow().len());
-            let Some((key, slot, width)) = POSTERS.with(|p| p.borrow_mut().next(active)) else { break };
+            let room = PosterRoom::now();
+            let Some((key, slot, width)) = POSTERS.with(|p| p.borrow_mut().next(&room)) else { break };
             let was_ram_hit = want_poster(&ctx, &ui, key, slot, width);
             POSTERS.with(|p| {
                 let mut p = p.borrow_mut();
-                if !p.waiting.back().is_some_and(|r| r.1 == slot) { p.priority.remove(&slot); }
+                if !p.waiting.back().is_some_and(|w| w.request.1 == slot) { p.priority.remove(&slot); }
             });
             if !was_ram_hit {
                 processed += 1;
@@ -1408,11 +1452,10 @@ fn want_poster(ctx: &Arc<Ctx>, ui: &MainWindow, key: i32, slot: i32, logical_w: 
         return true;
     }
     // New cache hits and subscribers must not wait behind slow downloads.
-    if INFLIGHT.with(|f| {
-        let f = f.borrow();
-        f.len() >= POSTER_JOBS && !f.contains_key(&cache_key)
-    }) {
-        POSTERS.with(|p| p.borrow_mut().waiting.push_back((key, slot, logical_w)));
+    let host = poster_host(&cache_key.0);
+    if !INFLIGHT.with(|f| f.borrow().contains_key(&cache_key)) && !PosterRoom::now().admits(host) {
+        let waiting = WaitingPoster { request: (key, slot, logical_w), host: host.to_owned() };
+        POSTERS.with(|p| p.borrow_mut().waiting.push_back(waiting));
         return false;
     }
     if !apply_poster(&cache_key, slot, PosterUpdate::Loading) {
@@ -3110,10 +3153,58 @@ impl St {
         self.search_gen
     }
 
-    fn accept_search(&mut self, gen: u64, pi: usize, keys: &[i32]) -> bool {
-        if self.search_gen != gen { return false; }
-        self.results.extend(keys.iter().map(|&k| (pi, k)));
-        true
+    fn accept_search(&mut self, gen: u64, pi: usize, items: Vec<Item>) -> Option<Vec<i32>> {
+        if self.search_gen != gen { return None; }
+        let mut keys = Vec::with_capacity(items.len());
+        for item in items {
+            let key = self.items.insert(item);
+            self.results.push((pi, key));
+            keys.push(key);
+        }
+        if !keys.is_empty() {
+            prune_items(self, None);
+        }
+        Some(keys)
+    }
+}
+
+/// Cards for one provider's answer: the grouped shelf, appended as well to the
+/// flat list when it is showing this provider. Each view gets cards of its own:
+/// `POSTER_INDEX` holds one row per slot, so a copy of the shelf's cards would
+/// take every poster away from the shelf.
+fn shelf_and_list(make: impl Fn() -> Rc<VecModel<MediaCard>>, list: Option<&Rc<VecModel<MediaCard>>>) -> ModelRc<MediaCard> {
+    let shelf = model_rc(&make());
+    if let Some(list) = list {
+        let start = list.row_count();
+        for item in make().iter() { list.push(item); }
+        index_posters(list, start);
+    }
+    shelf
+}
+
+/// Status line of a search that can be shown as settled; `None` keeps it
+/// loading. The time is that of the last answer which brought results, so
+/// waiting for dead providers does not inflate it.
+fn search_status(total: usize, pending: usize, failed: usize, elapsed: Duration, last_hit: Option<Duration>) -> Option<String> {
+    if pending > 0 && (total == 0 || elapsed < SEARCH_SOFT) { return None; }
+    let mut msg = format!("{total} sonuç · {:.1} sn", last_hit.unwrap_or(elapsed).as_secs_f32());
+    if pending > 0 {
+        msg.push_str(&format!(" · {pending} sağlayıcı hâlâ aranıyor"));
+    } else if failed > 0 {
+        msg.push_str(&format!(" · {failed} sağlayıcı yanıt vermedi"));
+    }
+    Some(msg)
+}
+
+fn show_search_status(ctx: &Ctx, ui: &MainWindow, elapsed: Duration, last_hit: Option<Duration>) {
+    let sh = ui.global::<Shell>();
+    let chips = sh.get_chips();
+    let total = ctx.st().results.len();
+    let pending = chips.row_count().saturating_sub(sh.get_answered() as usize);
+    let failed = chips.iter().filter(|c| c.state == 2).count();
+    if let Some(msg) = search_status(total, pending, failed, elapsed, last_hit) {
+        sh.set_search_state(2);
+        sh.set_search_msg(msg.into());
     }
 }
 
@@ -3139,8 +3230,12 @@ fn search(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, q: String, live: bool, history: 
     let task = runtime().spawn(async move {
         let ctx = owner;
         if live { tokio::time::sleep(Duration::from_millis(300)).await; }
+        let started = tokio::time::Instant::now();
         let provs = ctx.providers().await;
         let names: Vec<_> = provs.iter().map(|p| p.name.clone()).collect();
+        let repos: Arc<HashMap<String, String>> = Arc::new(
+            provs.iter().filter(|p| !p.repo.is_empty()).map(|p| (p.name.clone(), p.repo.clone())).collect()
+        );
         let owner = ctx.clone();
         ui_do(&w, move |ui| {
             let mut st = owner.st();
@@ -3155,45 +3250,59 @@ fn search(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, q: String, live: bool, history: 
             let chips: Vec<_> = names.into_iter().map(|n| ProviderChip { name: n.into(), count: 0, state: 0 }).collect();
             sh.set_chips(ModelRc::new(VecModel::from(chips)));
         });
-        let started = std::time::Instant::now();
+        // Nothing to ask: the soft timer must not overwrite that state.
+        if provs.is_empty() { return; }
         // Dropping this generation drops the JoinSet, including queued work
         // and RPC tickets. Already dispatched JVM calls may still finish.
         let mut jobs = tokio::task::JoinSet::new();
-        let permits = Arc::new(tokio::sync::Semaphore::new(8));
+        let permits = Arc::new(tokio::sync::Semaphore::new(SEARCH_PARALLEL));
         for (pi, p) in provs.into_iter().enumerate() {
             let (ctx, permits, q) = (ctx.clone(), permits.clone(), q.clone());
             jobs.spawn(async move {
+                let queued = tokio::time::Instant::now();
                 let _permit = permits.acquire().await;
+                let queued_ms = queued.elapsed().as_millis() as u64;
+                let called = tokio::time::Instant::now();
                 let r = tokio::time::timeout(LIST_TIMEOUT, ctx.engine.call(Some(&p.path), "search", p.with(json!({ "query": q, "page": 1 }))))
                     .await.ok().and_then(Result::ok);
+                let ms = called.elapsed().as_millis() as u64;
                 let items: Vec<_> = r.as_ref().and_then(|v| v["items"].as_array()).into_iter().flatten()
                     .filter_map(|x| item_of(x, &p.name)).collect();
+                tracing::info!(provider = %p.name, ms, queued_ms, items = items.len(), ok = r.is_some(), "perf: search provider");
                 (pi, items, if r.is_some() { 1 } else { 2 })
             });
         }
-        while let Some(reply) = jobs.join_next().await {
+        // One timer, no polling: the status settles even if nothing else answers.
+        let soft = tokio::time::sleep_until(started + SEARCH_SOFT);
+        tokio::pin!(soft);
+        let (mut softened, mut last_hit) = (false, None);
+        loop {
+            let reply = tokio::select! {
+                reply = jobs.join_next() => reply,
+                _ = &mut soft, if !softened => {
+                    softened = true;
+                    let owner = ctx.clone();
+                    ui_do(&w, move |ui| {
+                        if owner.st().search_gen == gen { show_search_status(&owner, ui, started.elapsed(), last_hit); }
+                    });
+                    continue;
+                }
+            };
+            let Some(reply) = reply else { break };
             let Ok((pi, items, state)) = reply else { continue };
-            let (owner, history, query) = (ctx.clone(), history.clone(), q.clone());
+            if !items.is_empty() { last_hit = Some(started.elapsed()); }
+            let (owner, history, query, repos) = (ctx.clone(), history.clone(), q.clone(), repos.clone());
             ui_do(&w, move |ui| {
-                if owner.st().search_gen != gen { return; }
-                let keys: Vec<_> = items.into_iter().map(|it| owner.register(it)).collect();
-                if !owner.st().accept_search(gen, pi, &keys) { return; }
+                let Some(keys) = owner.st().accept_search(gen, pi, items) else { return };
                 let sh = ui.global::<Shell>();
                 let chips = sh.get_chips();
                 if let Some(mut chip) = chips.row_data(pi) {
                     chip.count = keys.len() as i32;
                     chip.state = state;
                     if !keys.is_empty() {
-                        let items = cards(&owner, &keys, &repo_map(&owner));
-                        if sh.get_chip() < 0 || sh.get_chip() == pi as i32 {
-                            RESULTS.with(|slot| {
-                                if let Some(model) = slot.borrow().as_ref() {
-                                    let start = model.row_count();
-                                    for item in items.iter() { model.push(item); }
-                                    index_posters(model, start);
-                                }
-                            });
-                        }
+                        let shown = sh.get_chip() < 0 || sh.get_chip() == pi as i32;
+                        let list = shown.then(|| RESULTS.with(|slot| slot.borrow().clone())).flatten();
+                        let items = shelf_and_list(|| card_model(&owner, &keys, &repos), list.as_ref());
                         let groups = sh.get_groups();
                         if let Some(rows) = groups.as_any().downcast_ref::<VecModel<CardRow>>() {
                             rows.push(CardRow { title: chip.name.clone(), items, ..Default::default() });
@@ -3205,13 +3314,8 @@ fn search(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, q: String, live: bool, history: 
                 if sh.get_answered() as usize == chips.row_count() {
                     owner.st().search_busy = None;
                     if live { let _ = history.send(History::Add(query)); }
-                    sh.set_search_state(2);
-                    let failed = chips.iter().filter(|c| c.state == 2).count();
-                    let total = owner.st().results.len();
-                    let mut msg = format!("{total} sonuç · {:.1} sn", started.elapsed().as_secs_f32());
-                    if failed > 0 { msg.push_str(&format!(" · {failed} sağlayıcı yanıt vermedi")); }
-                    sh.set_search_msg(msg.into());
                 }
+                show_search_status(&owner, ui, started.elapsed(), last_hit);
             });
         }
     });
@@ -3220,17 +3324,71 @@ fn search(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, q: String, live: bool, history: 
 
 #[cfg(test)]
 #[test]
+fn search_shelf_and_flat_list_both_receive_posters() {
+    let item = Item { poster: "search-poster".into(), ..Default::default() };
+    let list = Rc::new(VecModel::default());
+    let shelf = shelf_and_list(|| Rc::new(VecModel::from(vec![card(0, &item), card(1, &item)])), Some(&list));
+    let slots: HashSet<i32> = shelf.iter().chain(list.iter()).map(|c| c.poster_slot).collect();
+    let (key, img) = ((item.poster.clone(), 180), Image::default());
+    for &slot in &slots {
+        apply_poster(&key, slot, PosterUpdate::Cached(&img));
+    }
+    assert!(shelf.iter().all(|c| c.pstate == 2), "shelf posters");
+    assert!(list.iter().all(|c| c.pstate == 2), "flat list posters");
+    assert_eq!(slots.len(), 4);
+}
+
+#[cfg(test)]
+#[test]
+fn search_status_is_honest_about_slow_and_failed_providers() {
+    let s = Duration::from_secs;
+    // Before the soft deadline, and with nothing to show after it: still loading.
+    assert_eq!(search_status(12, 3, 0, s(5), Some(s(2))), None);
+    assert_eq!(search_status(0, 3, 1, s(9), None), None);
+    assert_eq!(search_status(12, 3, 1, SEARCH_SOFT, Some(s(2))).unwrap(), "12 sonuç · 2.0 sn · 3 sağlayıcı hâlâ aranıyor");
+    // Finished: the time of the last answer with results, not of the last timeout.
+    assert_eq!(search_status(12, 0, 0, s(22), Some(s(4))).unwrap(), "12 sonuç · 4.0 sn");
+    assert_eq!(search_status(12, 0, 2, s(30), Some(s(4))).unwrap(), "12 sonuç · 4.0 sn · 2 sağlayıcı yanıt vermedi");
+    assert_eq!(search_status(0, 0, 0, s(3), None).unwrap(), "0 sonuç · 3.0 sn");
+    assert_eq!(search_status(0, 0, 1, s(30), None).unwrap(), "0 sonuç · 30.0 sn · 1 sağlayıcı yanıt vermedi");
+}
+
+#[cfg(test)]
+#[test]
 fn cancelled_search_cannot_append_to_new_results() {
     let mut st = St::default();
+    let item = |id: &str| Item { url: id.into(), ..Default::default() };
     let old = st.reset_search("old");
-    assert!(st.accept_search(old, 2, &[1]));
+    assert!(st.accept_search(old, 2, vec![item("old")]).is_some());
     let new = st.reset_search("new");
-    assert!(st.accept_search(new, 1, &[5, 6]));
-    assert!(!st.accept_search(old, 0, &[7]));
-    assert_eq!(st.results, [(1,5), (1,6)]);
+    let keys = st.accept_search(new, 1, vec![item("a"), item("b")]).unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
+    assert!(st.accept_search(old, 0, vec![item("stale")]).is_none());
+    assert_eq!(st.items.by_key.len(), 3);
+    assert_eq!(st.results, [(1, keys[0]), (1, keys[1])]);
     st.reset_search("");
-    assert!(!st.accept_search(new, 2, &[8]));
+    assert!(st.accept_search(new, 2, vec![item("after")]).is_none());
     assert!(st.results.is_empty());
+}
+
+#[test]
+fn search_batch_keeps_new_cards_when_store_is_full() {
+    let mut st = St::default();
+    let gen = st.reset_search("batch");
+    let item = |n: usize| Item { url: n.to_string(), ..Default::default() };
+    for n in 0..ITEM_CAP {
+        st.lib_keys.push(st.items.insert(item(n)));
+    }
+    // Visible library cards and the entire incoming batch must survive pruning.
+    let incoming = (ITEM_CAP..ITEM_CAP + 100).map(item).collect();
+    let keys = st.accept_search(gen, 3, incoming).unwrap();
+    assert_eq!(keys.len(), 100);
+    assert!(keys.iter().chain(&st.lib_keys).all(|k| st.items.get(*k).is_some()));
+    st.reset_search("");
+    prune_items(&mut st, None);
+    assert_eq!(st.items.by_key.len(), ITEM_CAP);
+    assert!(st.lib_keys.iter().all(|k| st.items.get(*k).is_some()));
 }
 
 // ───────────────────────────── detail ─────────────────────────────
@@ -4271,12 +4429,26 @@ fn dub_perf() -> &'static Mutex<HashMap<String, DubProvPerf>> {
     DUB_PERF.get_or_init(|| Mutex::new(if cfg!(test) { HashMap::new() } else { load_dub_perf(&dub_perf_path()) }))
 }
 
+// Provider jobs finish concurrently. Serialize writes to the same temporary
+// file and coalesce updates before taking a snapshot on a blocking worker.
+static DUB_WRITE_PENDING: AtomicBool = AtomicBool::new(false);
+static DUB_WRITE: Mutex<()> = Mutex::new(());
+
+fn flush_dub_perf() {
+    let _writer = DUB_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    DUB_WRITE_PENDING.store(false, Ordering::Release);
+    let Ok(snapshot) = dub_perf().lock().map(|m| m.clone()) else { return };
+    if let Err(e) = save_dub_perf(&dub_perf_path(), &snapshot) {
+        tracing::info!(error = %e, "dub_perf.json not written");
+    }
+}
+
 /// Updates `provider`'s entry and stores the table (not in tests).
 fn update_dub_perf(provider: &str, f: impl FnOnce(&mut DubProvPerf)) {
     if !perf_name_ok(provider) {
         return;
     }
-    let snapshot = {
+    {
         let Ok(mut m) = dub_perf().lock() else { return };
         let key = perf_key(&m, provider).cloned().unwrap_or_else(|| provider.to_owned());
         if m.len() >= DUB_PERF_MAX && !m.contains_key(&key) {
@@ -4291,12 +4463,9 @@ fn update_dub_perf(provider: &str, f: impl FnOnce(&mut DubProvPerf)) {
         if before == Some(*e) {
             return;
         }
-        m.clone()
-    };
-    if cfg!(not(test)) {
-        if let Err(e) = save_dub_perf(&dub_perf_path(), &snapshot) {
-            tracing::info!(error = %e, "dub_perf.json not written");
-        }
+    }
+    if cfg!(not(test)) && !DUB_WRITE_PENDING.swap(true, Ordering::AcqRel) {
+        runtime().spawn_blocking(flush_dub_perf);
     }
 }
 
@@ -4562,11 +4731,13 @@ pub(crate) fn dub_provider_rank(provider: &str) -> u8 {
 
 fn rank_dub_providers(provs: &mut Vec<Prov>, series: bool, perf: &HashMap<String, DubProvPerf>) {
     let now = std::time::Instant::now();
-    provs.retain(|p| perf_of(perf, &p.name).and_then(|pf| pf.retry_after).is_none_or(|at| at <= now)
-        && crate::services::fusion::turkish_tag(&p.lang) && dub_kind(&p.types, series));
+    // A manual retry may have no other Turkish source. Keep cooling providers
+    // last, while background next-episode preparation still respects the hold.
+    provs.retain(|p| crate::services::fusion::turkish_tag(&p.lang) && dub_kind(&p.types, series));
     provs.sort_by_key(|p| {
         let pf = perf_of(perf, &p.name).unwrap_or_default();
         (
+            pf.retry_after.is_some_and(|at| at > now),
             dub_perf_class(&pf),
             pf.verified_wins == 0,
             pf.avg_lock_ms.unwrap_or(u64::MAX),
@@ -4858,7 +5029,9 @@ pub(crate) async fn find_dubs(q: DubQuery, tx: tokio::sync::mpsc::Sender<DubLink
     let rank = |queue: &mut Vec<Prov>| {
         queue.retain(|p| other_dub_provider(&p.name, &q.provider, preparing.as_deref()));
         rank_dub_providers(queue, q.series, &perf);
-        queue.sort_by_key(|p| winner.as_deref() != Some(p.name.as_str()));
+        let now = std::time::Instant::now();
+        queue.sort_by_key(|p| winner.as_deref() != Some(p.name.as_str())
+            || perf_of(&perf, &p.name).and_then(|pf| pf.retry_after).is_some_and(|at| at > now));
     };
     let mut queue = warm;
     rank(&mut queue);
@@ -4869,7 +5042,7 @@ pub(crate) async fn find_dubs(q: DubQuery, tx: tokio::sync::mpsc::Sender<DubLink
     // another work with the same title is told apart after `load`. Resolved
     // in the background: the providers' loads and searches do not wait for
     // it, only their match step does (bounded, `IDENTITY_WAIT` from here).
-    let localized = Arc::new(tokio::sync::OnceCell::new());
+    let localized = Arc::new(DubNames::default());
     let identity = (q.ids.imdb.is_none() && q.ids.tmdb.is_none()).then(|| {
         let cell: Identity = Arc::new(tokio::sync::OnceCell::new());
         let (c, title, year, series) = (cell.clone(), q.title.clone(), q.year, q.series);
@@ -5026,10 +5199,37 @@ async fn with_identity(q: &DubQuery, identity: Option<&Identity>) -> DubQuery {
     q
 }
 
+/// Shared only by providers searching the same work. A two-language card
+/// can supply the missing local title even if its media server fails.
+#[derive(Default)]
+struct DubNames {
+    metadata: tokio::sync::OnceCell<Option<metadata::dub::Titles>>,
+    alias: tokio::sync::watch::Sender<Option<String>>,
+}
+
+fn bilingual_alias(title: &str, card: &str) -> Option<String> {
+    for sep in [" - ", " | ", " / "] {
+        let Some((a, b)) = card.split_once(sep) else { continue };
+        for (original, local) in [(a.trim(), b.trim()), (b.trim(), a.trim())] {
+            if metadata::dub::fold(original) == metadata::dub::fold(title)
+                && metadata::dub::valid(local)
+                && metadata::dub::fold(local) != metadata::dub::fold(title)
+                && !crate::services::fusion::excludes_dub(local, false)
+            {
+                return Some(local.to_owned());
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn dubs_of(ctx: &Arc<Ctx>, cid: u64, p: &Prov, q: &DubQuery, localized: &tokio::sync::OnceCell<Option<metadata::dub::Titles>>, identity: Option<&Identity>, work_key: &str, tx: Option<&tokio::sync::mpsc::Sender<DubLink>>) -> (usize, usize, bool, bool) {
+async fn dubs_of(ctx: &Arc<Ctx>, cid: u64, p: &Prov, q: &DubQuery, localized: &DubNames, identity: Option<&Identity>, work_key: &str, tx: Option<&tokio::sync::mpsc::Sender<DubLink>>) -> (usize, usize, bool, bool) {
     // Each step bounded: dead sites fail fast on search/load while a provider
-    // that found the work keeps full room to finish loadLinks.
+    // that found the work keeps full room to finish loadLinks. One quick
+    // failure (a dropped connection, a busy site) is asked once more.
+    let retried = AtomicBool::new(false);
+    let retried = &retried;
     let call = |m: &'static str, v: Value| async move {
         let t = match m {
             "loadLinks" => Duration::from_secs(35),
@@ -5055,8 +5255,21 @@ async fn dubs_of(ctx: &Arc<Ctx>, cid: u64, p: &Prov, q: &DubQuery, localized: &t
                 Early::Retry => (),
             }
         }
-        let request = pipeline::request(ctx, p, Some(cid), m, v);
-        let result = tokio::time::timeout(t, request.result()).await.unwrap_or_else(|_| Err("zaman aşımı".into()));
+        let asked = std::time::Instant::now();
+        let ask = |v: Value| async move {
+            let request = pipeline::request(ctx, p, Some(cid), m, v);
+            tokio::time::timeout(t.saturating_sub(asked.elapsed()), request.result()).await.unwrap_or_else(|_| Err("zaman aşımı".into()))
+        };
+        let mut result = ask(v.clone()).await;
+        if let Err(e) = &result {
+            let again = m != "loadLinks" && e != "zaman aşımı" && started.elapsed() < Duration::from_secs(4) && !retried.swap(true, Ordering::Relaxed);
+            let why: String = crate::bridge::health::redact(e).chars().take(160).collect();
+            tracing::info!(provider = %p.name, method = m, ms = started.elapsed().as_millis() as u64, again, why, "fusion: provider RPC failed");
+            if again {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                result = ask(v).await;
+            }
+        }
         tracing::info!(method = m, ms = started.elapsed().as_millis() as u64, ok = result.is_ok(), "fusion: provider RPC");
         result
     };
@@ -5093,9 +5306,12 @@ async fn dubs_of(ctx: &Arc<Ctx>, cid: u64, p: &Prov, q: &DubQuery, localized: &t
                 sent += 1;
                 if is_hinted { hinted += 1; }
             }
-            if sent > 0 {
+            if hinted > 0 {
                 return (sent, hinted, false, true);
             }
+        }
+        if sent > 0 {
+            return (sent, hinted, timed_out, true);
         }
         // Cached episode data yielded no usable links (expired/missing episode):
         // evict and fall through to a fresh search + load once.
@@ -5118,7 +5334,7 @@ async fn dubs_of(ctx: &Arc<Ctx>, cid: u64, p: &Prov, q: &DubQuery, localized: &t
         }
     }
     let titles = async {
-        localized
+        localized.metadata
             .get_or_init(|| async {
                 let imdb = if q.ids.imdb.is_some() {
                     q.ids.imdb.clone()
@@ -5145,13 +5361,15 @@ async fn dubs_of(ctx: &Arc<Ctx>, cid: u64, p: &Prov, q: &DubQuery, localized: &t
             .await
             .clone()
     };
-    search_dubs(p, &base, identity, work_key, tx, call, titles).await
+    search_dubs(p, &base, identity, work_key, tx, call, titles, Some(localized)).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn search_dubs<F, R>(
     p: &Prov, base: &DubQuery, identity: Option<&Identity>, work_key: &str,
     tx: Option<&tokio::sync::mpsc::Sender<DubLink>>, call: F,
     titles: impl std::future::Future<Output = Option<metadata::dub::Titles>>,
+    shared: Option<&DubNames>,
 ) -> (usize, usize, bool, bool)
 where
     F: Fn(&'static str, Value) -> R,
@@ -5164,7 +5382,14 @@ where
     tokio::pin!(titles);
     let mut names_ready = None;
     let mut fetched_titles = false;
+    let mut waited_peer = false;
+    let mut used_peer = false;
+    let mut searchable = false;
+    let mut distinct_local = false;
     let mut verified_tr_alts: Vec<String> = Vec::new();
+    // A provider can return the right localized card only for the original
+    // query. Keep that page until the verified local title is available.
+    let mut first_page: Option<Vec<Value>> = None;
     let mut sent = 0;
     let mut hinted = 0;
     let mut to_cache: Vec<CachedShow> = Vec::new();
@@ -5186,10 +5411,13 @@ where
         // space-separated words better than colons/hyphens ("Spider-Man: ...").
         push_query(&mut queue, &tried, cleaned_orig);
     }
-    push_query(&mut queue, &tried, resolved.title.clone());
+    if queue.is_empty() { push_query(&mut queue, &tried, resolved.title.clone()); }
     for alt in &resolved.alts {
         push_query(&mut queue, &tried, alt.clone());
     }
+    // A distinct localized spelling deserves a slot before a second
+    // punctuation variant of the same English title.
+    push_query(&mut queue, &tried, resolved.title.clone());
     // A verified Turkish name goes first in the queue, ahead of unverified alts.
     let push_first = |queue: &mut VecDeque<String>, tried: &[String], raw: String| {
         let q = raw.trim().to_owned();
@@ -5204,8 +5432,9 @@ where
     // so query #2 tries it directly; when detail already gave an alt, try that
     // before awaiting external metadata, reserving slot #3 for the tr-TR name.
     'search: loop {
-        if tx.is_some_and(|t| t.is_closed()) { break; }
-        let need_titles = queue.is_empty() || tried.len() == 2 || (tried.len() == 1 && resolved.alts.is_empty());
+        if loaded.len() >= 2 || tx.is_some_and(|t| t.is_closed()) { break; }
+        let need_titles = queue.is_empty() || tried.len() == 2 || (tried.len() == 1
+            && (resolved.alts.is_empty() || names_ready.is_some() || first_page.is_some()));
         if need_titles && tried.len() < 3 && !fetched_titles {
             fetched_titles = true;
             let names = match names_ready.take() {
@@ -5221,6 +5450,10 @@ where
                         resolved.year = Some(y);
                     }
                 }
+                // Some metadata services return the original as the translation.
+                // That provides no local query and must not hide a bilingual card.
+                distinct_local = metadata::dub::valid(&names.local)
+                    && metadata::dub::fold(&names.local) != metadata::dub::fold(&names.original);
                 let local_clean = clean_dub_query(&names.local);
                 if metadata::dub::valid(&names.local) {
                     verified_tr_alts.push(names.local.clone());
@@ -5242,9 +5475,44 @@ where
                 }
             }
         }
-        let next_query = if tried.len() < 3 { queue.pop_front() } else { None };
+        // Only wait on a miss. Another provider may still be validating a
+        // bilingual card while this provider already returned its local half
+        // or needs the peer alias for an actual query.
+        let mut peer_replay = false;
+        if fetched_titles && !used_peer && !distinct_local && !base.series {
+            if let Some(shared) = shared {
+                let mut rx = shared.alias.subscribe();
+                if !waited_peer && searchable && tried.len() < 3
+                    && rx.borrow().is_none()
+                    && (queue.is_empty() || tried.len() >= 2)
+                    && loaded.is_empty()
+                {
+                    waited_peer = true;
+                    let _ = tokio::time::timeout(Duration::from_millis(2500), rx.changed()).await;
+                }
+                let alias = rx.borrow().clone();
+                if let Some(alias) = alias {
+                    // Peer names still require independent year or ID evidence
+                    // on the receiving card. Never grant the metadata exemption.
+                    add_dub_name(&resolved.title, &mut resolved.alts, alias.clone());
+                    used_peer = true;
+                    let alias_clean = clean_dub_query(&alias);
+                    if tried.len() < 3 {
+                        // Prefer the exact title when the provider requires punctuation.
+                        push_first(&mut queue, &tried, alias_clean);
+                        push_first(&mut queue, &tried, alias);
+                    }
+                    peer_replay = first_page.is_some();
+                }
+            }
+        }
+        let replay = if peer_replay || (fetched_titles && !verified_tr_alts.is_empty() && (distinct_local || base.series)) { first_page.take() } else { None };
+        let replaying = replay.is_some();
+        let next_query = if replay.is_none() && tried.len() < 3 { queue.pop_front() } else { None };
         let is_first = tried.is_empty();
-        let r = if let Some(title) = next_query {
+        let r = if let Some(items) = replay {
+            json!({"items": items})
+        } else if let Some(title) = next_query {
             tried.push(title.clone());
             if tx.is_some_and(|t| t.is_closed()) { break; }
             let search = call("search", json!({ "query": title, "page": 1 }));
@@ -5257,6 +5525,7 @@ where
                     search.await
                 }
             };
+            searchable |= result.is_ok();
             if is_first { resolved = with_identity(base, identity).await; }
             result.unwrap_or_else(|e| {
                 timed_out |= e == "zaman aşımı";
@@ -5268,12 +5537,18 @@ where
             break;
         };
         let q = &resolved;
+        if is_first && !fetched_titles {
+            first_page = r["items"].as_array().filter(|items| !items.is_empty())
+                .map(|items| items.iter().take(64).cloned().collect());
+        }
         let mut seen = HashSet::new();
         let items: Vec<Item> = r["items"].as_array().into_iter().flatten()
             .filter(|x| !ids_conflict(&q.ids, &sync_ids(x)))
             .filter_map(|x| item_of(x, &p.name))
             .filter(|it| !crate::services::fusion::excludes_dub(&it.title, false))
-            .filter(|it| !loaded.contains(&it.url) && seen.insert(it.url.clone())).collect();
+            .filter(|it| !loaded.contains(&it.url) && seen.insert(it.url.clone()))
+            .filter(|it| !replaying || deferred.as_ref().is_none_or(|old: &Item| old.url != it.url))
+            .collect();
         // A release title's own year ("… (2011) Season 1-8 1080p …") when the
         // plugin gives none.
         let year_of = |it: &Item| it.year.or_else(|| crate::bridge::detail_check::title_year(&it.title));
@@ -5283,7 +5558,14 @@ where
         let same = |it: &Item| {
             // A two-language title ("Original - Turkish", "Title (Türkçe)") counts
             // with a year that agrees (±1), or with ids to check after `load`.
-            let verified = year_agrees(it) || q.ids.imdb.is_some() || q.ids.tmdb.is_some()
+            // Some movie cards omit the year and join both full titles.
+            // Allow a detail lookup only. The year/ID gates below still
+            // apply before any media request, even for an exact half.
+            let check_detail_year = !q.series && q.year.is_some() && year_of(it).is_none()
+                && [" - ", " | ", " / "].iter().any(|sep| it.title.split_once(sep).is_some_and(|(a,b)| {
+                    [a,b].iter().any(|half| crate::bridge::detail_check::detail_matches("", &q.title, "", half))
+                }));
+            let verified = check_detail_year || year_agrees(it) || q.ids.imdb.is_some() || q.ids.tmdb.is_some()
                 || verified_tr_alts.iter().any(|t| crate::bridge::detail_check::detail_matches_verified("", t, "", &it.title, true));
             sxxeyy(&it.title).is_none_or(|se| q.series && se == (q.season, q.episode))
                 && std::iter::once(&q.title).chain(&q.alts).any(|t| crate::bridge::detail_check::detail_matches_verified("", t, "", &it.title, verified))
@@ -5291,10 +5573,12 @@ where
                 && !year_conflict(q.year, year_of(it))
         };
         let mut matched = prioritize_dub_cards(items.iter().filter(|it| same(it)).cloned().collect(), q);
+        // Replay can reveal a localized card even after the original matched.
+        // Keep the deferred original for the next real query.
         // Two loads total. Keep a second original card as fallback if the local search misses.
         if is_first && matched.len() == 2 {
             deferred = matched.pop();
-        } else if !is_first {
+        } else if !is_first && !replaying {
             matched.extend(deferred.take());
         }
         tracing::debug!(items = items.len(), matched = matched.len(), "fusion: search");
@@ -5341,6 +5625,17 @@ where
                 || !crate::bridge::detail_check::detail_matches_verified(&it.url, &it.title, &s(&d, "url"), &s(&d, "name"), verified) {
                 tracing::debug!("fusion: other work (ids/title)");
                 continue;
+            }
+            if !q.series && detail_verified {
+                if let Some(shared) = shared {
+                    if let Some(other) = bilingual_alias(&q.title, &it.title).or_else(|| bilingual_alias(&q.title, &name)) {
+                        shared.alias.send_if_modified(|slot| {
+                            if slot.is_some() { return false; }
+                            *slot = Some(other);
+                            true
+                        });
+                    }
+                }
             }
             let mut eps = episodes::parse(&d);
             // Keep the same preferred variant in the next-episode cache.
@@ -5395,6 +5690,11 @@ where
             };
             let links: Vec<Value> = dedupe_links(r.get("links").and_then(Value::as_array).cloned().unwrap_or_default().into_iter().filter(link_ok).collect());
             let out = collect_dub_links(&p.name, &evidence, &links);
+            #[cfg(test)]
+            if std::env::var_os("TURKOSTREAM_TEST_EXE_DIR").is_some() {
+                eprintln!("discovery links={} candidates={} original={}", links.len(), out.len(),
+                    links.iter().filter(|l| sources::provider_hint_for(l, Some(&p.name)) == Some(sources::ORIGINAL)).count());
+            }
             tracing::debug!(links = links.len(), dub = out.len(), "fusion: links");
             for d in out {
                 let is_hinted = d.tier() < 3;
@@ -5409,7 +5709,10 @@ where
                 sent += 1;
                 if is_hinted { hinted += 1; }
             }
-            if sent > 0 {
+            // Untagged links may still pass the audio probe, but must not
+            // suppress discovery of a labelled dub in the second detail slot.
+            if hinted > 0 {
+                to_cache.reverse();
                 break 'search;
             }
         }
@@ -6063,7 +6366,7 @@ async fn prepare_next_dub(ctx: &Arc<Ctx>, ms: &Arc<MpvState>, gen: u64, cur: usi
     let Some((cid, info)) = ctx.engine.fusion_plugin(&p.path).await else { return };
     if !dub_runtime(&info, &p.engine, false, true) || !allowed() { return; }
     (q.season, q.episode) = ep;
-    let localized = tokio::sync::OnceCell::new();
+    let localized = DubNames::default();
     let prep = dubs_of(ctx, cid, &p, &q, &localized, None, &work, None);
     tokio::pin!(prep);
     loop {
@@ -7521,6 +7824,12 @@ fn plugin_op(ctx: &Arc<Ctx>, ui: &MainWindow, idx: i32, op: PluginOp) {
 /// plugins, 218 s one at a time, all but ~6 s in mainPage/load/loadLinks).
 const HEALTH_PARALLEL: usize = 3;
 
+// Start historically long probes early so the last one needn't run alone.
+// Stable ties preserve the user's order, including on a first scan.
+fn health_order<T>(todo: &mut [T], elapsed: impl Fn(&T) -> u64) {
+    todo.sort_by_key(|e| std::cmp::Reverse(elapsed(e)));
+}
+
 /// Probe the given installed, enabled plugins, `HEALTH_PARALLEL` at a time,
 /// keep each report and update the rows as results arrive. One engine: a crash
 /// seen while others were in flight may be another plugin's, so every probe
@@ -7536,7 +7845,11 @@ async fn health_scan(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, keys: Vec<String>) {
     ui_do(w, |ui| ui.global::<Shell>().set_health_busy(true));
     let ctx_list = ctx.clone();
     let list = tokio::task::spawn_blocking(move || ctx_list.plugin_list()).await.unwrap_or_default();
-    let todo: Vec<PEntry> = keys.iter().filter_map(|k| list.iter().find(|e| &e.key == k)).filter(|e| e.inst.as_ref().is_some_and(|i| i.rec.enabled)).cloned().collect();
+    let mut todo: Vec<PEntry> = keys.iter().filter_map(|k| list.iter().find(|e| &e.key == k)).filter(|e| e.inst.as_ref().is_some_and(|i| i.rec.enabled)).cloned().collect();
+    {
+        let history = ctx.health();
+        health_order(&mut todo, |e| history.reports.get(&e.key).map_or(0, |r| r.total_ms));
+    }
     let n = todo.len();
     let mut tally = [0usize; Health::UI_COUNT];
     let mut dirty = false;
@@ -9140,7 +9453,11 @@ fn demo(w: Weak<MainWindow>, mpv: Arc<MpvState>, spec: String) {
             sh.set_query(q.clone().into());
             sh.invoke_search(q.into());
         }));
-        wait_until(&mut say, "search", &|| get(Box::new(|u| u.global::<Shell>().get_search_state().to_string())) == "2", 120);
+        // State 2 can come before the slowest provider; the pick below needs them all.
+        wait_until(&mut say, "search", &|| get(Box::new(|u| {
+            let sh = u.global::<Shell>();
+            (sh.get_search_state() == 2 && sh.get_answered() as usize == sh.get_chips().row_count()).to_string()
+        })) == "true", 120);
         say(format!("search: {} | first: {}", get(Box::new(|u| u.global::<Shell>().get_search_msg().to_string())), get(Box::new(|u| u.global::<Shell>().get_results().row_data(0).map(|c| format!("{} [{}] {} / {}", c.title, c.meta, c.provider, c.repo)).unwrap_or_default()))));
         // Strict: the first result whose title contains the query and, when `TURKOSTREAM_DEMO_PROVIDER`
         // is set, whose provider key (`Name @repoid`, `Item.provider`) or display name equals it exactly.
@@ -9273,7 +9590,7 @@ fn demo(w: Weak<MainWindow>, mpv: Arc<MpvState>, spec: String) {
         let state_line = |m: &crate::mpv::player::MpvPlayer| {
             let g = |p: &str| m.get_property_string(p).unwrap_or_else(|_| "-".into());
             format!(
-                "t+ host={} pts={} paused-for-cache={} cache-duration={} cache-speed={} idle={} fw-bytes={} dropped={} dec-dropped={} seekable={} eof={}",
+                "t+ host={} pts={} paused-for-cache={} cache-duration={} cache-speed={} idle={} fw-bytes={} dropped={} dec-dropped={} seekable={} eof={} avsync={} clock={} vf-fps={} audio-pts={} audio-delay={}",
                 m.get_property_string("path").ok().filter(|p| p.contains("://")).map_or_else(|| "local".to_owned(), |p| crate::services::stream_caps::host_of(&p)),
                 g("time-pos"),
                 g("paused-for-cache"),
@@ -9285,6 +9602,11 @@ fn demo(w: Weak<MainWindow>, mpv: Arc<MpvState>, spec: String) {
                 g("decoder-frame-drop-count"),
                 g("seekable"),
                 g("eof-reached"),
+                g("avsync"),
+                g("video-sync"),
+                g("estimated-vf-fps"),
+                g("audio-pts"),
+                g("audio-delay"),
             )
         };
         // Test-only Fusion trigger (`TURKOSTREAM_DEMO_FUSION` = seconds to observe after the
@@ -9302,10 +9624,16 @@ fn demo(w: Weak<MainWindow>, mpv: Arc<MpvState>, spec: String) {
             std::thread::sleep(Duration::from_millis(600));
             say(episodes_state());
         }
+        let pause_for = std::env::var("TURKOSTREAM_DEMO_FUSION_PAUSE")
+            .ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).min(fusion_hold);
+        let mut demo_paused = false;
         if fusion_hold > 0 {
             let playing = || mpv.get().ok().and_then(|m| m.get::<f64>("time-pos").ok()).is_some_and(|t| t >= 5.0);
             wait_until(&mut say, "play-5s", &playing, 120);
             if playing() {
+                if pause_for > 0 {
+                    demo_paused = mpv.get().is_ok_and(|m| m.set("pause", true).is_ok());
+                }
                 say(format!("fusion-trigger round={round}: {}", episodes_state()));
                 run(Box::new(|u| {
                     if !u.global::<Shell>().get_fu_active() && !crate::bridge::fusion::analysing() {
@@ -9324,6 +9652,10 @@ fn demo(w: Weak<MainWindow>, mpv: Arc<MpvState>, spec: String) {
             std::thread::sleep(Duration::from_secs(5));
             if let Ok(m) = mpv.get() {
                 say(format!("[{:>3}s] {}", began.elapsed().as_secs(), state_line(m)));
+                if demo_paused && began.elapsed().as_secs() >= pause_for {
+                    m.set("pause", false).log_err("demo resume");
+                    demo_paused = false;
+                }
                 // In the opt-in three-episode demo let the normal progress
                 // timer trigger preparation, only on a seekable source.
                 if near_end && began.elapsed().as_secs() >= 30 && m.get::<bool>("seekable").unwrap_or(false)
@@ -9830,12 +10162,13 @@ mod hero_tests {
         queue.request(1, 1, 180.);
         queue.request(2, 2, 180.);
         queue.priority.insert(2);
-        assert_eq!(queue.next(0).unwrap().1, 2);
-        queue.waiting.push_back((2, 2, 180.));
+        let idle = room(&[]);
+        assert_eq!(queue.next(&idle).unwrap().1, 2);
+        queue.waiting.push_back(waiting(2, "a.example"));
         queue.cancel(2);
         assert!(!queue.priority.contains(&2));
-        assert_eq!(queue.next(0).unwrap().1, 1);
-        assert!(!queue.arm(0));
+        assert_eq!(queue.next(&idle).unwrap().1, 1);
+        assert!(!queue.arm(&idle));
     }
 
     #[test]
@@ -9857,13 +10190,40 @@ mod hero_tests {
         q.request(1, 10, 220.0);
         assert_eq!(q.pending.len(), 2);
         assert_eq!(q.pending.front(), Some(&(1, 10, 220.0)));
-        let request = q.next(super::POSTER_JOBS).unwrap();
-        q.waiting.push_back(request);
+        let busy = room(&[("a.example", super::POSTER_JOBS)]);
+        let request = q.next(&busy).unwrap();
+        q.waiting.push_back(super::WaitingPoster { request, host: "b.example".into() });
         q.cancel(11);
-        assert!(!q.arm(super::POSTER_JOBS));
+        assert!(!q.arm(&busy));
         q.ready.push_back(super::PosterResult { key: ("poster".into(), 220), image: None, cached: false });
-        assert!(q.arm(super::POSTER_JOBS));
-        assert!(!q.arm(0));
+        assert!(q.arm(&busy));
+        assert!(!q.arm(&room(&[])));
+    }
+
+    fn waiting(slot: i32, host: &str) -> super::WaitingPoster {
+        super::WaitingPoster { request: (slot, slot, 180.), host: host.into() }
+    }
+
+    fn room(hosts: &[(&str, usize)]) -> super::PosterRoom {
+        let urls: Vec<_> = hosts.iter().flat_map(|(h, n)| (0..*n).map(move |i| format!("https://{h}/{i}.jpg"))).collect();
+        super::PosterRoom::of(urls.iter().map(String::as_str))
+    }
+
+    #[test]
+    fn poster_queue_passes_over_a_silent_host() {
+        assert_eq!(super::poster_host("https://a.example/p/1.jpg?x=1"), "a.example");
+        assert_eq!(super::poster_host("https://a.example?x=/1"), "a.example");
+        let silent = room(&[("dead.example", super::POSTER_HOST_JOBS)]);
+        let mut q = super::PosterQueue::default();
+        q.waiting.extend([waiting(1, "dead.example"), waiting(2, "live.example")]);
+        q.priority.insert(1);
+        assert!(q.arm(&silent), "another server has room");
+        assert_eq!(q.next(&silent).unwrap().1, 2);
+        q.scheduled = false;
+        assert!(q.next(&silent).is_none() && !q.arm(&silent), "asleep until a job ends");
+        assert_eq!(q.next(&room(&[])).unwrap().1, 1);
+        // Two silent servers together still leave slots.
+        assert!(room(&[("a.example", super::POSTER_HOST_JOBS), ("b.example", super::POSTER_HOST_JOBS)]).admits("live.example"));
     }
 
     #[test]
@@ -10023,14 +10383,14 @@ mod dub_discovery_tests {
                 std::future::ready(Ok(result))
             };
             let (tx,mut rx) = tokio::sync::mpsc::channel(2);
-            assert_eq!(search_dubs(p,&q,None,original,Some(&tx),call,async { None }).await.0,0);
+            assert_eq!(search_dubs(p,&q,None,original,Some(&tx),call,async { None }, None).await.0,0);
             assert_eq!(searches.replace(0),1);
             let titles = async {
                 tokio::task::yield_now().await;
                 metadata::dub::fixture(series, original, i64::from(year), &record)
             };
             let start = std::time::Instant::now();
-            let result = search_dubs(p,&q,None,original,Some(&tx),call,titles).await;
+            let result = search_dubs(p,&q,None,original,Some(&tx),call,titles, None).await;
             assert_eq!(result.0,1);
             assert!(rx.try_recv().is_ok());
             eprintln!("{original}: {} us, searches={}", start.elapsed().as_micros(),searches.get());
@@ -10047,7 +10407,7 @@ mod dub_discovery_tests {
             q.title = local.into();
             add_dub_name(&q.title, &mut q.alts, format!("{local}!"));
             assert!(q.alts.is_empty());
-            assert_eq!(search_dubs(p,&q,None,original,Some(&tx),call,async { panic!("unnecessary lookup") }).await.0,1);
+            assert_eq!(search_dubs(p,&q,None,original,Some(&tx),call,async { panic!("unnecessary lookup") }, None).await.0,1);
             assert_eq!(searches.get(),3);
             if !series {
                 let original_only = |m, args: Value| {
@@ -10059,9 +10419,74 @@ mod dub_discovery_tests {
                     if m == "load" { return std::future::ready(Ok(json!({"name":original,"dataUrl":"right"}))); }
                     call(m,args)
                 };
-                assert_eq!(search_dubs(p,&from_detail,None,"original",Some(&tx),original_only,async { panic!("detail sufficient") }).await.0,1);
+                assert_eq!(search_dubs(p,&from_detail,None,"original",Some(&tx),original_only,async { panic!("detail sufficient") }, None).await.0,1);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn dub_unnamed_original_does_not_hide_localized_card() {
+        let p = mk_prov("TR-replay", "tr", &["Movie"]);
+        let q = DubQuery {
+            provider: "EN".into(), title: "The Matrix".into(), year: Some(1999),
+            series: false, anime: false, season: 0, episode: 0,
+            ids: sync_ids(&json!({"syncIds":{"tmdb":123}})), alts: vec![],
+        };
+        let local = "Sanal Dünya";
+        let record = json!({"id":123,"original_title":q.title,"title":local,"release_date":"1999-03-31"});
+        let searches = std::cell::Cell::new(0);
+        let call = |method, args: Value| std::future::ready(Ok(match method {
+            "search" => {
+                searches.set(searches.get() + 1);
+                json!({"items":[{"name":q.title,"url":"first","year":1999},
+                    {"name":local,"url":"second","year":1999}]})
+            }
+            "load" if args["url"] == "first" => json!({"name":q.title,"year":1999,"dataUrl":"a"}),
+            "load" => json!({"name":local,"year":1999,"dataUrl":"b"}),
+            "loadLinks" if args["data"] == "a" => json!({"links":[{"name":"Server 1","url":"https://example.invalid/a.mp4"}]}),
+            "loadLinks" => json!({"links":[{"name":"Türkçe Dublaj","url":"https://example.invalid/b.mp4"}]}),
+            _ => unreachable!(),
+        }));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let titles = async { metadata::dub::fixture(false, &q.title, 1999, &record) };
+        let result = search_dubs(&p, &q, None, "unnamed-replay", Some(&tx), call, titles, None).await;
+        assert_eq!((result.0, result.1), (2, 1));
+        assert_eq!(searches.get(), 1);
+        assert_eq!(rx.try_recv().unwrap().tier(), 3);
+        assert!(rx.try_recv().unwrap().tier() < 3);
+    }
+
+    #[tokio::test]
+    async fn dub_localized_spider_man_card_survives_metadata_race() {
+        let p = mk_prov("TR","tr",&["Movie"]);
+        let q = DubQuery {
+            provider: "EN".into(), title: "Spider-Man: Brand New Day".into(),
+            year: Some(2026), series: false, anime: false, season: 0, episode: 0,
+            ids: sync_ids(&json!({"syncIds":{"tmdb":123}})), alts: vec![],
+        };
+        let local = "Örümcek-Adam: Yepyeni Bir Gün";
+        let record = json!({"id":123,"original_title":q.title,"title":local,"release_date":"2026-07-31"});
+        let calls = std::cell::Cell::new(0usize);
+        let call = |method, args: Value| std::future::ready(Ok(match method {
+            "search" => {
+                calls.set(calls.get()+1);
+                if args["query"] == "Spider Man Brand New Day" {
+                    json!({"items":[{"name":local,"url":"wrong","year":2012},
+                        {"name":local,"url":"right","year":2026}]})
+                } else { json!({"items":[]}) }
+            }
+            "load" => {
+                assert_eq!(args["url"], "right");
+                json!({"name":local,"year":2026,"dataUrl":"right"})
+            }
+            "loadLinks" => json!({"links":[{"name":"Türkçe Dublaj","url":"https://example.invalid/dub.mp4"}]}),
+            _ => unreachable!(),
+        }));
+        let titles = async { metadata::dub::fixture(false, &q.title, 2026, &record) };
+        let (tx,mut rx) = tokio::sync::mpsc::channel(2);
+        assert_eq!(search_dubs(&p,&q,None,"spider-man",Some(&tx),call,titles, None).await.0,1);
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(calls.get(),1);
     }
 
     #[tokio::test]
@@ -10094,7 +10519,7 @@ mod dub_discovery_tests {
             metadata::dub::fixture(false, "The Intouchables", 2011, &record)
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        assert_eq!(search_dubs(&p,&q,None,"intouchables",Some(&tx),call,titles).await.0,1);
+        assert_eq!(search_dubs(&p,&q,None,"intouchables",Some(&tx),call,titles, None).await.0,1);
         assert!(rx.try_recv().is_ok());
         assert_eq!(lookups.get(), 1);
         assert_eq!(*queries.borrow(), ["The Intouchables", "Intouchables", "Can Dostum"]);
@@ -10114,7 +10539,7 @@ mod dub_discovery_tests {
                 _ => panic!("wrong candidate"),
             }));
             let (tx,_rx) = tokio::sync::mpsc::channel(1);
-            assert_eq!(search_dubs(&p,&q,None,"negative",Some(&tx),call,async { None }).await.0,0);
+            assert_eq!(search_dubs(&p,&q,None,"negative",Some(&tx),call,async { None }, None).await.0,0);
         }
     }
 
@@ -10137,6 +10562,160 @@ mod dub_discovery_tests {
         rank_dub_providers(&mut provs, true, &perf);
         let names: Vec<&str> = provs.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["TurkishWinner", "TurkishSeries", "TurkishMissingTypes", "TurkishSlowTimeout"]);
+    }
+
+    #[tokio::test]
+    async fn search_dubs_movie_peer_alias_queries_when_english_empty() {
+        let p = mk_prov("TR", "tr", &["Movie"]);
+        let q = DubQuery {
+            provider: "EN".into(), title: "Spider-Man: Brand New Day".into(),
+            year: Some(2026), series: false, anime: false, season: 0, episode: 0,
+            ids: Default::default(), alts: vec![],
+        };
+        let names = DubNames::default();
+        let peer_alias = "Örümcek-Adam: Yepyeni Bir Gün";
+        names.alias.send_replace(Some(peer_alias.to_string()));
+        for (local_year, untranslated) in [(Some(2012), false), (Some(2026), false), (Some(2026), true)] {
+            let queries = std::sync::Mutex::new(Vec::<String>::new());
+            let call = |method, args: Value| {
+                if method == "search" {
+                    let query = args["query"].as_str().unwrap_or("").to_string();
+                    queries.lock().unwrap().push(query.clone());
+                    let items = if query.contains("Örümcek") {
+                        json!([{"name": peer_alias, "url": "local", "year": local_year}])
+                    } else {
+                        json!([])
+                    };
+                    return std::future::ready(Ok(json!({"items": items})));
+                }
+                std::future::ready(Ok(match method {
+                    "load" => json!({"name": peer_alias, "year": local_year, "dataUrl": "local"}),
+                    "loadLinks" => {
+                        assert_eq!(local_year, Some(2026));
+                        json!({"links":[{"name":"Türkçe Dublaj","url":"https://example.invalid/local.mp4"}]})
+                    }
+                    _ => unreachable!(),
+                }))
+            };
+            let (tx, _rx) = tokio::sync::mpsc::channel(2);
+            let titles = async {
+                untranslated.then(|| metadata::dub::Titles {
+                    id: "123".into(), original: q.title.clone(), local: q.title.clone(), year: 2026,
+                })
+            };
+            let result = search_dubs(&p, &q, None, "peer-empty", Some(&tx), call, titles, Some(&names)).await;
+            assert_eq!(queries.lock().unwrap()[1], peer_alias);
+            assert!(queries.lock().unwrap().len() <= 3);
+            assert_eq!(result.0, usize::from(local_year == Some(2026)));
+        }
+    }
+
+    #[test]
+    fn dub_retry_keeps_cooling_movie_providers_as_last_resort() {
+        let cool = DubProvPerf {
+            verified_wins: 4, failures: DUB_FAIL_DEMOTE,
+            retry_after: Some(std::time::Instant::now() + Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let perf = HashMap::from([("Last".to_owned(), cool)]);
+        let mut providers = vec![
+            mk_prov("Last", "tr", &["Movie"]),
+            mk_prov("Other", "en", &["Movie"]),
+            mk_prov("First", "tr", &["Movie"]),
+        ];
+        rank_dub_providers(&mut providers, false, &perf);
+        assert_eq!(providers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["First", "Last"]);
+        providers.remove(0);
+        rank_dub_providers(&mut providers, false, &perf);
+        assert_eq!(providers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dub_bilingual_movie_requires_confirmation_after_load() {
+        let p = mk_prov("TR", "tr", &["Movie"]);
+        let q = DubQuery {
+            provider: "EN".into(), title: "Spider-Man: Brand New Day".into(),
+            year: Some(2026), series: false, anime: false, season: 0, episode: 0,
+            ids: Default::default(), alts: vec![],
+        };
+        let card = "Örümcek-Adam: Yepyeni Bir Gün - Spider-Man: Brand New Day";
+        for year in [None, Some(2012), Some(2026)] {
+            let call = |method, _: Value| std::future::ready(Ok(match method {
+                "search" => json!({"items":[{"name":card,"url":"movie"}]}),
+                "load" => json!({"name":card,"year":year,"dataUrl":"movie"}),
+                "loadLinks" => {
+                    assert_eq!(year, Some(2026));
+                    json!({"links":[{"name":"Türkçe Dublaj","url":"https://example.invalid/dub.mp4"}]})
+                }
+                _ => unreachable!(),
+            }));
+            let (tx, _rx) = tokio::sync::mpsc::channel(2);
+            let names = DubNames::default();
+            let result = search_dubs(&p, &q, None, "dual", Some(&tx), call, async { None }, Some(&names)).await;
+            assert_eq!(result.0, usize::from(year == Some(2026)));
+            assert_eq!(names.alias.borrow().is_some(), year == Some(2026));
+            if year != Some(2026) { continue; }
+            for local_year in [None, Some(2012), Some(2026)] {
+                let local = "Örümcek-Adam: Yepyeni Bir Gün";
+                let local_call = |method, _: Value| std::future::ready(Ok(match method {
+                    "search" => json!({"items":[{"name":local,"url":"local","year":local_year}]}),
+                    "load" => json!({"name":local,"year":local_year,"dataUrl":"other"}),
+                    "loadLinks" => json!({"links":[{"name":"Türkçe Dublaj","url":"https://example.invalid/local.mp4"}]}),
+                    _ => unreachable!(),
+                }));
+                let (tx, _rx) = tokio::sync::mpsc::channel(2);
+                let result = search_dubs(&p, &q, None, "local", Some(&tx), local_call, async { None }, Some(&names)).await;
+                assert_eq!(result.0, usize::from(local_year == Some(2026)));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated plugin folder, sandbox launcher and network"]
+    fn dub_movie_provider_live() {
+        let data = app_data_dir();
+        assert!(data.join("op101-isolated").is_file());
+        let path = data.join("plugins").join("film.cs3");
+        assert!(path.is_file());
+        let ctx = Ctx::new().unwrap();
+        runtime().block_on(async {
+            let _hold = ctx.engine.hold();
+            let (cid, info) = ctx.engine.fusion_plugin(&path).await.expect("sandbox preload failed");
+            let name = info["providers"].as_array().unwrap().iter().find_map(|p| {
+                let name = p["name"].as_str()?;
+                dub_runtime(&info, name, false, false).then_some(name)
+            }).expect("Turkish film provider");
+            let mut p = mk_prov(name, "tr", &["Movie"]);
+            p.path = path;
+            eprintln!("discovery premium={}",name.contains("Premium"));
+            let q = DubQuery {
+                provider: "original".into(), title: "Spider-Man: Brand New Day".into(),
+                alts: vec!["Örümcek-Adam: Yepyeni Bir Gün".into()],
+                year: Some(2026), series: false, anime: false, season: 0, episode: 0,
+                ids: Default::default(),
+            };
+            let (tx,mut rx) = tokio::sync::mpsc::channel(32);
+            let t = std::time::Instant::now();
+            let localized = DubNames::default();
+            let work = dub_work_key(&q);
+            let search = dubs_of(&ctx,cid,&p,&q,&localized,None,&work,Some(&tx));
+            tokio::pin!(search);
+            let link = tokio::select! {
+                x = rx.recv() => x,
+                _ = &mut search => rx.try_recv().ok(),
+                _ = tokio::time::sleep(Duration::from_secs(60)) => None,
+            }.expect("no candidate");
+            eprintln!("film candidate ms={} hinted={}",t.elapsed().as_millis(),link.tier()<3);
+            if std::env::var_os("TURKOSTREAM_TEST_DUB_PROBE").is_some() {
+                use crate::services::fusion::{sync, Lang};
+                let src = sync::Source { ctx: link.ctx, stream: None };
+                let info = sync::Reads::default().probe(&src, std::time::Instant::now() + Duration::from_secs(20))
+                    .await.unwrap_or_else(|_| panic!("film candidate probe failed"));
+                let turkish = info.audio.iter().filter(|a| Lang::of(a.lang.as_deref().unwrap_or(""), &a.title).named_turkish()).count();
+                eprintln!("discovery audio={} tr={} duration={:.1}", info.audio.len(), turkish, info.duration);
+                assert!(turkish > 0, "no explicit Turkish audio");
+            }
+        });
     }
 
     #[test]
@@ -10753,6 +11332,13 @@ mod early_open_identity_tests {
         // The raw media_id rule, with no numbers from the provider at all.
         let c = crate::bridge::media_id::canonical_identity(&d.title, None, None, None, "Episode 2 - 1.2GB", None);
         assert_eq!((c.title.as_str(), c.season, c.episode, c.year), ("Game of Thrones", Some(1), Some(2), Some(2011)));
+    }
+
+    #[test]
+    fn health_long_probes_start_first_without_reordering_ties() {
+        let mut jobs = [('a', 0), ('b', 600), ('c', 600), ('d', 0), ('e', 12000)];
+        health_order(&mut jobs, |job| job.1);
+        assert_eq!(jobs.map(|j| j.0), ['e', 'b', 'c', 'a', 'd']);
     }
 
     #[test]

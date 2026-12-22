@@ -86,9 +86,9 @@ const VSSCRIPT_SHA256: &str = "97c095603191daf0b3d4faf0f393fc2b267f0d1d8f3e09cb7
 #[cfg(windows)]
 const LIBVAPOURSYNTH_SHA256: &str = "7085e291aa73fb60515b22fe87d0b76fa5b076cd069f2e49aebadf8b93bacb63";
 #[cfg(windows)]
-const SVPFLOW1_SHA256: &str = "72b31e0b3dd3d62a32f4a7d8277a7e98e019667af8d3e8132ac20674ec465214";
+const SVPFLOW1_SHA256: &str = "ce598857f357c744d6880e428a2a81a6dab49f1bb31c9e6d4e1d7f4ca4ff2d0a";
 #[cfg(windows)]
-const SVPFLOW2_SHA256: &str = "eb24f4a3635615011a3fca76d5f80e4e75990c9d149af9e10faec41458ed0246";
+const SVPFLOW2_SHA256: &str = "b400f607ce4610c9930a8bd11de519906e6efaffb2e4b02778f2f4619e3fa8fa";
 
 #[cfg(windows)]
 static VS_READY: OnceLock<bool> = OnceLock::new();
@@ -97,6 +97,26 @@ static VS_READY: OnceLock<bool> = OnceLock::new();
 fn strip_verbatim(p: &std::path::Path) -> String {
     let s = p.to_string_lossy();
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+}
+
+/// Optional, outside the VapourSynth autoload directory. A missing model
+/// must never prevent the default interpolator from loading.
+pub(crate) fn rife_path() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().ok()?;
+        for root in exe.ancestors().skip(1).take(if cfg!(test) { 4 } else { 1 }) {
+            let root = root.canonicalize().ok()?;
+            let dll = "media/vapoursynth/rife/rife.dll";
+            if !root.join(dll).is_file() { continue; }
+            let _dll = verified_file(&root, dll, "36a25b471be88e6f915320c818022dc8657dd9beac22a8c3158bd7f4260cc410")?;
+            let model = "media/vapoursynth/rife/models/rife-v4.25-lite_ensembleFalse/flownet";
+            let _bin = verified_file(&root, &format!("{model}.bin"), "350a15e464bea5ad378e06c0fb43996e90a0d35653d5a6ef6bc980d832538fb7")?;
+            let _param = verified_file(&root, &format!("{model}.param"), "f750ec6723f05a800c8fb07ac0bf3537e741b6ff7fe61b3894e407bd10373a63")?;
+            return Some(strip_verbatim(&root.join(dll)));
+        }
+    }
+    None
 }
 
 #[cfg(windows)]

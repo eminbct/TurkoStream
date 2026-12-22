@@ -124,6 +124,14 @@ pub struct Engine {
     prefill: StdMutex<HashMap<PathBuf, Value>>,
     /// Per plugin: plugins loaded before it (an aggregator's chosen sources).
     deps: StdMutex<HashMap<PathBuf, Vec<PathBuf>>>,
+    /// `loadPlugin` RPCs sent and not yet settled: engine id and send time.
+    sent_loads: StdMutex<HashMap<PathBuf, (u64, Instant)>>,
+}
+
+/// The load most likely holding the engine's load lock in engine `cid`: the
+/// earliest one sent there that has not settled.
+fn stuck_load(sent: &HashMap<PathBuf, (u64, Instant)>, cid: u64) -> Option<PathBuf> {
+    sent.iter().filter(|(_, (c, _))| *c == cid).min_by_key(|(_, (_, t))| *t).map(|(p, _)| p.clone())
 }
 
 /// RAII lease preventing Deep Sleep while a multi-step engine workflow
@@ -279,6 +287,7 @@ impl Engine {
             load_sem: Arc::new(Semaphore::new(LOAD_PERMITS)),
             prefill: StdMutex::default(),
             deps: StdMutex::default(),
+            sent_loads: StdMutex::default(),
         })
     }
 
@@ -343,7 +352,15 @@ impl Engine {
             cmd.args([
                 // G1/C2 dropped back to the measured SerialGC + C1 profile (multi-plugin load bursts crashed under the job memory cap).
                 "-Xms64m",
-                "-Xmx768m",
+                // 768m starved cold .cs3 conversion: after a repo update re-converts
+                // many plugins, the heap hit OutOfMemoryError, loads stalled past
+                // LOAD_TIMEOUT (plugins flagged hung/"Bozuk") and classes failed with
+                // NoClassDefFoundError. Measured, 32 real plugins, cold cache:
+                // serial at 768m peak WS 902 MB (at the cap); all at once at 768m OOM,
+                // at 1536m 32/32 in 70 s, peak WS 1666 MB (< 2560 MB job cap).
+                // Warm load of the same 32: peak WS ~150 MB at 768m/1024m/1536m, so
+                // the higher cap costs nothing at idle (heap shrinks via the ratios).
+                "-Xmx1536m",
                 "-XX:+UseSerialGC",
                 "-XX:TieredStopAtLevel=1",
                 "-XX:MaxMetaspaceSize=320m",
@@ -671,6 +688,7 @@ impl Engine {
                         Err(e) => return LoadStep::Err(e),
                     }
                 };
+                self.sent_loads.lock().unwrap().insert(pl.to_path_buf(), (cid, Instant::now()));
                 sent_cid = Some(cid);
                 match rx.await {
                     Ok(Ok(info)) => LoadStep::Loaded(cid, info),
@@ -680,6 +698,9 @@ impl Engine {
                 }
             })
             .await;
+            if step.is_ok() {
+                self.sent_loads.lock().unwrap().remove(pl);
+            }
             match step {
                 Ok(LoadStep::AlreadyLoaded) => return Ok(()),
                 Ok(LoadStep::Loaded(cid, info)) => {
@@ -695,11 +716,24 @@ impl Engine {
                 // Never sent (engine busy/locked): not this plugin's fault.
                 Err(_) if sent_cid.is_none() => last = "motor yanıt vermedi".into(),
                 Err(_) => {
-                    self.hung.lock().unwrap().insert(pl.to_path_buf(), mtime(pl));
-                    tracing::warn!(plugin = %pl.display(), "plugin load hung ({} s): engine killed, plugin disabled for this session", LOAD_TIMEOUT.as_secs());
-                    if let Some(cid) = sent_cid {
-                        self.kill(cid).await;
+                    // The engine registers plugins one at a time under one lock, so a
+                    // load sent after a stuck one times out with it. Blame only the
+                    // earliest load still waiting in this engine; the rest retry.
+                    let cid = sent_cid.unwrap_or_default();
+                    let culprit = {
+                        let mut sent = self.sent_loads.lock().unwrap();
+                        let c = stuck_load(&sent, cid).unwrap_or_else(|| pl.to_path_buf());
+                        sent.remove(pl);
+                        c
+                    };
+                    self.hung.lock().unwrap().insert(culprit.clone(), mtime(&culprit));
+                    self.kill(cid).await;
+                    if culprit != pl {
+                        tracing::warn!(plugin = %pl.display(), stuck = %culprit.display(), "plugin load waited behind a hung load: retrying in a fresh engine");
+                        last = format!("{DEAD}: başka bir eklenti motoru kilitledi");
+                        continue;
                     }
+                    tracing::warn!(plugin = %pl.display(), "plugin load hung ({} s): engine killed, plugin disabled for this session", LOAD_TIMEOUT.as_secs());
                     return Err(format!("eklenti {} sn içinde yüklenmedi; motor yeniden başlatıldı", LOAD_TIMEOUT.as_secs()));
                 }
             }
@@ -1117,5 +1151,18 @@ mod tests {
         }
         assert!(web_decline(&json!({ "event": "ui", "rid": 1, "op": "solve" })).is_none());
         assert!(web_decline(&json!({ "event": "webRequest", "op": "solve" })).is_none());
+    }
+
+    #[test]
+    fn stuck_load_blames_earliest_pending_in_same_engine() {
+        let t = Instant::now();
+        let mut sent = HashMap::new();
+        sent.insert(PathBuf::from("b"), (1, t + Duration::from_millis(5)));
+        sent.insert(PathBuf::from("a"), (1, t));
+        sent.insert(PathBuf::from("old"), (0, t - Duration::from_secs(1)));
+        assert_eq!(stuck_load(&sent, 1), Some(PathBuf::from("a")));
+        sent.remove(Path::new("a"));
+        assert_eq!(stuck_load(&sent, 1), Some(PathBuf::from("b")));
+        assert_eq!(stuck_load(&sent, 2), None);
     }
 }

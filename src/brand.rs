@@ -58,30 +58,11 @@ pub fn config_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join(NAME)
 }
 
-/// A process started from a Claude Code session on Windows runs inside the
-/// desktop app's MSIX container, which overlays `%LOCALAPPDATA%`/`%APPDATA%`
-/// with its own `LocalCache`. Opening the real catalog from there split it:
-/// the container wrote a shadow `catalog.db` while the `-wal` stayed real, and
-/// two main files then shared one WAL (2026-12-06 corruption). So inside such
-/// a session the app only runs on explicit, separate data and config folders.
-pub fn agent_isolation_error() -> Option<String> {
-    agent_isolation_check(std::env::var_os("CLAUDECODE").is_some(), data_env().is_some(), config_env().is_some())
-}
-
 /// An explicit data or config directory (tests, isolated runs): such a
 /// profile must not write machine-wide state like HKCU file associations.
 #[cfg(all(windows, not(debug_assertions)))]
 pub fn isolated_profile() -> bool {
     data_env().is_some() || config_env().is_some()
-}
-
-fn agent_isolation_check(agent: bool, data: bool, config: bool) -> Option<String> {
-    (agent && !(data && config)).then(|| {
-        "started from a Claude Code session without TURKOSTREAM_DATA and TURKOSTREAM_CONFIG: \
-         refusing to open the user's real data through the app container's virtualized AppData \
-         (use tools/run-isolated.ps1 or tools/verify.ps1)"
-            .to_string()
-    })
 }
 
 /// Copy what the old names left behind into the new locations. Call before
@@ -328,15 +309,5 @@ mod tests {
         assert!(!root.join("new").join(MARKER).exists());
         assert!(asides(&root).is_empty());
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn agent_sessions_need_both_isolated_folders() {
-        assert!(agent_isolation_check(true, false, false).is_some());
-        assert!(agent_isolation_check(true, true, false).is_some());
-        assert!(agent_isolation_check(true, false, true).is_some());
-        assert!(agent_isolation_check(true, true, true).is_none());
-        // Outside an agent session nothing changes for the user.
-        assert!(agent_isolation_check(false, false, false).is_none());
     }
 }

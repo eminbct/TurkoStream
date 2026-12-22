@@ -4,7 +4,7 @@
 //! profiles, and runtime governor stepping — so they are testable without a
 //! GPU. `bridge::motion` applies them to mpv via `vf_vapoursynth`.
 //!
-//! - **Single engine, pure 2×.** Open-SVPFlow runs in pure 2× mode
+//! - **Default engine, pure 2×.** Open-SVPFlow runs in pure 2× mode
 //!   (`rate:{num:2,den:1,abs:false}`): 23.976→47.952, 24→48, 25→50,
 //!   29.97→59.94, 30→60, 60→120, offered whenever the doubled rate fits the
 //!   display's refresh rate.
@@ -12,10 +12,9 @@
 //!   `SVSmoothFps` renders on the original clip, preserving bit depth and HDR
 //!   colour metadata.
 //!
-//! RIFE was evaluated and not integrated: in mpv it can only run through
-//! VapourSynth, which takes frames in system memory (GPU→CPU→GPU on every
-//! frame), and rife-ncnn-vulkan v4.6 measured ~16–20 ms per 1080p and ~92 ms per
-//! 4K intermediate frame on the same GPU — not a sustainable 24→60.
+//! Optional RIFE 4.25 Lite runs via NCNN/Vulkan on progressive SDR.
+//! Only intermediate frames use the bounded inference resolution.
+//! VapourSynth still requires a system-memory round trip.
 
 pub mod device;
 
@@ -37,7 +36,7 @@ pub struct MotionSettings {
     pub mode: String,
     /// "auto" | "quality" | "balanced" | "performance".
     pub quality: String,
-    /// Retained for backward compatibility with older `config.json` files and ignored.
+    /// "rife" opts into Vulkan. Legacy values keep Open-SVPFlow.
     pub engine: String,
 }
 
@@ -299,12 +298,51 @@ pub fn svp_target_rate(mode: Mode, src: &Source) -> Result<SvpRate, String> {
     }
 }
 
-/// Generate a self-contained VapourSynth `.vpy` script for `open-svpflow`.
-///
-/// Motion search (`SVSuper`/`SVAnalyse`) runs on 8-bit 4:2:0/4:4:4 while
-/// `SVSmoothFps` renders directly on the original clip (including 10-bit
-/// `YUV420P10` HDR10), preserving bit depth and HDR colour frame properties.
-#[allow(clippy::literal_string_with_formatting_args)]
+/// Keep original frames bit-exact. Bound only neural inference resolution.
+pub fn rife_script(path: &str, fps: f64, q: Quality) -> String {
+    let width = match q { Quality::Quality => 1920, Quality::Balanced => 1280, Quality::Performance => 960 };
+    let path = serde_json::to_string(path).expect("path");
+    format!(r#"import vapoursynth as vs
+from fractions import Fraction
+core = vs.core
+if not hasattr(core, 'rife'):
+    core.std.LoadPlugin(path={path})
+rate = Fraction({fps}).limit_denominator(1001)
+clip = core.std.AssumeFPS(video_in, fpsnum=rate.numerator, fpsden=rate.denominator)
+# mpv accumulates output durations, rounded to microseconds at input.
+# Restore the exact rational for a nominal interval (about 58 ms per
+# two-hour 23.976 film otherwise), but preserve actual cadence changes.
+nominal_us = round(1000000 / rate)
+def _dur(n, f):
+    original, nominal = f
+    num = original.props.get('_DurationNum') or 0
+    den = original.props.get('_DurationDen') or 0
+    if num <= 0 or den <= 0 or num * 1000000 == nominal_us * den:
+        return nominal
+    return original
+src = core.std.ModifyFrame(clip, [video_in, clip], _dur)
+# Detect hard cuts on downscaled luma before converting the network input.
+y = core.std.ShufflePlanes(clip, 0, vs.GRAY).resize.Bilinear(width=160, height=90, format=vs.GRAY8)
+diff = core.std.PlaneStats(y, y[1:] + y[-1])
+matrix = '709' if clip.height > 576 else '470bg'
+scale = min(1, {width} / clip.width, {width} * 9 / 16 / clip.height)
+# Keep the expensive floating-point colour conversions at inference size.
+# Round to chroma boundaries so the intermediate YUV frame is legal.
+w = round(clip.width * scale / 2) * 2
+h = round(clip.height * scale / 2) * 2
+small = clip.resize.Bicubic(width=w, height=h)
+rgb = small.resize.Bicubic(format=vs.RGBS, matrix_in_s=matrix)
+out = core.rife.RIFE(rgb, model=70, factor_num=2, factor_den=1, gpu_thread=2)
+mid = core.std.SelectEvery(out, cycle=2, offsets=1)
+mid = mid.resize.Bicubic(format=clip.format.id, matrix_s=matrix)
+mid = mid.resize.Bicubic(width=clip.width, height=clip.height)
+mid = core.std.CopyFrameProps(mid, src, props=['_DurationNum', '_DurationDen'])
+safe = core.std.FrameEval(src, eval=lambda n,f: src if f.props.PlaneStatsDiff > 0.18 else mid, prop_src=diff)
+out = core.std.Interleave([src, safe])
+out.set_output()
+"#)
+}
+
 pub fn svp_script(q: Quality, rate: SvpRate) -> String {
     let guard_4k = crate::services::video::ab("svp.4k") != Some("off");
     svp_script_inner(q, rate, guard_4k)
@@ -389,10 +427,18 @@ fn svp_script_inner(q: Quality, rate: SvpRate, guard_4k: bool) -> String {
 /// avsync) for the lower pipeline latency.
 /// Format an mpv `vapoursynth=...` filter string with length-prefixed path
 /// quoting (`%N%path`) so Windows drive letters, colons and spaces are safe.
+#[cfg(test)]
 pub fn svp_vf_string(script_path: &str) -> String {
+    motion_vf_string(script_path, false)
+}
+
+pub fn motion_vf_string(script_path: &str, rife: bool) -> String {
     let ab = crate::services::video::ab;
     let buffered = ab("svp.buffered").and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(2);
-    let concurrent = ab("svp.concurrent").and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(2);
+    // Every other RIFE output is a passthrough. Request two pairs to keep
+    // both Vulkan workers busy without increasing SVPFlow's queue.
+    let concurrent = ab("svp.concurrent").and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0)
+        .unwrap_or(if rife { 4 } else { 2 });
     let norm = script_path.replace('\\', "/");
     format!("vapoursynth=file=%{}%{}:buffered-frames={buffered}:concurrent-frames={concurrent}", norm.len(), norm)
 }
@@ -423,6 +469,10 @@ impl Plan {
 
     pub fn is_open_svpflow(&self) -> bool {
         self.feed == Some(Feed::OpenSvpFlow)
+    }
+
+    pub fn is_rife(&self) -> bool {
+        self.filter.as_deref().is_some_and(|f| f.starts_with("rife:"))
     }
 }
 
@@ -485,6 +535,17 @@ pub fn plan_stopped(s: &MotionSettings, src: &Source, caps: &Caps, failed: bool,
         return off(stop.note());
     }
     match plan_open_svpflow(mode, src, caps, failed, start) {
+        Ok(mut p) if s.engine == "rife" => {
+            if src.interlaced {
+                return off("Geçmeli video için Motion kapalı.".into());
+            }
+            if src.hdr {
+                p.note = "HDR renklerini korumak için Open-SVPFlow etkin.".into();
+                return p;
+            }
+            p.filter = Some(format!("rife:4.25-lite:{}:{:.5}", start.id(), src.fps));
+            p
+        }
         Ok(p) => p,
         Err(why) => off(why),
     }
@@ -536,6 +597,8 @@ pub fn failure_is_persistent(src: &Source, out_fps: f64) -> bool {
 pub fn start_quality(s: &MotionSettings, src: &Source, cached: Option<Quality>) -> Quality {
     match Quality::parse(&s.quality) {
         Some(q) => q,
+        None if s.engine == "rife" && !src.hdr && (src.h > 1080 || src.w > 1920) => Quality::Performance,
+        None if s.engine == "rife" && !src.hdr => cached.unwrap_or(Quality::Balanced).max(Quality::Balanced),
         None => cached.unwrap_or_else(|| Quality::for_height(src.h)),
     }
 }
@@ -640,7 +703,7 @@ impl Governor {
     pub fn for_plan(q: Quality, source_fps: f64, target_fps: f64, settings: &MotionSettings, height: u32) -> Self {
         Self {
             automatic: Quality::parse(&settings.quality).is_none(),
-            ceiling: Quality::for_height(height),
+            ceiling: if settings.engine == "rife" { q } else { Quality::for_height(height) },
             ..Self::new(q, source_fps, target_fps)
         }
     }
@@ -1068,6 +1131,26 @@ mod tests {
         let p = plan(&on("x2"), &src(23.976, 1080), &caps, false, Quality::Quality, false);
         assert!(!p.active());
         assert!(p.note.contains("Open-SVPFlow çalışma zamanı"), "note={}", p.note);
+    }
+
+    #[test]
+    fn rife_auto_bounds_intermediate_frames_and_preserves_hdr() {
+        assert!(motion_vf_string("rife.vpy", true).ends_with("buffered-frames=2:concurrent-frames=4"));
+        let mut s = on("x2");
+        s.engine = "rife".into();
+        s.quality = "auto".into();
+        let mut uhd = src(23.976, 2160);
+        assert!(plan(&s, &src(23.976, 1080), &svp_caps(), false, Quality::Balanced, false).is_rife());
+        assert_eq!(start_quality(&s, &uhd, Some(Quality::Balanced)), Quality::Performance);
+        assert_eq!(start_quality(&s, &src(24.,1080), None), Quality::Balanced);
+        s.quality = "quality".into();
+        assert_eq!(start_quality(&s, &uhd, None), Quality::Quality);
+        uhd.hdr = true;
+        uhd.format = "p010".into();
+        let p = plan(&s, &uhd, &svp_caps(), false, Quality::Performance, false);
+        assert!(p.filter.as_deref().unwrap().starts_with("open_svpflow:"));
+        assert!(p.note.contains("HDR"));
+        assert!(!p.is_rife());
     }
 
     #[test]

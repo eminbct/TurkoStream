@@ -506,14 +506,15 @@ pub(super) fn calibration_offset(doc: &SubDoc, text: &str, at: f64) -> Option<f6
         .cues
         .iter()
         .filter(|c| {
-            let k = cue_key(&c.text);
-            k == key || (k.len() >= 10 && key.contains(&k)) || (key.len() >= 10 && k.contains(&key))
+            // A partial phrase may be dialogue from an entirely different
+            // scene. Never shift a whole window on a substring match.
+            cue_key(&c.anchor.plain) == key
         })
         .map(|c| at - c.start_ms as f64 / 1000.)
         .collect();
     hits.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
     let off = *hits.first()?;
-    if hits.get(1).is_some_and(|o| (o - off).abs() > 0.05 && o.abs() - off.abs() < 5.) {
+    if hits.iter().any(|o| (o - off).abs() > 0.05 && o.abs() <= 45.) {
         return None;
     }
     (off.abs() >= 0.08 && off.abs() <= 45.).then_some(off)
@@ -523,7 +524,7 @@ fn overlap_offset(prev: &SubDoc, next: &SubDoc) -> Option<f64> {
     let unique = |doc: &SubDoc| {
         let mut cues = std::collections::HashMap::new();
         for c in &doc.cues {
-            let key = cue_key(&c.text);
+            let key = cue_key(&c.anchor.plain);
             if key.len() >= 6 {
                 cues.entry(key).and_modify(|v| *v = None).or_insert(Some(c.start_ms));
             }
@@ -1172,7 +1173,7 @@ impl Io for Live {
         };
         if !version.is_empty() {
             let key = crate::bridge::sources::digest((
-                "window-v3",
+                "window-v4",
                 t.ff_index,
                 &t.lang,
                 &t.title,
@@ -1395,8 +1396,9 @@ impl Io for Live {
                 });
                 if let Some(delta) = shift {
                     doc.apply_affine(1., delta);
+                } else {
+                    self.calibrate(t, &mut doc).await;
                 }
-                self.calibrate(t, &mut doc).await;
                 if self.current() {
                     *PREVIOUS_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, doc.clone()));
                 }
@@ -1819,6 +1821,10 @@ mod tests {
         assert_eq!(calibration_offset(&doc, "Yes.", 140.0), None);
         assert_eq!(calibration_offset(&doc, "Where are you going?", 100.02), None);
         assert_eq!(calibration_offset(&doc, "Something else entirely", 100.0), None);
+        assert_eq!(calibration_offset(&doc, "Where are you going tomorrow?", 103.0), None);
+        let mut repeated = doc.clone();
+        repeated.cues[2].anchor = repeated.cues[0].anchor.clone();
+        assert_eq!(calibration_offset(&repeated, "Where are you going?", 101.4), None);
         // Implausible jump.
         assert_eq!(calibration_offset(&doc, "Where are you going?", 300.0), None);
     }
@@ -1912,4 +1918,12 @@ async fn op13_embedded_cache_clock() {
         }
     }
     assert_eq!(hits,3);
+    // A hidden embedded reference must also be usable as the visible
+    // primary track after the viewer switches away from translation.
+    m.set::<&str>("sub-visibility", "no").unwrap();
+    TracksService::select_subtitle(&m, 1).unwrap();
+    assert_eq!(m.get::<i64>("sid").ok(), Some(1));
+    assert_ne!(m.get::<i64>("secondary-sid").ok(), Some(1));
+    assert!(m.get::<bool>("sub-visibility").unwrap());
+    assert!(TracksService::get_all(&m).iter().any(|t| t.track_type == "sub" && t.id == 1 && t.selected));
 }

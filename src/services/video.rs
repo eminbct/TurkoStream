@@ -112,6 +112,30 @@ pub fn present_sync(windowed: bool, dwm_hz: f64, display_hz: f64, motion: bool) 
     }
 }
 
+/// Keep RIFE and UHD interpolation on the audio clock across fullscreen
+/// transitions, even before the display refresh and frame dimensions settle.
+pub fn motion_clock(motion: bool, rife: bool, width: i64, height: i64, windowed: bool, refresh: Option<(f64, f64)>) -> Option<PresentSync> {
+    if motion && (rife || width >= 3200 || height >= 1800) {
+        return Some(PresentSync::Audio);
+    }
+    refresh.map(|(display, dwm)| present_sync(windowed, dwm, display, motion))
+}
+
+#[test]
+fn uhd_motion_follows_audio_even_during_monitor_changes() {
+    for hz in [None, Some((240., 240.)), Some((165., 240.))] {
+        for windowed in [true, false] {
+            assert_eq!(motion_clock(true, false, 3840, 1608, windowed, hz), Some(PresentSync::Audio));
+            for (w, h) in [(0, 0), (1280, 720), (1920, 804), (1920, 1080), (3840, 2160)] {
+                assert_eq!(motion_clock(true, true, w, h, windowed, hz), Some(PresentSync::Audio));
+            }
+        }
+    }
+    for (active, w) in [(false, 3840), (true, 1920)] {
+        assert_eq!(motion_clock(active, false, w, 1080, false, Some((240., 240.))), Some(PresentSync::DisplayResample));
+    }
+}
+
 /// Whether mpv temporal `interpolation` (`tscale=oversample`) is needed to
 /// eliminate cadence judder on a display at `display_fps` showing `video_fps`.
 ///

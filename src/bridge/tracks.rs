@@ -223,36 +223,47 @@ pub(crate) fn cycle_track(mpv_state: &Arc<MpvState>, kind: &str) {
 
 /// Select a subtitle / audio track and persist the choice (per-file) like the
 /// WebView build did.
-fn select_track(mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>, kind: &str, id: i64) {
-    let Ok(mpv) = mpv_state.get() else { return };
+fn select_track(mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>, kind: &str, id: i64) -> bool {
+    let Ok(mpv) = mpv_state.get() else { return false };
     if kind == "sub" {
+        let previous = mpv.get::<i64>("sid").ok();
         super::subtitle::user_edit();
-        TracksService::select_subtitle(mpv, id).log_err("select subtitle track");
+        if TracksService::select_subtitle(mpv, id).is_err()
+            || (id >= 0 && (mpv.get::<i64>("sid").ok() != Some(id)
+                || !mpv.get::<bool>("sub-visibility").unwrap_or(false))) {
+            return false;
+        }
+        if previous != Some(id) {
+            TracksService::set_subtitle_delay(mpv, 0.).log_err("reset subtitle track delay");
+        }
     } else {
         crate::bridge::fusion::before_aid(mpv, id);
         TracksService::select_audio(mpv, id).log_err("select audio track");
         // Fusion's track is gone on reload: neither remembered nor its language.
         if crate::bridge::fusion::is_fusion_track(id) {
-            return;
+            return true;
         }
     }
     if kind == "sub" { USER_PICKED_SUB.store(true, Ordering::SeqCst); } else { USER_PICKED_AUDIO.store(true, Ordering::SeqCst); }
     // The language of the pick is what carries over to the next episode.
     let picked_lang = if id < 0 {
-        Some("off".to_string())
+        // Off belongs to this video. Do not suppress automatic Turkish
+        // subtitles for every subsequent episode.
+        Some(String::new())
     } else {
         TracksService::get_all(mpv).iter().find(|t| t.id == id && t.track_type == kind).and_then(|t| util::lang_code(&t.lang).or_else(|| util::lang_code(&t.title)))
     };
     let _ = app_state.with(|settings, current_file| {
         if !settings.remember_selections { return; }
         if let Some(l) = picked_lang {
-            if kind == "sub" { settings.remembered_sub_lang = l; } else if l != "off" { settings.remembered_audio_lang = l; }
+            if kind == "sub" { settings.remembered_sub_lang = l; } else if !l.is_empty() { settings.remembered_audio_lang = l; }
         }
         let Some(path) = current_file.as_deref() else { return };
         let saved = if id < 0 { None } else { Some(id) };
         if kind == "sub" { settings.set_sub_track(path, saved); } else { settings.set_audio_track(path, saved); }
         settings.save().log_err("save track selection");
     });
+    true
 }
 
 pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>) {
@@ -260,9 +271,10 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
         let (ui_w, mpv, app) = (ui.as_weak(), mpv_state.clone(), app_state.clone());
         move |id| {
             let id = i64::from(id);
-            select_track(&mpv, &app, "sub", id);
+            let selected = select_track(&mpv, &app, "sub", id);
             let Some(ui) = ui_w.upgrade() else { return };
-            ui.set_sub_note(if id < 0 { "Altyazılar elle kapatıldı." } else { "Elle yapılan seçim korunuyor." }.into());
+            ui.set_sub_note(if !selected { "Altyazı etkinleştirilemedi. Başka bir iz deneyin." }
+                else if id < 0 { "Altyazılar bu video için kapatıldı." } else { "Elle yapılan seçim korunuyor." }.into());
             refresh_panel(&ui, &mpv, &app, ui.get_active_panel().as_str());
         }
     });

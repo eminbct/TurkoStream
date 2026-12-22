@@ -129,10 +129,10 @@ pub(crate) fn spawn_mpv(
         // waits on it, so the cost lands where no one is watching — after the
         // player is up, the events are flowing and the first frame is already
         // requested.
-        // Not from an agent session: a scratch build there must not take the
+        // Not from an isolated profile: a scratch build must not take the
         // user's file types (HKCU) or write icons into the real profile.
         #[cfg(all(windows, not(debug_assertions)))]
-        if std::env::var_os("CLAUDECODE").is_none() && !crate::brand::isolated_profile() {
+        if !crate::brand::isolated_profile() {
             crate::file_assoc::ensure_registered();
         }
     });
@@ -686,6 +686,9 @@ fn open_media(path: &str, stream: Option<&StreamSpec>, mpv_state: &Arc<MpvState>
     reset_for_new_file();
     crate::bridge::catalog::cancel_subs();
     crate::bridge::tracks::reset_user_picks();
+    // libmpv keeps sub-delay across loads. A previous release's manual
+    // correction would also disable automatic alignment on the next file.
+    crate::services::tracks::TracksService::set_subtitle_delay(mpv, 0.).log_err("reset file subtitle delay");
 
     let _ = app_state.with(|settings, current_file| {
         if let Some(prev) = current_file.clone() {

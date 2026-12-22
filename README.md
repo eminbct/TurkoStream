@@ -7,7 +7,7 @@ Windows için hafif, yüksek kaliteli, tamamen yerel çalışan medya uygulamas�
 - CloudStream repo kısa kodları ve `.cs3` eklentileriyle uyumluluk (eklentiler ayrı süreçte, kum havuzunda çalışır)
 - Donanım hızlandırmalı libmpv oynatıcı, kaliteli ölçekleme gölgelendiricileri
 - Otomatik Türkçe altyazı çevirisi, altyazı eşitleme
-- Ses/görüntü eşleştirme (Audio Fusion) ve hareket yumuşatma (2× kare ara değerleme)
+- Ses/görüntü eşleştirme (Audio Fusion) ve hareket yumuşatma (2× kare ara değerleme: Open-SVPFlow veya isteğe bağlı RIFE)
 - Favoriler, izleme geçmişi, sonraki bölüm, kaldığın yerden devam
 - Uygulama içi güncelleme (Ayarlar → Hakkında → "Güncellemeleri denetle")
 - Telemetri yok; TLS doğrulaması her zaman açık

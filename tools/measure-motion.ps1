@@ -30,6 +30,10 @@ if ($hevc804) {
         if ($LASTEXITCODE) { throw 'HEVC10 804p fixture generation failed' }
     }
     $clip = $cacheClip
+} elseif ($env:KS_MEASURE_FIXTURE -eq 'uhd') {
+    $clip = "$dir/uhd.mp4"
+    & ffmpeg -hide_banner -loglevel error -f lavfi -i 'testsrc2=3840x2160:rate=24000/1001' -f lavfi -i 'anullsrc=r=48000:cl=stereo' -t $clipSec -c:v libx264 -preset ultrafast -crf 22 -c:a aac $clip
+    if ($LASTEXITCODE) { throw 'UHD fixture generation failed' }
 } else {
     $clip = "$dir/pan.mp4"
     # One frozen texture moving eight pixels per frame. Hard cut at 10.010 s.
@@ -114,7 +118,9 @@ $fps = [double]$Matches[1]
 $hz = [double]$Matches[2]
 $expected = if ($Mode -eq 'off') { 24000/1001 } else { 48000/1001 }
 if ($hz -le 1) { throw 'Missing display refresh rate' }
-if ($decodes.Count -lt 8 -or ($decodes -match ' (dropped|delayed|mistimed|sync|display)=\?') -or
+# mpv reports mistimed frames only when syncing to the display.
+if ($decodes.Count -lt 8 -or ($decodes -match ' (dropped|delayed|sync|display)=\?') -or
+    ($decodes -match ' mistimed=\? .*sync=yes ') -or
     ($states -match ' (decoder_drop|seeking|cache|pause|speed)=\?')) { throw 'Missing steady-state counters' }
 if ($states -match 'seeking=yes|cache=yes|pause=yes') { throw "Interrupted playback in $dir" }
 $drift = foreach ($s in $states) {
@@ -126,6 +132,11 @@ if ($decodes[0] -match 'dropped=(\d+) delayed=(\d+) mistimed=(\d+)') {
     $d0 = [int]$Matches[1]; $l0 = [int]$Matches[2]; $m0 = [int]$Matches[3]
     if ($decode -match 'dropped=(\d+) delayed=(\d+) mistimed=(\d+)') {
         "steady_delta dropped=$([int]$Matches[1]-$d0) delayed=$([int]$Matches[2]-$l0) mistimed=$([int]$Matches[3]-$m0) totals=($($Matches[1])/$($Matches[2])/$($Matches[3]))"
+    }
+} elseif ($decodes[0] -match 'dropped=(\d+) delayed=(\d+) mistimed=\? sync=no ') {
+    $d0 = [int]$Matches[1]; $l0 = [int]$Matches[2]
+    if ($decode -match 'dropped=(\d+) delayed=(\d+) mistimed=\? sync=no ') {
+        "steady_delta dropped=$([int]$Matches[1]-$d0) delayed=$([int]$Matches[2]-$l0) mistimed=n/a"
     }
 }
 $states[0]

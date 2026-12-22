@@ -63,8 +63,21 @@ pub(super) fn ranked_with_history(app: &Arc<AppState>, d: &Detail, idx: usize, l
         (pin, last)
     }).unwrap_or_default();
     let bad = health(links);
-    let order = sources::ranked(links, labels, saved_pref(app, d).as_deref(), pin.as_ref(), last.as_deref(), &ranged_of(links), &bad);
+    let ranged = ranged_of(links);
+    let mut order = sources::ranked(links, labels, saved_pref(app, d).as_deref(), pin.as_ref(), last.as_deref(), &ranged, &bad);
+    // A remembered audio group can contain only non-seekable mirrors.
+    // Probe alternatives too, without changing explicit audio menu choices.
+    if order.len() < links.len() {
+        let all = sources::ranked(links, labels, None, pin.as_ref(), last.as_deref(), &ranged, &bad);
+        include_seekable_alternatives(&mut order, all, &ranged, &bad);
+    }
     (order, last)
+}
+
+fn include_seekable_alternatives(order: &mut Vec<usize>, all: Vec<usize>, ranged: &[Option<bool>], bad: &[bool]) {
+    let preferred: HashSet<_> = order.iter().copied().collect();
+    order.extend(all.into_iter().filter(|i| !preferred.contains(i)));
+    order.sort_by_key(|&i| (bad[i], ranged[i] == Some(false)));
 }
 
 /// One shared deadline. Dropping JoinSet cancels all outstanding requests.
@@ -96,7 +109,7 @@ pub(super) async fn prepare(app: &Arc<AppState>, d: &Detail, idx: usize, links: 
             (i, result)
         });
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(if preload { 2000 } else { 650 });
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(if preload { 2000 } else { 1200 });
     while !jobs.is_empty() {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
@@ -112,7 +125,6 @@ pub(super) async fn prepare(app: &Arc<AppState>, d: &Detail, idx: usize, links: 
         }
         if !alive() { return None; }
     }
-    if !preload { return order.first().copied(); } // Caller ranks the observed results.
     ranked(app, d, idx, links, &labels).into_iter().find(|&i| !preload || observation(&links[i], None).is_some_and(|v| !v.failed))
 }
 
@@ -175,6 +187,16 @@ pub(crate) fn progress(app: &Arc<AppState>, entry: i64, pos: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembered_audio_does_not_hide_seekable_alternatives() {
+        let mut order = vec![0];
+        include_seekable_alternatives(&mut order, vec![2, 1, 0], &[Some(false), None, Some(true)], &[false; 3]);
+        assert_eq!(order, [2, 1, 0]);
+        let mut order = vec![0];
+        include_seekable_alternatives(&mut order, vec![2, 0, 1], &[Some(true), None, Some(true)], &[false; 3]);
+        assert_eq!(order, [0, 2, 1]);
+    }
 
     #[test]
     fn op109b_resume_seek_is_not_progress() {

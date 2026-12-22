@@ -239,7 +239,7 @@ impl MpvPlayer {
     // the next segments in flight; 4 decode threads for the 1-2 low-variant
     // ranges. The UA is the main player's (a libmpv UA is refused by some
     // CDNs); a source's own UA replaces it (`fusion_visual::RefReader`).
-    pub(crate) const FINGERPRINT_OPTS: [(&'static str, &'static str); 10] = [
+    pub(crate) const FINGERPRINT_OPTS: [(&'static str, &'static str); 11] = [
         ("video-sync", "audio"),
         ("framedrop", "no"),
         ("vd-lavc-fast", "no"),
@@ -250,6 +250,8 @@ impl MpvPlayer {
         ("demuxer-readahead-secs", "20"),
         ("vd-lavc-threads", "4"),
         ("user-agent", DEFAULT_USER_AGENT),
+        // A dropped connection resumes instead of failing the whole range.
+        ("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,multiple_requests=1"),
     ];
 
     #[cfg(test)]

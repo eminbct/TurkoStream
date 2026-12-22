@@ -138,13 +138,21 @@ pub(crate) fn mpv_state() -> Option<&'static Arc<MpvState>> {
 #[cfg(windows)]
 pub(crate) fn sync_interpolation(mpv: &crate::mpv::player::MpvPlayer) {
     use crate::services::video::PresentSync;
-    let Some((display_fps, comp_hz)) = refresh(mpv) else { return };
+    let rates = refresh(mpv);
+    let motion = crate::bridge::motion::active();
+    let (w, h) = if motion {
+        (mpv.get::<i64>("width").unwrap_or_default(), mpv.get::<i64>("height").unwrap_or_default())
+    } else { (0, 0) };
     let windowed = !crate::win::is_fullscreen();
     let sync = match crate::services::video::ab("vsync") {
         Some("display-resample") => PresentSync::DisplayResample,
         Some("audio") => PresentSync::Audio,
-        _ => crate::services::video::present_sync(windowed, comp_hz, display_fps, crate::bridge::motion::active()),
+        _ => match crate::services::video::motion_clock(motion, crate::bridge::motion::rife_active(), w, h, windowed, rates) {
+            Some(clock) => clock,
+            None => return,
+        },
     };
+    let display_fps = rates.unwrap_or_default().0;
     let vsync_str = match sync {
         PresentSync::DisplayResample => "display-resample",
         PresentSync::Audio => "audio",

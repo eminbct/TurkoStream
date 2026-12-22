@@ -65,12 +65,14 @@ struct Rt {
     file_loaded: bool,
     /// Why Motion was stopped for this file (None = running).
     stop: Option<mo::StopReason>,
+    rife_fallback: bool,
     /// Warmup and transient-state gate for governor samples.
     interval: crate::bridge::vision::Interval,
     gate: mo::TickGate,
     paused_for_cache: bool,
     playing: bool,
     timer: Option<Timer>,
+    pending_off: Option<Timer>,
     /// Monotonic sequence for async `apply` requests; completions with an older
     /// seq are dropped.
     apply_seq: u64,
@@ -91,6 +93,8 @@ static CAPS_PROBE: OnceLock<Caps> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// True while the active Motion filter is Open-SVPFlow (VapourSynth).
 static OPEN_SVPFLOW_ACTIVE: AtomicBool = AtomicBool::new(false);
+// Follow the installed filter, including per-file fallback, not the saved engine.
+static RIFE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Planned FRC output rate while the filter is in (0 otherwise), stored as
 /// `f64::to_bits` so `video::sync_interpolation` on `mpv-io` sees it before
 /// `estimated-vf-fps` catches up (4.3).
@@ -128,7 +132,7 @@ fn avsync_verdict(av: f64, bad_ticks: u64, watch: u64) -> (u64, Option<&'static 
     } else {
         (AVSYNC_LIMIT_S, "motion avsync resync drift")
     };
-    if av.abs() <= limit {
+    if !av.is_finite() || av.abs() <= limit {
         return (0, None);
     }
     let n = bad_ticks + 1;
@@ -139,7 +143,8 @@ thread_local! {
     static RT: RefCell<Rt> = RefCell::new(Rt::default());
 }
 
-fn set_active_target(active: bool, target_fps: f64, open_svpflow: bool) {
+fn set_active_target(active: bool, target_fps: f64, open_svpflow: bool, rife: bool) {
+    RIFE_ACTIVE.store(active && rife, Ordering::Release);
     TARGET_FPS.store(if active { target_fps.to_bits() } else { 0 }, Ordering::Release);
     OPEN_SVPFLOW_ACTIVE.store(active && open_svpflow, Ordering::Release);
     ACTIVE.store(active, Ordering::Release);
@@ -148,10 +153,10 @@ fn set_active_target(active: bool, target_fps: f64, open_svpflow: bool) {
 /// Under Open-SVPFlow a persistent `|avsync|` above the limit (after a live
 /// `vf add`/`vf remove`) is cleared with an exact seek to the current position,
 /// which re-aligns video PTS to the audio clock.
-fn svp_avsync_guard(m: &MpvPlayer) {
+fn svp_avsync_guard(m: &MpvPlayer, avsync: Option<f64>, adaptive_rife: bool) -> bool {
     if !OPEN_SVPFLOW_ACTIVE.load(Ordering::Acquire) {
         AVSYNC_BAD_TICKS.store(0, Ordering::Relaxed);
-        return;
+        return false;
     }
     let watch = AVSYNC_ADD_WATCH.load(Ordering::Relaxed);
     if watch > 0 {
@@ -161,24 +166,31 @@ fn svp_avsync_guard(m: &MpvPlayer) {
     if cd > 0 {
         AVSYNC_COOLDOWN.store(cd - 1, Ordering::Relaxed);
         AVSYNC_BAD_TICKS.store(0, Ordering::Relaxed);
-        return;
+        return false;
     }
     let idle = m.get::<bool>("seeking").unwrap_or(true)
         || m.get::<bool>("pause").unwrap_or(true)
         || m.get::<bool>("paused-for-cache").unwrap_or(true);
-    let Some(a) = m.get::<f64>("avsync").ok().filter(|x| x.is_finite()) else { return };
-    if idle {
+    let Some(a) = avsync.filter(|_| !idle) else {
         AVSYNC_BAD_TICKS.store(0, Ordering::Relaxed);
-        return;
-    }
+        return false;
+    };
     let (n, fire) = avsync_verdict(a, AVSYNC_BAD_TICKS.load(Ordering::Relaxed), watch);
     AVSYNC_BAD_TICKS.store(n, Ordering::Relaxed);
     if let Some(reason) = fire {
+        // A seek flushes both Fusion's capture and the interpolation queue.
+        // Shed sustained RIFE load instead of seeking every few seconds.
+        if adaptive_rife {
+            if a.abs() <= AVSYNC_LIMIT_S { return false; }
+            tracing::info!(avsync = a, "motion: sustained RIFE drift");
+            return true;
+        }
         AVSYNC_COOLDOWN.store(AVSYNC_COOLDOWN_TICKS, Ordering::Relaxed);
         let ok = m.command(&["seek", "0", "relative+exact"]).is_ok();
         crate::mpv::motion_trace::change(if ok { reason } else { "motion avsync resync failed" });
         tracing::info!(avsync = a, ok, reason, "motion: avsync drift, exact resync");
     }
+    false
 }
 
 /// Original `hr-seek` / `hr-seek-framedrop` saved while Open-SVPFlow is active
@@ -264,11 +276,15 @@ fn restore_hwdec_after_svp(mpv: &MpvPlayer) {
     }
 }
 
-fn write_svp_script(seq: u64, quality: Quality, rate: SvpRate) -> Result<PathBuf, std::io::Error> {
+fn write_svp_script(seq: u64, quality: Quality, rate: SvpRate, rife_fps: Option<f64>) -> Result<PathBuf, std::io::Error> {
     let dir = crate::brand::data_dir().join("motion");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("open-svpflow-{}-{seq}.vpy", std::process::id()));
-    std::fs::write(&path, mo::svp_script(quality, rate))?;
+    let script = if let Some(fps) = rife_fps {
+        let dll = crate::mpv::ffi::rife_path().ok_or_else(|| std::io::Error::other("RIFE modeli veya DLL doğrulanamadı"))?;
+        mo::rife_script(&dll, fps, quality)
+    } else { mo::svp_script(quality, rate) };
+    std::fs::write(&path, script)?;
     Ok(path)
 }
 
@@ -306,6 +322,11 @@ pub(crate) fn new_player(window: Option<i64>, _app: &AppState) -> Result<MpvPlay
     }
     let _ = CAPS_PROBE.set(caps);
     MpvPlayer::new(window)
+}
+
+fn profile_key(s: &MotionSettings, caps: &Caps, src: &Source) -> String {
+    let key = mo::cache_key(caps, src);
+    if s.engine == "rife" && !src.hdr { format!("rife-425:{key}") } else { key }
 }
 
 fn settings(app: &AppState) -> MotionSettings {
@@ -389,7 +410,7 @@ impl Rt {
 
     /// Every removal of the filter goes through here so `ACTIVE` stays in step.
     fn take_applied(&mut self) -> Option<Applied> {
-        set_active_target(false, 0.0, false);
+        set_active_target(false, 0.0, false, false);
         self.applied.take()
     }
 
@@ -399,6 +420,7 @@ impl Rt {
 
     /// Invalidate any in-flight `apply` request when playback state resets.
     fn cancel_in_flight(&mut self) {
+        self.pending_off = None;
         self.apply_seq = self.apply_seq.wrapping_add(1);
         self.apply_in_flight = false;
         self.apply_dirty = false;
@@ -407,7 +429,7 @@ impl Rt {
     fn finish_apply(&mut self, ui: &MainWindow, s: &MotionSettings) -> bool {
         if self.applied.is_some() {
             let q = self.plan.quality.unwrap_or(Quality::Balanced);
-            set_active_target(true, self.plan.target_fps, self.plan.is_open_svpflow());
+            set_active_target(true, self.plan.target_fps, self.plan.is_open_svpflow(), self.plan.is_rife());
             match &mut self.governor {
                 Some(g) if g.quality == q => {
                     if (g.target() - self.plan.target_fps).abs() > 0.5
@@ -458,6 +480,7 @@ impl Rt {
 
     fn push_status(&self, ui: &MainWindow, s: &MotionSettings, measured: f64) {
         let ms = ui.global::<MotionState>();
+        ms.set_rife(s.engine == "rife");
         ms.set_mode(Mode::parse(&s.mode).id().into());
         ms.set_quality(s.quality.as_str().into());
         let caps_ref = self.caps.as_ref().or_else(|| CAPS_PROBE.get());
@@ -475,7 +498,7 @@ impl Rt {
         } else {
             let caps = caps_ref.cloned().unwrap_or_default();
             let svp_failed = self.cache.as_ref().is_some_and(|c| {
-                let svp_key = mo::cache_key(&caps, &self.src);
+                let svp_key = profile_key(s, &caps, &self.src);
                 mo::resolve_start_quality(s, &self.src, c, &svp_key).1
             });
             match mo::open_svpflow_backend(&self.src, &caps, svp_failed)
@@ -496,7 +519,7 @@ impl Rt {
         ms.set_target(if active { rate_label(self.plan.target_fps) } else { "Orijinal".into() }.into());
         ms.set_measured(rate_label(measured).into());
         let backend = match (&self.governor, active) {
-            (Some(g), true) => format!("Open-SVPFlow · {}", g.quality.label()),
+            (Some(g), true) => format!("{} · {}", if self.plan.is_rife() { "RIFE Vulkan" } else { "Open-SVPFlow" }, g.quality.label()),
             _ => "—".into(),
         };
         ms.set_backend(backend.into());
@@ -527,6 +550,9 @@ pub(crate) fn apply_now() {
     }
     let s = settings(&app);
     let req = RT.with_borrow_mut(|rt| {
+        if rt.pending_off.is_some() {
+            return None;
+        }
         if rt.apply_in_flight {
             rt.apply_dirty = true;
             return None;
@@ -584,8 +610,12 @@ fn apply_after_read(seq: u64, src: Source, measured: f64) {
         }
         rt.measured_fps = measured;
         rt.src = src;
+        let mut s = s.clone();
+        if rt.rife_fallback {
+            s.engine.clear();
+        }
         let caps = rt.caps().clone();
-        rt.key = mo::cache_key(&caps, &rt.src);
+        rt.key = profile_key(&s, &caps, &rt.src);
         let key = rt.key.clone();
         // A governor already running for this file keeps its (stepped) quality.
         let running = rt.governor.as_ref().map(|g| g.quality).filter(|_| Quality::parse(&s.quality).is_none());
@@ -610,6 +640,9 @@ fn apply_after_read(seq: u64, src: Source, measured: f64) {
         };
         let prev_note = std::mem::take(&mut rt.plan.note);
         rt.plan = mo::plan_stopped(&s, &rt.src, &caps, failed, start, rt.stop.as_ref());
+        if rt.rife_fallback && rt.plan.filter.is_some() {
+            rt.plan.note = "RIFE yetişemediği için bu videoda Open-SVPFlow kullanılıyor".into();
+        }
         if !rt.file_loaded && rt.plan.svp_rate.is_some() {
             rt.plan = mo::Plan { note: "Dosya yükleniyor".into(), ..mo::Plan::default() };
         }
@@ -647,6 +680,8 @@ fn apply_after_read(seq: u64, src: Source, measured: f64) {
         }
         Step::Write { remove_prev, want, target_fps } => {
             let want_for_worker = want.clone();
+            let rife_fps = want.as_ref().filter(|(f, _, _)| f.starts_with("rife:"))
+                .map(|_| RT.with_borrow(|rt| rt.plan.source_fps));
             io::call(
                 &mpv,
                 move |m| {
@@ -660,9 +695,9 @@ fn apply_after_read(seq: u64, src: Source, measured: f64) {
                     let (add_ok, script_path) = if let Some((_, quality, rate)) = want_for_worker {
                         switch_hwdec_for_svp(m);
                         wait_copyback(m);
-                        match write_svp_script(seq, quality, rate) {
+                        match write_svp_script(seq, quality, rate, rife_fps) {
                             Ok(path) => {
-                                let vf = mo::svp_vf_string(&path.to_string_lossy());
+                                let vf = mo::motion_vf_string(&path.to_string_lossy(), rife_fps.is_some());
                                 let add_ok = m.command(&["vf", "add", &format!("{LABEL}:{vf}")]).is_ok();
                                 crate::mpv::motion_trace::change(if add_ok {
                                     "motion svp vf add"
@@ -670,6 +705,9 @@ fn apply_after_read(seq: u64, src: Source, measured: f64) {
                                     "motion svp vf add failed"
                                 });
                                 if add_ok {
+                                    // Drift samples before the decoder/filter restart
+                                    // cannot justify a seek on the new timeline.
+                                    AVSYNC_BAD_TICKS.store(0, Ordering::Relaxed);
                                     AVSYNC_COOLDOWN.store(0, Ordering::Relaxed);
                                     AVSYNC_ADD_WATCH.store(AVSYNC_ADD_WATCH_TICKS, Ordering::Relaxed);
                                 }
@@ -692,9 +730,9 @@ fn apply_after_read(seq: u64, src: Source, measured: f64) {
                     };
                     // Publish target rate before `sync_interpolation` reads it on this thread.
                     if want_for_worker.is_some() && add_ok {
-                        set_active_target(true, target_fps, true);
+                        set_active_target(true, target_fps, true, rife_fps.is_some());
                     } else {
-                        set_active_target(false, 0.0, false);
+                        set_active_target(false, 0.0, false, false);
                     }
                     crate::bridge::video::sync_interpolation(m);
                     (add_ok, script_path)
@@ -720,7 +758,7 @@ fn apply_after_write(seq: u64, want: Option<Applied>, add_ok: bool) {
         if let Some(ref applied) = want {
             if add_ok {
                 rt.applied = Some(applied.clone());
-                set_active_target(true, rt.plan.target_fps, rt.plan.is_open_svpflow());
+                set_active_target(true, rt.plan.target_fps, rt.plan.is_open_svpflow(), rt.plan.is_rife());
                 // A changed tier must prove interpolation again. Keep its cooldown and
                 // recovery ceiling across the asynchronous filter write.
                 if let Some(g) = rt.governor.as_mut() {
@@ -752,7 +790,7 @@ fn apply_after_write(seq: u64, want: Option<Applied>, add_ok: bool) {
         // filter that was just added so it cannot leak into the next file.
         if add_ok {
             if let Some(applied) = want {
-                set_active_target(false, 0.0, false);
+                set_active_target(false, 0.0, false, false);
                 io::exec(&mpv, move |m| remove_filters(m, applied.svp_script, true));
             }
         } else if let Some(applied) = want {
@@ -776,7 +814,7 @@ fn remember(rt: &mut Rt, q: Quality, out_fps: f64) {
 
 fn tick() {
     let request = RT.with_borrow_mut(|rt| {
-        if rt.tick_in_flight || rt.apply_in_flight {
+        if rt.tick_in_flight || rt.apply_in_flight || rt.pending_off.is_some() {
             return None;
         }
         let g = rt.governor.as_ref()?;
@@ -789,18 +827,19 @@ fn tick() {
             return None;
         }
         rt.tick_in_flight = true;
-        Some((mpv, rt.apply_seq, check_recovery))
+        let adaptive_rife = g.automatic() && rt.plan.is_rife();
+        Some((mpv, rt.apply_seq, check_recovery, adaptive_rife))
     });
-    let Some((mpv, seq, check_recovery)) = request else { return };
+    let Some((mpv, seq, check_recovery, adaptive_rife)) = request else { return };
 
     // Buffering, seeking or paused: the counters say nothing about the GPU.
     // Counters are shared with `bridge::vision` via a 150 ms cache.
     io::call(&mpv, move |m| {
         let (cur, counters) = read_sample(m, check_recovery);
-        svp_avsync_guard(m);
         let avsync = m.get::<f64>("avsync").ok();
-        (cur, counters, avsync)
-    }, move |(cur, counters, avsync)| {
+        let drift = svp_avsync_guard(m, avsync, adaptive_rife);
+        (cur, counters, avsync, drift)
+    }, move |(cur, counters, avsync, drift)| {
         enum After {
             Nothing,
             Reapply(Option<String>),
@@ -818,7 +857,12 @@ fn tick() {
             let stalled = !rt.playing || rt.paused_for_cache || counters.seeking || (interrupted && !verifying);
             tracing::debug!(dropped = ?counters.dropped, delayed = ?counters.delayed, mistimed = ?counters.extra[1], avsync = ?avsync, out_fps = cur.out_fps, skip = rt.gate.skip, stalled, interrupted, seeking = counters.seeking, paused_for_cache = rt.paused_for_cache, "motion: tick");
             let Some(g) = rt.governor.as_mut() else { return After::Nothing };
-            let Some(v) = rt.gate.advance(stalled, SVP_WARMUP_TICKS, cur, g) else { return After::Nothing };
+            let v = if drift && rt.playing && !rt.paused_for_cache && !counters.seeking {
+                g.step()
+            } else {
+                let Some(v) = rt.gate.advance(stalled, SVP_WARMUP_TICKS, cur, g) else { return After::Nothing };
+                v
+            };
             if v != Verdict::Hold {
                 crate::mpv::motion_trace::change(match v {
                     Verdict::Lower(_) => "motion lower", Verdict::Raise(_) => "motion raise",
@@ -877,6 +921,12 @@ fn tick() {
                     tracing::info!(quality = q.id(), load = ?cur.render_load, "motion: restoring quality");
                     After::Reapply(None)
                 }
+                Verdict::Off if adaptive_rife => {
+                    rt.rife_fallback = true;
+                    rt.governor = None;
+                    tracing::info!("motion: RIFE overloaded, trying Open-SVPFlow");
+                    After::Reapply(Some("RIFE yetişemedi, Open-SVPFlow deneniyor".into()))
+                }
                 Verdict::Off => {
                     tracing::info!(dropped = cur.dropped, out_fps = cur.out_fps, "motion: GPU cannot keep up, original frame rate");
                     let reason = mo::StopReason::GpuOverload;
@@ -898,6 +948,10 @@ fn tick() {
 /// The interpolation filter is in the chain.
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn rife_active() -> bool {
+    RIFE_ACTIVE.load(Ordering::Acquire)
 }
 
 /// Open-SVPFlow (VapourSynth) is the active interpolation backend.
@@ -950,6 +1004,7 @@ pub(crate) fn on_file_loaded() {
         rt.cancel_in_flight();
         rt.governor = None;
         rt.stop = None;
+        rt.rife_fallback = false;
         rt.file_loaded = true;
         rt.paused_for_cache = false;
         rt.gate.reset();
@@ -1124,7 +1179,7 @@ pub(crate) fn panel_opened() {
                     if rt.applied.is_none() {
                         rt.src = src;
                         let caps = rt.caps().clone();
-                        rt.key = mo::cache_key(&caps, &rt.src);
+                        rt.key = profile_key(&s, &caps, &rt.src);
                     }
                 }
                 rt.push_status(&ui, &s, measured);
@@ -1152,20 +1207,54 @@ pub(crate) fn refresh_status(ui: &MainWindow, _mpv: &MpvPlayer) {
     );
 }
 
-fn update(app: &Arc<AppState>, f: impl FnOnce(&mut MotionSettings)) {
-    let _ = app.with(|s, _| f(&mut s.motion));
+#[derive(Debug, PartialEq)]
+enum Switch { Apply, DeferOff, Keep }
+
+fn switch_action(rt: &Rt, mode: Mode, mode_click: bool) -> Switch {
+    if mode_click && rt.applied.is_some() && !rt.apply_in_flight {
+        if mode == Mode::Off { return Switch::DeferOff; }
+        if rt.pending_off.is_some() { return Switch::Keep; }
+    }
+    Switch::Apply
+}
+
+fn update(app: &Arc<AppState>, key: &str, value: &str) {
+    let Ok(mode) = app.with(|s, _| {
+        set_value(&mut s.motion, key, value);
+        Mode::parse(&s.motion.mode)
+    }) else { return };
     crate::bridge::persist::save_debounced(app);
-    // A new choice is a fresh start: the user asked for it.
-    RT.with_borrow_mut(|rt| {
+    let apply = RT.with_borrow_mut(|rt| {
+        let action = switch_action(rt, mode, key == "mode");
+        rt.pending_off = None;
+        if let Some(ui) = rt.ctx.as_ref().and_then(|c| c.ui.upgrade()) {
+            ui.global::<MotionState>().set_mode(mode.id().into());
+            if key == "engine" { ui.global::<MotionState>().set_rife(value == "rife"); }
+        }
+        // A quick off/on should keep the live filter, decoder and learned
+        // quality instead of tearing down and warming up the same chain.
+        if action == Switch::Keep { return false; }
+        if action == Switch::DeferOff {
+            let timer = Timer::default();
+            timer.start(TimerMode::SingleShot, Duration::from_millis(300), || {
+                RT.with_borrow_mut(|rt| rt.pending_off = None);
+                apply_now();
+            });
+            rt.pending_off = Some(timer);
+            return false;
+        }
         rt.stop = None;
+        rt.rife_fallback = false;
         rt.governor = None;
+        true
     });
-    apply_now();
+    if apply { apply_now(); }
 }
 
 fn set_value(m: &mut MotionSettings, key: &str, val: &str) {
     match key {
         "mode" => m.mode = Mode::parse(val).id().into(),
+        "engine" => m.engine = if val == "rife" { "rife".into() } else { String::new() },
         "quality" => m.quality = Quality::parse(val).map_or("auto", Quality::id).into(),
         _ => {}
     }
@@ -1175,12 +1264,13 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
     RT.with_borrow_mut(|rt| rt.ctx = Some(Ctx { ui: ui.as_weak(), mpv: mpv_state.clone(), app: app_state.clone() }));
     let s = settings(app_state);
     let ms = ui.global::<MotionState>();
+    ms.set_rife(s.engine == "rife");
     ms.set_mode(Mode::parse(&s.mode).id().into());
     ms.set_quality(s.quality.as_str().into());
     ms.on_set({
         let app = app_state.clone();
         move |k, v| {
-            update(&app, |s| set_value(s, k.as_str(), v.as_str()));
+            update(&app, k.as_str(), v.as_str());
         }
     });
 }
@@ -1199,6 +1289,22 @@ mod tests {
     }
 
     #[test]
+    fn motion_quick_toggle_keeps_only_a_stable_live_filter() {
+        let mut rt = Rt::default();
+        let on = Mode::parse("x2");
+        assert_eq!(switch_action(&rt, Mode::Off, true), Switch::Apply);
+        rt.applied = Some(Applied { filter: "open_svpflow".into(), svp_script: None });
+        assert_eq!(switch_action(&rt, Mode::Off, true), Switch::DeferOff);
+        rt.pending_off = Some(Timer::default());
+        assert_eq!(switch_action(&rt, on, true), Switch::Keep);
+        assert_eq!(switch_action(&rt, on, false), Switch::Apply);
+        rt.apply_in_flight = true;
+        assert_eq!(switch_action(&rt, on, true), Switch::Apply);
+        rt.cancel_in_flight();
+        assert!(rt.pending_off.is_none());
+    }
+
+    #[test]
     fn choices_are_normalised() {
         let mut m = MotionSettings::default();
         for legacy in ["auto", "60", "120", "x2"] {
@@ -1211,6 +1317,10 @@ mod tests {
         assert_eq!(m.quality, "performance");
         set_value(&mut m, "quality", "auto");
         assert_eq!(m.quality, "auto");
+        set_value(&mut m, "engine", "rife");
+        assert_eq!(m.engine, "rife");
+        set_value(&mut m, "engine", "svp");
+        assert_eq!(m.engine, "");
     }
 
     /// `active()` is read from inside `RT` borrows (`Rt::apply` →
@@ -1284,5 +1394,6 @@ mod avsync_guard_tests {
         assert_eq!(avsync_verdict(-0.05, 1, 0), (2, None));
         assert_eq!(avsync_verdict(0.03, 2, 3), (0, Some("motion avsync resync after-add")));
         assert_eq!(avsync_verdict(0.01, 2, 3), (0, None));
+        assert_eq!(avsync_verdict(f64::NAN, 2, 3), (0, None));
     }
 }

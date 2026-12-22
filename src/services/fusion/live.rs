@@ -1085,7 +1085,8 @@ fn fusion_live_one_context_two_origins() {
     assert_eq!(super::playback_ctx(&main, &HttpCtx::from_pairs(&dub, [("X-Auth-Token".to_owned(), "k".to_owned())], None)), Err(super::Refusal::NeedsOwnContext));
     assert!(srv.take().is_empty(), "a refused candidate is never requested");
     // Accepted: the analysis probe (ffmpeg) and audio-add (libmpv) send the same.
-    let ctx = super::playback_ctx(&main, &HttpCtx::from_pairs(&dub, [], None)).unwrap();
+    // The video's own external track: the one case another origin gets its set.
+    let ctx = super::playback_ctx(&main, &super::companion_ctx(&main, HttpCtx::from_pairs(&dub, [], None))).unwrap();
     let reads = Reads::default();
     rt.block_on(reads.probe(&Source { ctx: ctx.clone(), stream: None }, Instant::now() + Duration::from_secs(60))).expect("probe");
     let probe: Vec<Req> = srv.take().into_iter().filter(|r| r.path == "dub_offset.m4a").collect();

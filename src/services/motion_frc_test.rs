@@ -143,6 +143,29 @@ fn capture_vo_image(
     Ok((frames, logs))
 }
 
+#[test]
+#[ignore = "Vulkan, RIFE, FFmpeg and libmpv"]
+fn rife_vulkan_double_rate() {
+    assert!(crate::mpv::ffi::init_vapoursynth_env());
+    let dir = TempDirGuard::new();
+    let video = dir.path().join("motion.mkv");
+    run_ffmpeg(&["-v","error","-f","lavfi","-i","testsrc2=size=640x360:rate=24:duration=1",
+        "-c:v","libx264","-preset","ultrafast",video.to_str().unwrap()]).unwrap();
+    let script = dir.path().join("rife.vpy");
+    let dll = crate::mpv::ffi::rife_path().expect("verified RIFE assets");
+    std::fs::write(&script, motion::rife_script(&dll, 24., Quality::Balanced)).unwrap();
+    let output = dir.path().join("frames");
+    let logs = play_to_png(&video, &output, "auto-copy", &motion::svp_vf_string(script.to_str().unwrap())).unwrap();
+    let mut frames: Vec<_> = std::fs::read_dir(output).unwrap().map(|f| f.unwrap().path()).collect();
+    frames.sort();
+    assert!((46..=49).contains(&frames.len()), "frames={} {logs:?}", frames.len());
+    let unique = frames.windows(3).step_by(2).filter(|f| {
+        let mid = std::fs::read(&f[1]).unwrap();
+        mid != std::fs::read(&f[0]).unwrap() && mid != std::fs::read(&f[2]).unwrap()
+    }).count();
+    assert!(unique >= 18, "only {unique} distinct intermediate frames");
+}
+
 /// Plays `video` into `out_dir` as PNGs (any resolution) and returns mpv's logs.
 fn play_to_png(video: &Path, out_dir: &Path, hwdec: &str, vf: &str) -> Result<Vec<String>, String> {
     if out_dir.exists() {
@@ -546,7 +569,8 @@ fn open_svpflow_quality_hevc10_804p_60fps() {
 /// seeks, then `KMOTION_AV_SECS` (default 30) s of playback. Prints one `AVTEST` line.
 /// Env: `KMOTION_AV_FD` (hr-seek-framedrop, default "yes"), `KMOTION_AV_FRAMES`
 /// ("b:c", default "2:2"), `KMOTION_AV_THREADS` / `KMOTION_AV_CACHE` (vpy core
-/// settings), `KMOTION_AV_VO`, `KMOTION_AV_CLIP`.
+/// settings), `KMOTION_AV_VO`, `KMOTION_AV_CLIP`. Use `KMOTION_AV_RIFE=1`
+/// for a 24000/1001 source and `KMOTION_AV_CLOCK` for clock comparisons.
 #[test]
 #[ignore = "needs portable VapourSynth + Open-SVPFlow, ffmpeg (libx265, aac), a GPU window and libmpv-2.dll; real-time"]
 fn open_svpflow_av_sync_live() {
@@ -580,7 +604,13 @@ fn open_svpflow_av_sync_live() {
         ])
         .expect("generate av clip");
     }
-    let mut script = motion::svp_script(Quality::Balanced, motion::SvpRate { num: 2, den: 1, abs: false });
+    let rife = env("KMOTION_AV_RIFE", "") == "1";
+    let clock = env("KMOTION_AV_CLOCK", if rife { "audio" } else { "display-resample" });
+    let mut script = if rife {
+        motion::rife_script(&crate::mpv::ffi::rife_path().expect("RIFE assets"), 24000. / 1001., Quality::Performance)
+    } else {
+        motion::svp_script(Quality::Balanced, motion::SvpRate { num: 2, den: 1, abs: false })
+    };
     let mut pre = String::new();
     if !threads.is_empty() {
         pre += &format!("core.num_threads = {threads}\n");
@@ -588,7 +618,7 @@ fn open_svpflow_av_sync_live() {
     if !cache.is_empty() {
         pre += &format!("core.max_cache_size = {cache}\n");
     }
-    script = script.replacen("clip = video_in\n", &format!("{pre}clip = video_in\n"), 1);
+    script = script.replacen("core = vs.core\n", &format!("core = vs.core\n{pre}"), 1);
     let vpy = tmp.path().join("av_x2.vpy");
     std::fs::write(&vpy, script).expect("vpy");
     let (b, c) = frames.split_once(':').expect("b:c");
@@ -598,7 +628,7 @@ fn open_svpflow_av_sync_live() {
 
     let m = MpvPlayer::headless_for_test(&[
         ("vo", &vo), ("ao", "wasapi"), ("volume", "0"), ("aid", "auto"), ("hwdec", "auto-copy"),
-        ("video-sync", "display-resample"), ("interpolation", "no"), ("hr-seek", "yes"), ("hr-seek-framedrop", &fd),
+        ("video-sync", &clock), ("interpolation", "no"), ("hr-seek", if rife { "no" } else { "yes" }), ("hr-seek-framedrop", &fd),
         ("pause", "no"), ("keep-open", "yes"),
     ])
     .expect("mpv");
@@ -630,16 +660,25 @@ fn open_svpflow_av_sync_live() {
         pump(&m, 0.1);
     }
     let base = |k: &str| m.get::<i64>(k).unwrap_or(0);
-    let (d0, mm0, dd0) = (base("vo-delayed-frame-count"), base("mistimed-frame-count"), base("frame-drop-count"));
+    // mpv resets its counters at seeks. Sum positive deltas per playback segment.
+    let counts = || [base("vo-delayed-frame-count"), base("mistimed-frame-count"), base("frame-drop-count")];
+    let mut previous = counts();
+    let mut totals = [0_i64; 3];
     let offs = ["8", "-5", "10", "-8", "6"];
     let t0 = Instant::now();
     let mut done = 0usize;
     let mut last_seek = 0.0f64;
+    let mut pts_gap = Vec::new();
     let (mut all, mut steady, mut fps) = (vec![], vec![], vec![]);
     let (mut d_steady, mut mm_steady) = (0i64, 0i64);
     let (mut snap_d, mut snap_mm) = (None, None);
     while t0.elapsed().as_secs_f64() < 3.0 * offs.len() as f64 + secs {
-        pump(&m, 0.5);
+        pump(&m, 0.05);
+        let sample = counts();
+        for i in 0..3 {
+            totals[i] += if sample[i] >= previous[i] { sample[i] - previous[i] } else { sample[i] };
+        }
+        previous = sample;
         let t = t0.elapsed().as_secs_f64();
         if done < offs.len() && t >= 3.0 * done as f64 + 1.0 {
             m.command(&["seek", offs[done], "relative"]).expect("seek");
@@ -652,6 +691,9 @@ fn open_svpflow_av_sync_live() {
         if let Ok(av) = m.get::<f64>("avsync") {
             all.push(av);
             if done == offs.len() && t - last_seek > 4.0 {
+                if let (Ok(a), Ok(v)) = (m.get::<f64>("audio-pts"), m.get::<f64>("time-pos")) {
+                    pts_gap.push((a - v).abs());
+                }
                 if snap_d.is_none() {
                     snap_d = Some(base("vo-delayed-frame-count"));
                     snap_mm = Some(base("mistimed-frame-count"));
@@ -678,7 +720,16 @@ fn open_svpflow_av_sync_live() {
     println!(
         "AVTEST fd={fd} frames={frames} threads={threads:?} cache={cache:?} all[min={amin:.4} max={amax:.4}] steady[min={smin:.4} max={smax:.4} last={slast:.4} n={}] fps={fps_avg:.3} steady_delayed={d_steady} steady_mistimed={mm_steady} total_delayed={} total_mistimed={} drops={} underrun_logs={underruns} restarts={restarts}",
         steady.len(),
-        base("vo-delayed-frame-count") - d0, base("mistimed-frame-count") - mm0, base("frame-drop-count") - dd0,
+        totals[0], totals[1], totals[2],
     );
     assert!(!steady.is_empty(), "no steady-state avsync samples");
+    if rife {
+        assert!(pts_gap.len() >= 20, "missing independent audio timestamps");
+        pts_gap.sort_by(f64::total_cmp);
+        let p95 = pts_gap[pts_gap.len() * 95 / 100];
+        println!("AVTEST audio-pts vs time-pos p95={p95:.4} max={:.4} samples={}", pts_gap.last().unwrap(), pts_gap.len());
+        assert!(p95 < 0.080, "audio timestamps diverged");
+        assert!((fps_avg - 48000. / 1001.).abs() < 0.5, "RIFE failed to double");
+        assert!(smin >= -0.08 && smax <= 0.08, "sustained A/V drift");
+    }
 }

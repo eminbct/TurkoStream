@@ -60,12 +60,6 @@ export component MainWindow inherits Window {
     in-out property <float> speed <=> PlayerState.speed;
     in-out property <bool> fullscreen <=> PlayerState.fullscreen;
     in-out property <bool> host-maximized;
-    in-out property <bool> restored;
-    // HWND geometry belongs to Windows. Settle only the lightweight chrome.
-    chrome := ContentTransition {
-        key: (root.fullscreen ? "full" : root.host-maximized ? "max" : "normal") + (root.restored ? "-r" : "");
-        timing: Ts.d-window;
-    }
     in-out property <bool> has-file <=> PlayerState.has-file;
     in-out property <string> media-title <=> PlayerState.media-title;
     in-out property <float> max-volume <=> PlayerState.max-volume;
@@ -638,7 +632,6 @@ export component MainWindow inherits Window {
         transform-scale: root.entering && !Ts.effects-off ? 0.975 : 1;
         animate transform-scale { duration: Ts.d-window-in; easing: Curves.ease-enter; }
         maximized: root.host-maximized;
-        chrome-arrival: chrome.progress;
         fullscreen: root.fullscreen;
         win(a) => {
             if (a == "min") { root.win-minimize(); }
@@ -729,7 +722,7 @@ export component MainWindow inherits Window {
 
     // --- Top bar: back to the app, what is playing, window buttons ---
     if root.has-file && root.bar-t > 0.001: Rectangle {
-        y: -(1 - root.bar-t) * 14px - (1 - chrome.progress) * 8px;
+        y: -(1 - root.bar-t) * 14px;
         opacity: root.bar-t;
         height: 84px;
         CaptionArea {
@@ -819,7 +812,7 @@ export component MainWindow inherits Window {
     if root.has-file && root.bar-t > 0.001: dock-rect := Rectangle {
         x: root.width < 780px ? Ts.space-3 : Theme.chrome-inset;
         width: parent.width - 2 * self.x;
-        y: parent.height - self.height - Ts.space-5 + (1 - root.bar-t) * Ts.space-4 + (1 - chrome.progress) * 8px;
+        y: parent.height - self.height - Ts.space-5 + (1 - root.bar-t) * Ts.space-4;
         opacity: root.bar-t;
         height: dockbox.preferred-height;
         TouchArea {
@@ -1329,8 +1322,9 @@ export component MainWindow inherits Window {
                 label: root.fusion-expanded ? "Teknik ayrıntıları gizle" : "Teknik ayrıntılar";
                 clicked => { root.fusion-expanded = !root.fusion-expanded; }
             }
-            if root.fusion-expanded && Shell.fu-detail != Shell.fu-status: Text {
-                text: Shell.fu-detail; color: #f2efeaad; font-size: 11px; wrap: word-wrap;
+            if root.fusion-expanded && Shell.fu-detail != "" && Shell.fu-detail != Shell.fu-status: HorizontalLayout {
+                padding: 4px; padding-left: 16px; padding-right: 16px;
+                Text { text: Shell.fu-detail; color: #f2efeaad; font-size: 11px; wrap: word-wrap; }
             }
             for it[i] in Shell.fu-items: VerticalLayout {
                 MenuItem {

@@ -86,7 +86,7 @@ pub fn features(g: &[u8; 256]) -> Feat {
     f
 }
 
-fn ham(a: &Feat, b: &Feat) -> u32 {
+pub(crate) fn ham(a: &Feat, b: &Feat) -> u32 {
     a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum()
 }
 

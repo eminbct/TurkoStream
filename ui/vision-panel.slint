@@ -36,6 +36,7 @@ export global VisionState {
 // Motion: frame interpolation (`src/bridge/motion.rs`, Open-SVPFlow 2×).
 // Choices the video or runtime cannot honour are greyed out with the reason below.
 export global MotionState {
+    in-out property <bool> rife;
     in-out property <bool> svp-ok;
     in-out property <string> svp-status;
     in-out property <string> mode: "off";
@@ -192,6 +193,11 @@ export component VisionPanel inherits SidePanel {
             Heading { text: "Motion · Akıcı 2×"; }
             HorizontalLayout {
                 spacing: 6px;
+                VChip { label: "Open-SVPFlow"; active: !MotionState.rife; clicked => { MotionState.set("engine", "svp"); } }
+                VChip { label: "RIFE · Vulkan"; active: MotionState.rife; clicked => { MotionState.set("engine", "rife"); } }
+            }
+            HorizontalLayout {
+                spacing: 6px;
                 VChip { label: "Kapalı"; active: MotionState.mode == "off"; clicked => { MotionState.set("mode", "off"); } }
                 VChip { label: "Akıcı 2×"; active: MotionState.mode == "x2"; enabled: MotionState.x2-ok; clicked => { MotionState.set("mode", "x2"); } }
             }
@@ -270,7 +276,7 @@ export component VisionPanel inherits SidePanel {
                     VChip { label: "Dengeli"; active: MotionState.quality == "balanced"; clicked => { MotionState.set("quality", "balanced"); } }
                     VChip { label: "Performans"; active: MotionState.quality == "performance"; clicked => { MotionState.set("quality", "performance"); } }
                 }
-                Hint { text: "Open-SVPFlow (2×): Otomatik profil çözünürlüğe göre seçilir."; }
+                Hint { text: MotionState.rife ? "RIFE 4.25 Lite · Ara kareler en fazla 1080p, 720p veya 540p üretilir." : "Open-SVPFlow (2×) · Otomatik profil çözünürlüğe göre seçilir."; }
                 HorizontalLayout {
                     height: 34px;
                     spacing: 10px;

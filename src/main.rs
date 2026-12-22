@@ -190,10 +190,6 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
 
-    if let Some(e) = brand::agent_isolation_error() {
-        eprintln!("TurkoStream: {e}");
-        std::process::exit(2);
-    }
     install_tracing();
     brand::migrate_legacy();
 
@@ -428,11 +424,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         } else {
                             if win::reveal(ui.window()) {
                                 let _ = ui_w.upgrade_in_event_loop(|ui| {
-                                    if ui.get_entering() {
-                                        ui.set_entering(false);
-                                    } else {
-                                        ui.set_restored(!ui.get_restored());
-                                    }
+                                    ui.set_entering(false);
                                 });
                             }
                         }

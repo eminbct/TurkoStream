@@ -32,6 +32,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::HttpCtx;
+use crate::mpv::player::DEFAULT_USER_AGENT;
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_PLAYLIST: usize = 4 << 20;
@@ -105,6 +106,9 @@ fn bridge() -> Option<&'static Bridge> {
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::limited(5))
+            // A redirect keeps the candidate's own Referer; the automatic one
+            // would hand the signed media URL to the next server.
+            .referer(false)
             .pool_idle_timeout(Duration::from_secs(30))
             // Bytes as the upstream sent them: a decompressed body would no
             // longer match the Content-Length/Range passed on to mpv.
@@ -153,19 +157,31 @@ pub fn owns(url: &str) -> bool {
 }
 
 /// Whether `audio` must be fetched with a context of its own: a remote track
-/// whose own headers differ from the video's, or one [`super::isolation`]
-/// refuses for credentials.
+/// that needs another header set than the video's (which is all mpv can send),
+/// or one [`super::isolation`] refuses for credentials.
 pub fn wanted(main: &HttpCtx, audio: &HttpCtx) -> bool {
-    audio.is_http()
-        && !owns(&audio.url)
-        && (super::isolation(main, audio).is_err() || audio.headers.iter().any(|(k, v)| main.headers.get(k) != Some(v)))
+    if !audio.is_http() || owns(&audio.url) {
+        return false;
+    }
+    if super::isolation(main, audio).is_err() {
+        return true;
+    }
+    // A missing User-Agent is the default one on every path.
+    let differs = |a: &HttpCtx, b: &HttpCtx| {
+        a.headers.iter().any(|(k, v)| b.header(k).or_else(|| k.eq_ignore_ascii_case("user-agent").then_some(DEFAULT_USER_AGENT)) != Some(v.as_str()))
+    };
+    // Same origin: only a header of the track's own. Elsewhere also one of the
+    // video's that the track lacks (its Referer is another server's 403).
+    differs(audio, main) || (!super::same_origin(&main.url, &audio.url) && differs(main, audio))
 }
 
-/// The headers the bridge sends upstream: the video's descriptive ones (its
-/// credentials only to its own origin) under the candidate's own.
+/// The headers the bridge sends upstream: on the video's origin its headers
+/// under the candidate's own; elsewhere the candidate's own only.
 pub fn upstream_headers(main: &HttpCtx, audio: &HttpCtx) -> BTreeMap<String, String> {
-    let same_origin = super::origin(&main.url).is_some_and(|o| Some(o) == super::origin(&audio.url));
-    let mut h: BTreeMap<String, String> = main.headers.iter().filter(|(k, _)| same_origin || !super::sensitive(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    if !super::same_origin(&main.url, &audio.url) {
+        return audio.headers.clone();
+    }
+    let mut h: BTreeMap<String, String> = main.headers.iter().filter(|(k, _)| audio.header(k).is_none()).map(|(k, v)| (k.clone(), v.clone())).collect();
     h.extend(audio.headers.iter().map(|(k, v)| (k.clone(), v.clone())));
     h
 }
@@ -370,6 +386,9 @@ async fn fetch(b: &Bridge, url: &str, headers: &BTreeMap<String, String>, head: 
         for (k, v) in headers {
             rq = rq.header(super::canonical(k), v);
         }
+        if !headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
+            rq = rq.header("User-Agent", DEFAULT_USER_AGENT);
+        }
         if let Some(r) = range {
             rq = rq.header("Range", r);
         }
@@ -529,8 +548,9 @@ mod tests {
     #[test]
     fn wanted_only_for_differing_or_refused_contexts() {
         let plain = ctx("https://v.example/v.m3u8", &[("User-Agent", "ua")]);
-        assert!(!wanted(&plain, &ctx("https://d.example/a.m3u8", &[])), "no own headers: the video's set");
+        assert!(!wanted(&plain, &ctx("https://v.example/a.m3u8", &[])), "same origin, no own headers: the video's set");
         assert!(!wanted(&plain, &ctx("https://d.example/a.m3u8", &[("User-Agent", "ua")])));
+        assert!(wanted(&plain, &ctx("https://d.example/a.m3u8", &[])), "elsewhere the video's User-Agent is not sent for it");
         assert!(wanted(&plain, &ctx("https://d.example/a.m3u8", &[("Referer", "https://dub.example/")])));
         let cred = ctx("https://v.example/v.m3u8", &[("Cookie", "s=1")]);
         assert!(wanted(&cred, &ctx("https://d.example/a.m3u8", &[])), "credential leak goes through the bridge");
@@ -539,6 +559,26 @@ mod tests {
         let h = upstream_headers(&cred, &ctx("https://d.example/a.m3u8", &[("Referer", "https://dub.example/")]));
         assert!(!h.contains_key("cookie"));
         assert_eq!(h["referer"], "https://dub.example/");
+    }
+
+    #[test]
+    fn wanted_isolates_foreign_candidate_when_main_has_referer() {
+        let main = ctx("https://v.example/v.m3u8", &[("Referer", "https://site.example/")]);
+        let bare = ctx("https://d.example/a.m3u8", &[]);
+        assert!(wanted(&main, &bare));
+        // Nothing on either side but the default User-Agent: mpv's set fits.
+        assert!(!wanted(&ctx("https://v.example/v.m3u8", &[]), &bare));
+        assert!(!wanted(&ctx("https://v.example/v.m3u8", &[("User-Agent", DEFAULT_USER_AGENT)]), &bare));
+    }
+
+    #[test]
+    fn upstream_headers_does_not_leak_main_referer_or_origin_to_foreign_host() {
+        let main = ctx("https://v.example/v.m3u8", &[("Referer", "https://site.example/"), ("Origin", "https://site.example"), ("Sec-Fetch-Mode", "cors"), ("User-Agent", "main"), ("Cookie", "s=1")]);
+        assert!(upstream_headers(&main, &ctx("https://d.example/a.m3u8", &[])).is_empty());
+        let dub = ctx("https://d.example/a.m3u8", &[("Referer", "https://dub.example/")]);
+        assert_eq!(upstream_headers(&main, &dub), dub.headers);
+        // The video's own origin keeps the video's set.
+        assert_eq!(upstream_headers(&main, &ctx("https://v.example/a.m3u8", &[])), main.headers);
     }
 
     #[test]
@@ -642,6 +682,47 @@ mod tests {
         let path = other.url.splitn(4, '/').nth(3).unwrap().to_owned();
         assert!(get(port, &format!("/{path}"), None, "Origin: https://bigbull.example\r\n").await.starts_with("HTTP/1.1 403"));
         assert!(get(port, &format!("/{path}"), None, "").await.starts_with("HTTP/1.1 200"));
+    }
+
+    /// A redirected dub: the next server sees the candidate's own Referer,
+    /// not the address (and its token) that redirected.
+    #[tokio::test]
+    async fn redirect_keeps_the_candidates_referer() {
+        use std::sync::Arc;
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = up.accept().await else { return };
+                let mut buf = Vec::new();
+                let mut b = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = c.read(&mut b).await.unwrap_or(0);
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&b[..n]);
+                }
+                let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                let out: &[u8] = if head.starts_with("get /a.m4a") {
+                    b"HTTP/1.1 302 Found\r\nLocation: /b.m4a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                log.lock().unwrap().push(head);
+                let _ = c.write_all(out).await;
+                let _ = c.shutdown().await;
+            }
+        });
+        let main = ctx("https://v.example/v.m3u8", &[("User-Agent", "ua")]);
+        let dub = ctx(&format!("http://127.0.0.1:{up_port}/a.m4a?token=signed"), &[("Referer", "https://dub.example/")]);
+        let local = register(&main, &dub).expect("bridge");
+        let port = BRIDGE.get().copied().flatten().unwrap().port;
+        let path = local.url.splitn(4, '/').nth(3).unwrap().to_owned();
+        assert!(get(port, &format!("/{path}"), None, "").await.ends_with("ok"));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].contains("referer: https://dub.example/\r\n") && !seen[1].contains("signed"), "{}", seen[1]);
     }
 
     #[test]

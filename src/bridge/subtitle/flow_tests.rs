@@ -38,6 +38,7 @@ struct Fake {
     continuing: bool,
     search_err: Option<&'static str>,
     cached: bool,
+    preload: Option<&'static str>,
     calls: Vec<String>,
     candidates: Vec<&'static str>,
     note: Cell<&'static str>,
@@ -143,7 +144,7 @@ impl Io for Fake {
         self.resume.set(t);
     }
     fn preloaded(&self) -> Option<PathBuf> {
-        None
+        self.preload.map(PathBuf::from)
     }
     async fn search(&mut self, f: &Fit) -> Result<Vec<SubResult>, &'static str> {
         assert_eq!(
@@ -189,7 +190,9 @@ impl Io for Fake {
             assert!(self.shown.is_empty());
             return Some(AutoSync::Synced("side.synced.srt".into()));
         }
-        assert!(!self.shown.is_empty());
+        if self.shown.is_empty() && self.preload.is_none() {
+            assert!(self.calls.iter().any(|c| c.starts_with("get ")), "verify the download before selection");
+        }
         if self.cancel == "delay" {
             self.stale = true;
             return Some(AutoSync::Synced("late".into()));
@@ -226,7 +229,7 @@ async fn sync_reference_is_cached_before_the_download_replaces_the_primary() {
     let show = f.calls.iter().position(|c| c == "show first").expect("shown");
     let search = f.calls.iter().position(|c| c == "search").expect("searched");
     assert!(f.reference_at.is_some_and(|at| at <= search && at < show), "{:?} {:?}", f.reference_at, f.calls);
-    assert!(f.calls[show..].iter().any(|c| c == "sync"));
+    assert!(f.calls[search..show].iter().any(|c| c == "sync"));
     // Sync off: nothing to cache.
     let mut s = settings();
     s.smart_sub.auto_sync = false;
@@ -467,7 +470,7 @@ async fn default_smart_sub_policy_and_opt_out_gates() {
         ..Default::default()
     };
     f.drive(&PlayerSettings::default(), &[en()]).await;
-    assert_eq!(f.calls, ["window 14", "mt", "search", "get good", "show good", "sync"]);
+    assert_eq!(f.calls, ["window 14", "mt", "search", "get good", "sync", "show good"]);
     assert_eq!(f.shown, ["good"]);
 }
 
@@ -517,8 +520,8 @@ async fn failed_translation_bitmap_parse_download_and_activation() {
         assert!(f.calls.ends_with(&[
             "show hidden".into(),
             "get good".into(),
-            "show good".into(),
-            "sync".into()
+            "sync".into(),
+            "show good".into()
         ]));
         assert_eq!(f.shown, ["good"]);
     }
@@ -533,6 +536,19 @@ async fn failed_translation_bitmap_parse_download_and_activation() {
 }
 
 #[tokio::test]
+async fn unverified_preload_is_replaced_before_display() {
+    let mut f = Fake {
+        preload: Some("first"),
+        weak: true,
+        candidates: vec!["good"],
+        ..Default::default()
+    };
+    f.drive(&settings(), &[]).await;
+    assert_eq!(f.calls, ["sync", "search", "get good", "sync", "show good"]);
+    assert_eq!(f.shown, ["good"]);
+}
+
+#[tokio::test]
 async fn only_verified_alternate_replaces_an_active_subtitle() {
     let mut f = Fake {
         weak: true,
@@ -540,14 +556,14 @@ async fn only_verified_alternate_replaces_an_active_subtitle() {
         ..Default::default()
     };
     f.drive(&settings(), &[]).await;
-    assert_eq!(f.shown, ["first", "good"]);
+    assert_eq!(f.shown, ["good"]);
     let mut f = Fake {
         weak: true,
         candidates: vec!["first"],
         ..Default::default()
     };
     f.drive(&settings(), &[]).await;
-    assert_eq!(f.shown, ["first"]);
+    assert!(f.shown.is_empty());
     assert_eq!(f.note.get(), UNVERIFIED);
 }
 
@@ -562,7 +578,7 @@ async fn seek_file_off_delay_invalidate_in_flight_results() {
         let tracks = if cancel == "seek" { vec![en()] } else { vec![] };
         f.drive(&settings(), &tracks).await;
         assert!(f.stale);
-        assert_eq!(f.shown.len(), usize::from(cancel == "delay"));
+        assert!(f.shown.is_empty());
         assert!(f.updates.is_empty());
     }
     let mut f = Fake::default();

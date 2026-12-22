@@ -24,6 +24,61 @@ fn alignment(live: &[Frame], prefix: &[Frame]) -> Option<f64> {
     offsets.next().is_none().then_some(delta)
 }
 
+/// How the prefix's frames compare with the ones actually played.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Same {
+    /// The same pictures at the same times, and at no neighbouring time.
+    Yes,
+    /// Other pictures at the same times: not what is playing.
+    No,
+    /// Too few common frames, or a still picture that fits any time.
+    Unsure,
+}
+
+/// The prefix is the playing URL itself (same video stream and duration), so
+/// no offset is searched: only that both decodes put the same picture at the
+/// same PTS. A few differing bits are allowed (hardware vs. software decode).
+/// A still scene proves nothing until something moves in it.
+fn same_playback(live: &[Frame], prefix: &[Frame], period: f64) -> (Same, usize, f64) {
+    let near = 0.003_f64.min(period * 0.2);
+    let pairs: Vec<(usize, usize)> = live
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| {
+            let j = prefix.partition_point(|e| e.pts < f.pts - near);
+            prefix.get(j).is_some_and(|e| (e.pts - f.pts).abs() <= near).then_some((i, j))
+        })
+        .collect();
+    let (Some(first), Some(last)) = (pairs.first(), pairs.last()) else { return (Same::Unsure, 0, 0.) };
+    let n = pairs.len();
+    if n < 25 || live[last.0].pts - live[first.0].pts < 1.0 {
+        return (Same::Unsure, n, 0.);
+    }
+    let cost = |shift: isize| {
+        let (sum, k) = pairs
+            .iter()
+            .filter_map(|&(i, j)| Some(visual::ham(&live[i].f, &prefix.get(j.checked_add_signed(shift)?)?.f)))
+            .fold((0u64, 0u64), |(s, k), h| (s + u64::from(h), k + 1));
+        sum as f64 / k.max(1) as f64
+    };
+    let at = cost(0);
+    let same = if at > 40. {
+        Same::No
+    } else if at <= 4. && cost(1).min(cost(-1)) > at + 0.5 {
+        Same::Yes
+    } else {
+        Same::Unsure
+    };
+    (same, n, at)
+}
+
+/// mpv's recorder writes Matroska B-frames with their PTS as DTS; FFmpeg
+/// refuses the result whatever the output format, so such a dump never
+/// yields a reference.
+fn dump_decodes(format: &str) -> bool {
+    !format.split(',').any(|f| matches!(f.trim(), "mkv" | "matroska" | "webm"))
+}
+
 /// Select a cached range around `p0` to dump from mpv's RAM demuxer cache.
 /// Independent of bitrate/byte budget and seekability; prefers forward buffer,
 /// falls back to backward buffer while still overlapping >= 1.5 s past `p0`.
@@ -179,7 +234,13 @@ fn prefix_range(
         0.
     };
     let bytes = (PREFILL_BYTES + extra).min(56. * 1024. * 1024.);
-    let end = (p0 + PREFILL_S).min(read_start + bytes / rate);
+    // A connection measured well above the stream's own rate reads the same
+    // seconds of a high-bitrate file in the same time.
+    let end = if speed >= 3. * rate && buffered >= 20. {
+        p0 + PREFILL_S
+    } else {
+        (p0 + PREFILL_S).min(read_start + bytes / rate)
+    };
     (end - p0 >= VIS_FIRST + 1.).then_some((read_start, end))
 }
 
@@ -336,11 +397,15 @@ pub(super) fn start(
         && !sync::hls_master_candidate(&main)
         && !sync::stalled(&main);
     let (live, ms) = (live.clone(), ms.clone());
-    let deadline = end.min(Instant::now() + Duration::from_secs(10));
+    let deadline = end.min(Instant::now() + Duration::from_secs(14));
     runtime().spawn(async move {
         let started = Instant::now();
         let mut last_budget = None;
-        let mut dump_tried = false;
+        let mut dump_tried = ms.get().is_ok_and(|m| {
+            !dump_decodes(&m.get_property_string("file-format").unwrap_or_default())
+        });
+        let mut retried = false;
+        let mut resume = None;
         loop {
             if CUR_GEN.load(Ordering::SeqCst) != gen
                 || live.ended().is_some()
@@ -435,7 +500,13 @@ pub(super) fn start(
                 let Ok(video) = video.parse::<u32>() else {
                     return;
                 };
-                let result = tokio::task::spawn_blocking(move || {
+                // A retry goes on from the last picture handed over.
+                let read_start = resume.map_or(read_start, |r: f64| r.max(read_start));
+                if until - read_start < 2. { return; }
+                let read = Arc::new(Reading::default());
+                let (main, live_bg, ms_bg, read_bg) = (main.clone(), live.clone(), ms.clone(), read.clone());
+                let mut reading = tokio::task::spawn_blocking(move || {
+                    let (live, ms, read) = (live_bg, ms_bg, read_bg);
                     let budget = reference_budget(&ms, gen);
                     let last = std::cell::Cell::new(Instant::now());
                     let sustained = || {
@@ -457,72 +528,138 @@ pub(super) fn start(
                             && budget()
                             && sustained()
                             && Instant::now() < deadline
+                            && !read.refused.load(Ordering::Relaxed)
                     };
-                    let cap = Mutex::new(Capture::default());
+                    let same_file = |st: &fv::RefStats| {
+                        if st.overflow {
+                            Err("overflow")
+                        } else if st.video != Some(video) {
+                            Err("other video stream")
+                        } else if !st.duration.is_some_and(|d| (d - duration).abs() <= 0.1) {
+                            Err("other duration")
+                        } else {
+                            Ok(())
+                        }
+                    };
                     let stats = fv::read_reference(
                         &main,
                         &[(read_start, until)],
                         &live.scalers,
-                        &cap,
+                        &read.cap,
                         &alive,
                         deadline,
-                        |_| {},
+                        |st| read.usable.store(same_file(st).is_ok(), Ordering::Release),
                     )
-                    .ok()?;
-                    if stats.overflow
-                        || !stats.duration?.is_finite()
-                        || stats.video != Some(video)
-                        || (stats.duration? - duration).abs() > 0.1
-                        || !alive()
-                    {
-                        return None;
-                    }
-                    let cap = cap.into_inner().ok()?;
-                    let frames = cap.frames();
-                    let period =
-                        visual::period(&frames.iter().map(|f| f.pts).collect::<Vec<_>>()).ok()?;
-                    if cap.lost(period) != 0 {
-                        return None;
-                    }
-                    Some((live, frames, period))
-                })
-                .await;
-                let Ok(Some((live, frames, period))) = result else {
-                    tracing::info!(
-                        wall_ms = started.elapsed().as_millis() as u64,
-                        "fusion: prefix incomplete"
-                    );
-                    return;
-                };
+                    .map_err(|_| if alive() { "read failed" } else { "cut" });
+                    let done = stats.and_then(|st| same_file(&st));
+                    read.usable.store(done.is_ok() || (done == Err("cut") && read.usable.load(Ordering::Acquire)), Ordering::Release);
+                    done
+                });
+                // Pictures are handed over as they are decoded: the match does
+                // not wait for the end of the read, and a cut read keeps them.
+                let mut result = None;
+                let mut fed = Fed::default();
                 while Instant::now() < deadline
                     && CUR_GEN.load(Ordering::SeqCst) == gen
                     && live.ended().is_none()
                 {
-                    if let Ok(mut cap) = live.cap.lock() {
-                        let playing = cap.frames();
-                        if alignment(&playing, &frames).is_some_and(|d| d.abs() < 0.003) {
-                            let last = playing.last().unwrap().pts;
-                            let added = cap.add(
-                                frames
-                                    .iter()
-                                    .filter(|f| f.pts > last + period * 0.5)
-                                    .copied(),
-                            );
-                            tracing::info!(
-                                added,
-                                wall_ms = started.elapsed().as_millis() as u64,
-                                estimated_bytes = (rate * (until - read_start)) as u64,
-                                "fusion: sequential main reference"
-                            );
-                            return;
+                    if result.is_none() {
+                        tokio::select! {
+                            r = &mut reading => result = Some(r.unwrap_or(Err("join error"))),
+                            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    if read.usable.load(Ordering::Acquire) {
+                        let before = fed.added;
+                        let (Ok(part), Ok(mut cap)) = (read.cap.lock().map(|c| c.clone()), live.cap.lock()) else { return };
+                        fed.take(&mut cap, &part);
+                        if before == 0 && fed.added > 0 {
+                            tracing::info!(added = fed.added, common = fed.seen.1, bits = fed.seen.2,
+                                wall_ms = started.elapsed().as_millis() as u64, "fusion: prefix confirmed, pictures in use");
                         }
                     }
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    if matches!(fed.seen.0, Same::No) || fed.holes { break; }
+                    if result.is_some_and(|r| r.is_err() || fed.seen.0 == Same::Yes) { break; }
                 }
-                tracing::info!("fusion: prefix could not confirm current playback");
+                read.refused.store(true, Ordering::Relaxed);
+                resume = fed.until.map(|t| t - PIECE_OVERLAP_S).or(resume);
+                match result {
+                    Some(Ok(())) if fed.seen.0 == Same::Yes => tracing::info!(
+                        added = fed.added,
+                        wall_ms = started.elapsed().as_millis() as u64,
+                        estimated_bytes = (rate * (until - read_start)) as u64,
+                        "fusion: sequential main reference"
+                    ),
+                    Some(Err(reason)) => {
+                        // The player needed the network for a moment: once more.
+                        let again = matches!(reason, "cut" | "read failed") && !retried
+                            && deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(5);
+                        tracing::info!(
+                            reason,
+                            again,
+                            added = fed.added,
+                            wall_ms = started.elapsed().as_millis() as u64,
+                            "fusion: prefix incomplete"
+                        );
+                        if again {
+                            retried = true;
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            continue;
+                        }
+                    }
+                    _ => tracing::info!(verdict = ?fed.seen.0, common = fed.seen.1, bits = fed.seen.2, holes = fed.holes,
+                        added = fed.added, "fusion: prefix could not confirm current playback"),
+                }
                 return;
         }
     });
+}
+
+/// A prefix being read. `usable`: the file, its video stream and its length
+/// are the playing ones and no frame was dropped so far.
+#[derive(Default)]
+struct Reading {
+    cap: Mutex<Capture>,
+    usable: AtomicBool,
+    refused: AtomicBool,
+}
+
+/// What a prefix gave the capture so far.
+struct Fed {
+    seen: (Same, usize, f64),
+    added: usize,
+    until: Option<f64>,
+    holes: bool,
+}
+
+impl Default for Fed {
+    fn default() -> Self {
+        Self { seen: (Same::Unsure, 0, 0.), added: 0, until: None, holes: false }
+    }
+}
+
+impl Fed {
+    /// Adds the frames of `part` after the last captured one, once `part`
+    /// is confirmed to be what is playing. A hole in `part` ends it.
+    fn take(&mut self, cap: &mut Capture, part: &Capture) {
+        let frames = part.frames();
+        let Ok(period) = visual::period(&frames.iter().map(|f| f.pts).collect::<Vec<_>>()) else { return };
+        if part.lost(period) != 0 {
+            self.holes = true;
+            return;
+        }
+        if self.seen.0 != Same::Yes {
+            self.seen = same_playback(&cap.frames(), &frames, period);
+            if self.seen.0 != Same::Yes { return; }
+        }
+        let (Some((_, last)), Some((first, end))) = (cap.span(), part.span()) else { return };
+        // Never leaves a gap behind the captured pictures.
+        if first > last + period * 1.5 { return; }
+        self.added += cap.add(frames.into_iter().filter(|f| f.pts > last + period * 0.5));
+        self.until = Some(end.max(last));
+    }
 }
 
 /// A dump of mpv's demuxer cache reads no network bytes: it needs a settled
@@ -538,6 +675,70 @@ fn local_dump_gate(m: &crate::mpv::player::MpvPlayer) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shot(i: usize, picture: u64) -> Frame {
+        let mut f = Frame { pts: i as f64 / 24., f: [0; 12], g: None };
+        for (k, w) in f.f.iter_mut().enumerate() {
+            *w = (picture + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(k as u32 * 5);
+        }
+        f
+    }
+
+    /// Mostly still scene, one cut in it: accepted. Fully still: not yet.
+    /// Other pictures, or the same ones a frame late: never.
+    #[test]
+    fn the_playing_url_is_confirmed_in_a_quiet_scene() {
+        let period = 1. / 24.;
+        let quiet: Vec<Frame> = (0..240).map(|i| shot(i, u64::from(i >= 40))).collect();
+        assert!(alignment(&quiet[..30], &quiet).is_none(), "no unique offset to find");
+        assert_eq!(same_playback(&quiet[..30], &quiet, period).0, Same::Unsure);
+        assert_eq!(same_playback(&quiet[..60], &quiet, period).0, Same::Yes);
+        let mut noisy = quiet[..60].to_vec();
+        noisy.iter_mut().for_each(|f| f.f[3] ^= 0b11);
+        assert_eq!(same_playback(&noisy, &quiet, period).0, Same::Yes);
+        let other: Vec<Frame> = (0..60).map(|i| shot(i, 9)).collect();
+        assert_eq!(same_playback(&other, &quiet, period).0, Same::No);
+        let late: Vec<Frame> = (0..60).map(|i| shot(i, u64::from(i >= 41))).collect();
+        assert_ne!(same_playback(&late, &quiet, period).0, Same::Yes);
+        assert_eq!(same_playback(&quiet[..20], &quiet, period).0, Same::Unsure);
+    }
+
+    /// Frames are used while the read goes on; a cut read keeps them and a
+    /// hole or other pictures add nothing.
+    #[test]
+    fn a_growing_prefix_is_used_as_it_arrives() {
+        let all: Vec<Frame> = (0..400).map(|i| shot(i, (i / 30) as u64)).collect();
+        let cap_of = |f: &[Frame]| { let mut c = Capture::default(); c.add(f.iter().copied()); c };
+        let mut live = cap_of(&all[..60]);
+        let mut fed = Fed::default();
+        fed.take(&mut live, &cap_of(&all[..20]));
+        assert_eq!((fed.added, live.len()), (0, 60));
+        fed.take(&mut live, &cap_of(&all[..120]));
+        assert_eq!((fed.added, live.len()), (60, 120));
+        fed.take(&mut live, &cap_of(&all[..300]));
+        assert_eq!((fed.added, live.len(), live.lost(1. / 24.)), (240, 300, 0));
+        // A retry from the last picture goes on without a gap.
+        let mut again = Fed::default();
+        again.take(&mut live, &cap_of(&all[264..400]));
+        assert_eq!((again.added, live.len(), live.lost(1. / 24.)), (100, 400, 0));
+
+        let mut live = cap_of(&all[..60]);
+        let mut holed = all[..120].to_vec();
+        holed.remove(90);
+        let mut fed = Fed::default();
+        fed.take(&mut live, &cap_of(&holed));
+        assert!(fed.holes && fed.added == 0 && live.len() == 60);
+        let other: Vec<Frame> = (0..120).map(|i| shot(i, 99 + (i / 30) as u64)).collect();
+        let mut fed = Fed::default();
+        fed.take(&mut live, &cap_of(&other));
+        assert_eq!((fed.seen.0, fed.added, live.len()), (Same::No, 0, 60));
+    }
+
+    #[test]
+    fn a_matroska_cache_dump_is_not_tried() {
+        for f in ["mkv", "matroska,webm"] { assert!(!dump_decodes(f), "{f}"); }
+        for f in ["mov,mp4,m4a,3gp,3g2,mj2", "mpegts", "hls", ""] { assert!(dump_decodes(f), "{f}"); }
+    }
 
     /// A 0-byte local dump waits only for a settled player: no seek, no
     /// cache stall. Network headroom (`Helper::Verify`) is not its gate.
@@ -556,6 +757,10 @@ mod tests {
         assert_eq!(prefix_end(0., rate, 120., 2. * rate, false), Some(18.));
         assert_eq!(prefix_end(0., rate, 120., 0., true), Some(18.));
         assert_eq!(prefix_end(0., rate * 2., 120., 0., true), None);
+        // Remux on a fast line (live, 2026-12-22: 5.8 MB/s stream, 43 MB/s).
+        assert_eq!(prefix_end(0., 5.8e6, 34., 43e6, false), Some(18.));
+        assert_eq!(prefix_end(0., 5.8e6, 15., 43e6, false), None);
+        assert_eq!(prefix_end(0., 5.8e6, 34., 12e6, false), None);
     }
 
     #[test]

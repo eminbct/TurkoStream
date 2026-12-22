@@ -3,7 +3,10 @@
 param([string]$MpvDll, [string]$FfmpegExe)
 $root = Split-Path $PSScriptRoot
 $src = Join-Path $root "references/skystream/packages/cs3_engine/assets/engine"
-Copy-Item -Recurse -Force $src (Join-Path $root "engine")
+# Copy the contents (not the folder): copying the folder into an existing engine/ nests it as engine/engine.
+$dst = Join-Path $root "engine"
+New-Item -ItemType Directory -Force $dst | Out-Null
+Copy-Item -Recurse -Force (Join-Path $src "*") $dst
 New-Item -ItemType Directory -Force (Join-Path $root "binaries") | Out-Null
 if ($MpvDll) { Copy-Item -Force $MpvDll (Join-Path $root "binaries/libmpv-2.dll") }
 if ($FfmpegExe) { Copy-Item -Force $FfmpegExe (Join-Path $root "binaries/ffmpeg.exe") }

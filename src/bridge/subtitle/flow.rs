@@ -513,8 +513,23 @@ pub(super) async fn run(
         // Pinned now, its cache fills while the search and download run.
         io.prepare_reference(tracks);
     }
+    let verify_first = policy.sync && !policy.manual;
     if let Some(p) = io.preloaded() {
-        if io.valid(&p) && io.current() && io.show(Target::Online(p.clone())).await {
+        if verify_first && io.valid(&p) && io.current() {
+            io.note("Önceden indirilen Türkçe iz eşitleniyor…");
+            let ready = match io.sync(&p).await {
+                Some(AutoSync::Synced(out)) => Some(out),
+                Some(AutoSync::InSync) => Some(p),
+                _ => None,
+            };
+            if let Some(path) = ready {
+                if io.current() && io.show(Target::Online(path)).await {
+                    io.note("Türkçe iz seçildi. Eşitleme doğrulandı.");
+                    return;
+                }
+            }
+            // An unverified preload must not prevent trying another release.
+        } else if !verify_first && io.valid(&p) && io.current() && io.show(Target::Online(p.clone())).await {
             io.note("Türkçe iz seçildi.");
             if policy.sync {
                 align(io, p, fit, &[]).await;
@@ -569,9 +584,9 @@ pub(super) async fn run(
                 failure = "Altyazı dosyası okunamadı.";
                 continue;
             }
-            // A relaxed (< -15) pick is never auto-applied unsynced: require a
-            // verified sync plan before showing it, otherwise mark Unverified.
-            if relaxed {
+            // Never flash a different release's cues during automatic sync.
+            // Keep the existing subtitle until a candidate is verified.
+            if relaxed || verify_first {
                 if !policy.sync {
                     failure = UNVERIFIED;
                     break;
@@ -584,7 +599,7 @@ pub(super) async fn run(
                             return;
                         }
                         failure = "Eşitlenmiş iz seçilemedi.";
-                        break;
+                        continue;
                     }
                     Some(AutoSync::InSync) => {
                         if io.current() && io.show(Target::Online(p)).await {
@@ -592,11 +607,11 @@ pub(super) async fn run(
                             return;
                         }
                         failure = "Türkçe iz etkinleştirilemedi.";
-                        break;
+                        continue;
                     }
                     Some(AutoSync::Unverified(note)) => {
                         failure = note;
-                        break;
+                        continue;
                     }
                     None => {
                         failure = UNVERIFIED;

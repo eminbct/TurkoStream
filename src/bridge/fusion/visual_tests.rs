@@ -309,8 +309,9 @@ fn visual_playback_provisional_verified_cache_and_rollback() {
     let mut stage = 0;
     // Stage 0: paused 12 s while the picture is captured (0 → 1 → 2).
     let mut pause = 0;
-    // Stage 1: record any premature switch before distant verification.
-    let mut early_at = None;
+    // A clean same-speed local lock may play, but must remain provisional
+    // during the remote check. The check can finish between timer ticks.
+    let mut provisional_ok = true;
     let restored = move |m: &MpvPlayer| m.get::<i64>("aid").ok() == Some(orig)
         && (m.get_num::<f64>("audio-delay", 0.0) - 0.125).abs() < 0.001
         && !TracksService::get_all(m).iter().any(|t| t.external);
@@ -344,9 +345,10 @@ fn visual_playback_provisional_verified_cache_and_rollback() {
                 pause = 2;
             }
         }
-        if stage == 1 && early_at.is_none() && active && running && matches!(v, Some(Verdict::Visual { .. })) {
-            early_at = Some(elapsed);
-            println!("stage 1: provisional switch at {} ms, remote check still running", elapsed.as_millis());
+        if stage == 1 && active && running && !v.as_ref().is_some_and(|v| v.verified()) {
+            provisional_ok &= matches!(v, Some(Verdict::Visual { offset, .. }) if (offset + 3.003).abs() < 0.06)
+                && S.with_borrow(|s| s.rows[0].pending)
+                && (m.get_num::<f64>("audio-delay", 0.0) - 3.128).abs() < 0.06;
         }
         if stage == 7 && pause == 2 && elapsed > Duration::from_secs(3) && m.get_property_string("vf").unwrap_or_default().contains("ksfp") {
             // Less than the evidence floor remains after the jump. A
@@ -423,15 +425,12 @@ fn visual_playback_provisional_verified_cache_and_rollback() {
         original(&ui, &ms);
         println!("stage {stage}: {v:?} active {active} delay {delay} clean {clean} restored {} cached {cached} {} ms {note}", restored(m), elapsed.as_millis());
         let expected = match stage {
-            0 => matches!(v, Some(Verdict::Visual { .. })) && pause == 2,
-            1 => v.is_some_and(|v| v.verified()) && early_at.is_none(),
+            0 => matches!(v, Some(Verdict::Visual { offset, .. }) if (offset + 3.003).abs() < 0.06)
+                && pause == 2 && !S.with_borrow(|s| s.rows[0].pending),
+            1 => v.is_some_and(|v| v.verified()) && provisional_ok,
             _ => v.is_some_and(|v| v.verified()),
         };
-        let selection_ok = if stage == 0 {
-            !active && (delay - 0.125).abs() < 0.001
-        } else {
-            active && (delay - 3.128).abs() < 0.06
-        };
+        let selection_ok = active && (delay - 3.128).abs() < 0.06;
         records.borrow_mut().push(expected && selection_ok && clean && restored(m) && cached == (stage == 2));
         stage += 1;
         if !active && stage != 1 {

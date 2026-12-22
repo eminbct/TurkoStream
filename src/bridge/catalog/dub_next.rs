@@ -451,7 +451,7 @@ async fn resolve(ctx: &Arc<Ctx>, q: &DubQuery, pref: &Preference) -> Option<DubL
         links
     };
     let request = async {
-        let res = dubs_of(ctx, cid, &p, q, &tokio::sync::OnceCell::new(), None, &work, Some(&tx)).await;
+        let res = dubs_of(ctx, cid, &p, q, &DubNames::default(), None, &work, Some(&tx)).await;
         drop(tx);
         res
     };

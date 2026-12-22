@@ -57,14 +57,14 @@ impl HttpCtx {
         if self.is_http() { self.url.split('#').next().unwrap_or(&self.url) } else { &self.url }
     }
 
-    /// `Name: value` lines for an ffmpeg `-headers` block (CRLF-terminated).
-    pub fn ffmpeg_headers(&self) -> String {
-        // ffmpeg looks for its own User-Agent/Referer case-sensitively.
-        self.headers.iter().map(|(k, v)| format!("{}: {v}\r\n", canonical(k))).collect()
+    /// A header's value, whatever the name's case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 }
 
-/// `user-agent` → `User-Agent`.
+/// `user-agent` → `User-Agent` (ffmpeg looks for its own `User-Agent` and
+/// `Referer` case-sensitively).
 pub(crate) fn canonical(name: &str) -> String {
     name.split('-').map(|w| {
         let mut c = w.chars();
@@ -89,6 +89,27 @@ pub fn origin(url: &str) -> Option<String> {
     let has_port = host_port.rsplit_once(':').is_some_and(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && !host_port.ends_with(']'));
     let full = if has_port { host_port } else { format!("{host_port}:{}", if scheme == "https" { 443 } else { 80 }) };
     Some(format!("{scheme}://{full}"))
+}
+
+/// Both urls are http(s) on one `scheme://host:port`.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    origin(a).is_some_and(|o| Some(o) == origin(b))
+}
+
+/// The video's own external audio track (its stream spec's), which belongs to
+/// the video's request context: the video's headers under the track's own, its
+/// credentials only to its own origin. Any other candidate keeps its own only.
+pub fn companion_ctx(main: &HttpCtx, mut track: HttpCtx) -> HttpCtx {
+    if !track.is_http() {
+        return track;
+    }
+    let same = same_origin(&main.url, &track.url);
+    for (k, v) in &main.headers {
+        if (same || !sensitive(k)) && track.header(k).is_none() {
+            track.headers.insert(k.clone(), v.clone());
+        }
+    }
+    track
 }
 
 /// Why an added track may not go out through mpv.
@@ -128,9 +149,9 @@ pub fn sensitive(name: &str) -> bool {
 /// credentials (its Referer/User-Agent are harmless to repeat). Refused when
 /// the video's credentials would reach another origin, or the track needs
 /// credentials of its own. A harmless header of its own (Referer, User-Agent,
-/// Origin, …) is no reason: the track is probed, analysed and played with the
-/// video's set alone (`playback_ctx`, one context), so a server that needs it
-/// fails the probe instead of being refused unseen. A local file sends nothing.
+/// Origin, …) is no reason to refuse: a track whose set differs from what mpv
+/// sends goes through the bridge (`loopback::wanted`). A local file sends
+/// nothing.
 pub fn isolation(main: &HttpCtx, audio: &HttpCtx) -> Result<(), Refusal> {
     // The loopback bridge: the video's headers reach 127.0.0.1 and stop
     // there; the bridge goes upstream with the candidate's own context.
@@ -141,22 +162,31 @@ pub fn isolation(main: &HttpCtx, audio: &HttpCtx) -> Result<(), Refusal> {
         let u = &audio.url;
         return if u.contains("://") || u.starts_with("\\\\") || u.starts_with("//") { Err(Refusal::Scheme) } else { Ok(()) };
     }
-    let same_origin = origin(&main.url).is_some_and(|o| Some(o) == origin(&audio.url));
-    if !same_origin && main.headers.keys().any(|k| sensitive(k)) {
+    if !same_origin(&main.url, &audio.url) && main.headers.keys().any(|k| sensitive(k)) {
         return Err(Refusal::CredentialLeak);
     }
-    if audio.headers.iter().any(|(k, v)| sensitive(k) && main.headers.get(k) != Some(v)) {
+    if audio.headers.iter().any(|(k, v)| sensitive(k) && main.header(k) != Some(v.as_str())) {
         return Err(Refusal::NeedsOwnContext);
     }
     Ok(())
 }
 
-/// The one context a candidate is probed, analysed, previewed and played
-/// with: what mpv sends for `audio-add` (the video's global header set; a
-/// local file, nothing). Refused before any request when [`isolation`] does.
+/// The one context a candidate that needs no bridge is probed, analysed,
+/// previewed and played with. On the video's origin: the video's header set,
+/// as mpv sends it for `audio-add`. Elsewhere: the candidate's own only (another
+/// plugin's server answers the video's Referer/Origin with 403); one whose set
+/// differs from mpv's goes through the bridge first (`loopback::wanted`). A
+/// local file: nothing. Refused before any request when [`isolation`] does.
 pub fn playback_ctx(main: &HttpCtx, audio: &HttpCtx) -> Result<HttpCtx, Refusal> {
     isolation(main, audio)?;
-    Ok(HttpCtx { url: audio.url.clone(), headers: if audio.is_http() { main.headers.clone() } else { BTreeMap::new() } })
+    let headers = if !audio.is_http() {
+        BTreeMap::new()
+    } else if same_origin(&main.url, &audio.url) {
+        main.headers.clone()
+    } else {
+        audio.headers.clone()
+    };
+    Ok(HttpCtx { url: audio.url.clone(), headers })
 }
 
 // ─────────────────────────────── Delay ───────────────────────────────
@@ -710,24 +740,47 @@ mod tests {
         assert_eq!(isolation(&main, &ctx("\\\\nas\\a.mka", &[])), Err(Refusal::Scheme));
     }
 
-    /// Probe, analysis, reference and `audio-add` use one context: exactly
-    /// the video's headers mpv sends, never the candidate's own, and never the
-    /// video's credentials to another origin.
+    /// Probe, analysis, reference and `audio-add` use one context: on the
+    /// video's origin its headers, elsewhere the candidate's own, and never
+    /// the video's credentials to another origin.
     #[test]
     fn candidate_context_is_what_mpv_sends() {
         let plain = ctx("https://v.example/x.m3u8", &[("Referer", "https://site.example/"), ("User-Agent", "u")]);
         let p = playback_ctx(&plain, &ctx("https://other.example/a.m4a", &[])).unwrap();
         assert_eq!(p.url, "https://other.example/a.m4a");
-        assert_eq!(p.headers, plain.headers);
+        assert!(p.headers.is_empty(), "the video's Referer is not another server's");
         assert_eq!(isolation(&plain, &p), Ok(()), "apply re-checks the same context");
+        assert_eq!(playback_ctx(&plain, &ctx("https://v.example/a.m4a", &[])).unwrap().headers, plain.headers, "same origin");
         let cred = ctx("https://v.example/x.m3u8", &[("Cookie", "s=1")]);
         assert_eq!(playback_ctx(&cred, &ctx("https://other.example/a.m4a", &[])), Err(Refusal::CredentialLeak));
         assert_eq!(playback_ctx(&cred, &ctx("https://v.example/a.m4a", &[])).unwrap().headers["cookie"], "s=1");
-        // A track's own Referer/User-Agent (RecTV) is dropped, not sent.
-        let own = playback_ctx(&plain, &ctx("https://other.example/a.m3u8", &[("Referer", "https://dub.example/"), ("User-Agent", "d")])).unwrap();
-        assert_eq!(own.headers, plain.headers);
+        // A track's own Referer/User-Agent (RecTV) is what it goes out with.
+        let dub = ctx("https://other.example/a.m3u8", &[("Referer", "https://dub.example/"), ("User-Agent", "d")]);
+        assert_eq!(playback_ctx(&plain, &dub).unwrap().headers, dub.headers);
         let local = playback_ctx(&cred, &ctx("D:\\dub.mka", &[])).unwrap();
         assert!(local.headers.is_empty(), "a local file sends nothing");
+    }
+
+    /// The video's own external track keeps the video's headers (under its
+    /// own) on any origin; its cookie stays on the video's.
+    #[test]
+    fn companion_track_and_same_origin_keep_the_videos_headers() {
+        let main = ctx("https://v.example/x.m3u8", &[("Referer", "https://site.example/"), ("Cookie", "s=1")]);
+        let near = companion_ctx(&main, ctx("https://v.example/a.m4a", &[]));
+        assert_eq!(near.headers, main.headers);
+        assert!(!loopback::wanted(&main, &near));
+        let far = companion_ctx(&main, ctx("https://cdn.example/a.m4a", &[("Referer", "https://dub.example/")]));
+        assert_eq!(far.headers.len(), 1);
+        assert_eq!(far.headers["referer"], "https://dub.example/");
+        let plain = ctx("https://v.example/x.m3u8", &[("Referer", "https://site.example/")]);
+        let far = companion_ctx(&plain, ctx("https://cdn.example/a.m4a", &[]));
+        assert!(!loopback::wanted(&plain, &far), "mpv already sends exactly this set");
+        assert_eq!(playback_ctx(&plain, &far).unwrap().headers, plain.headers);
+        assert_eq!(loopback::upstream_headers(&plain, &far), plain.headers);
+        let same = ctx("https://v.example/a.m4a", &[]);
+        assert!(!loopback::wanted(&plain, &same));
+        assert_eq!(playback_ctx(&plain, &same).unwrap().headers, plain.headers);
+        assert_eq!(companion_ctx(&plain, ctx("D:\\dub.mka", &[])).headers.len(), 0);
     }
 
     #[test]
@@ -735,7 +788,7 @@ mod tests {
         let a = HttpCtx::from_lines("https://v.example/", &["Origin: https://o.example".into(), "X-Bad".into()], Some("https://r.example/"));
         assert_eq!(a.headers.len(), 2);
         assert_eq!(a.headers["referer"], "https://r.example/");
-        assert_eq!(a.ffmpeg_headers(), "Origin: https://o.example\r\nReferer: https://r.example/\r\n");
+        assert_eq!(a.headers["origin"], "https://o.example");
     }
 
     #[test]

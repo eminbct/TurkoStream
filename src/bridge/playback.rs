@@ -609,6 +609,7 @@ pub(crate) fn reachable(mpv: &MpvPlayer, target: f64) -> bool {
 /// stream a target outside the buffer goes to the nearest buffered edge with a
 /// note, instead of a seek mpv would silently drop.
 pub(crate) fn seek_to(ui: &MainWindow, mpv: &MpvPlayer, target: f64, exact: bool) {
+    MOTION_SEEK.set(None);
     let cap = refresh_cap(mpv);
     let (pos, ranges) = if cap == Seek::CacheOnly {
         (mpv.get::<f64>("time-pos").unwrap_or(0.0), stream_caps::ranges(&mpv.get_property_string("demuxer-cache-state").unwrap_or_default()))
@@ -638,6 +639,7 @@ pub(crate) fn seek_to(ui: &MainWindow, mpv: &MpvPlayer, target: f64, exact: bool
     play_state().note_seek(crate::mpv::events::current_entry(), f64::from(ui.get_current_time()), t, Instant::now());
     // Open-SVPFlow: keyframe seek only; an exact GOP scan on release would cut the audio.
     let exact = exact && !crate::bridge::motion::is_open_svpflow();
+    crate::bridge::motion::note_seek();
     PlaybackService::seek_absolute(mpv, t, exact).log_err("seek");
 }
 
@@ -691,8 +693,35 @@ pub(crate) fn on_time(ui: &MainWindow, mpv_state: &Arc<MpvState>, t: f64) {
     set_bands(ui, bands);
 }
 
-/// Relative seek; see [`seek_to`].
-pub(crate) fn seek_by(ui: &MainWindow, mpv: &MpvPlayer, delta: f64) {
+thread_local! {
+    static MOTION_SEEK: Cell<Option<(i64, f64)>> = const { Cell::new(None) };
+}
+
+fn accumulate_seek(previous: Option<(i64, f64)>, entry: i64, delta: f64) -> (i64, f64) {
+    (entry, previous.filter(|p| p.0 == entry).map_or(0., |p| p.1) + delta)
+}
+
+/// Repeated keys flush only once per short interval. A held key still moves
+/// through the film, and opposite steps in one interval cancel each other.
+pub(crate) fn seek_by(ui: &MainWindow, mpv: &Arc<MpvPlayer>, delta: f64) {
+    if !crate::bridge::motion::is_open_svpflow() {
+        MOTION_SEEK.set(None);
+        return issue_relative(ui, mpv, delta);
+    }
+    let entry = crate::mpv::events::current_entry();
+    let prev = MOTION_SEEK.get();
+    MOTION_SEEK.set(Some(accumulate_seek(prev, entry, delta)));
+    if prev.is_some() { return; }
+    let (ui, mpv) = (ui.as_weak(), mpv.clone());
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        let Some((id, step)) = MOTION_SEEK.take() else { return };
+        if step != 0. && id == crate::mpv::events::current_entry() {
+            if let Some(ui) = ui.upgrade() { issue_relative(&ui, &mpv, step); }
+        }
+    });
+}
+
+fn issue_relative(ui: &MainWindow, mpv: &MpvPlayer, delta: f64) {
     if seek_cap() == Seek::CacheOnly {
         let pos = mpv.get::<f64>("time-pos").unwrap_or(0.0);
         seek_to(ui, mpv, (pos + delta).max(0.0), false);
@@ -700,6 +729,7 @@ pub(crate) fn seek_by(ui: &MainWindow, mpv: &MpvPlayer, delta: f64) {
         *resume_slot() = None;
         let from = f64::from(ui.get_current_time());
         play_state().note_seek(crate::mpv::events::current_entry(), from, (from + delta).max(0.0), Instant::now());
+        crate::bridge::motion::note_seek();
         let result = PlaybackService::seek_relative(mpv, delta);
         if result.is_ok() { ui.invoke_flash_seek(delta.round() as i32); }
         result.log_err("seek");
@@ -848,6 +878,9 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
     ui.on_seek_fraction({
         let (ui_w, mpv) = (ui.as_weak(), mpv_state.clone());
         move |frac, exact| {
+            // Slint already updates the cursor and preview on each move.
+            // Flush the VapourSynth pipeline just once, on pointer release.
+            if !exact && crate::bridge::motion::is_open_svpflow() { return; }
             let Some(ui) = ui_w.upgrade() else { return };
             let t = f64::from(frac) * f64::from(ui.get_duration());
             if let Ok(m) = mpv.get() { seek_to(&ui, m, t, exact); }
@@ -963,6 +996,14 @@ mod resume_tests {
     fn net(cache_s: f64, t: f64) -> NetSample {
         // 4 MB/s arriving for a 1 MB/s stream: spare capacity.
         NetSample { network: true, cache_s, speed: 4e6, rate: 1e6, t, ..NetSample::default() }
+    }
+
+    #[test]
+    fn motion_repeated_seek_accumulates_only_within_one_entry() {
+        let first = accumulate_seek(None, 42, 5.);
+        assert_eq!(accumulate_seek(Some(first), 42, 5.), (42, 10.));
+        assert_eq!(accumulate_seek(Some(first), 42, -5.), (42, 0.));
+        assert_eq!(accumulate_seek(Some(first), 43, -5.), (43, -5.));
     }
 
     #[test]

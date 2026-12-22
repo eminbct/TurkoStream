@@ -429,8 +429,9 @@ async fn probe_steps(engine: &Arc<Engine>, plugin: &Path, icon_url: &str) -> Vec
     };
 
     // Manifest: the plugin loads and registers at least one usable provider.
-    // Leave room for the engine's own load watchdog to handle a hung JVM.
-    let limit = crate::engine::LOAD_TIMEOUT + Duration::from_secs(5);
+    // Leave room for the engine's own load watchdog to handle a hung JVM,
+    // including one retry for a load that only waited behind another's hang.
+    let limit = crate::engine::LOAD_TIMEOUT * 2 + Duration::from_secs(5);
     let (r, ms, to) = timed_with(limit, engine.plugin_info(plugin)).await;
     let providers: Vec<Value> = r
         .as_ref()

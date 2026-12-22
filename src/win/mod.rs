@@ -27,6 +27,8 @@
 //!   itself, and the UI has to show the real state rather than a dead toggle.
 
 #[cfg(windows)]
+mod transition;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::{

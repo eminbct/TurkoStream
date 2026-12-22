@@ -25,10 +25,11 @@
 //! rect) stays in statics here.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::Duration;
 
+use super::transition;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -66,7 +67,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DROPFILES, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONUP, WM_NCACTIVATE,
     WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCLBUTTONDOWN,
     WM_NCPAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN,
-    IsIconic, KillTimer, SetTimer, SIZE_MINIMIZED, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    IsIconic, IsWindowVisible, KillTimer, SetTimer, SIZE_MINIMIZED, WM_QUERYOPEN, WM_SYSCOMMAND, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
     WM_GETMINMAXINFO, WM_WINDOWPOSCHANGED, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT,
     HTTOP, HTTOPLEFT, MINMAXINFO,
     HTTOPRIGHT, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, SetCursor,
@@ -79,6 +80,9 @@ type WndProcFn = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
 const BEGIN_CAPTION_DRAG: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+const FOLLOW_OVERLAY: u32 = BEGIN_CAPTION_DRAG + 1;
+/// The ghost has finished animating; wParam is the transition it belongs to.
+const TRANSITION_DONE: u32 = FOLLOW_OVERLAY + 1;
 
 // Window state: 0 = normal, 1 = maximized (work area), 2 = fullscreen (monitor).
 const NORMAL: u8 = 0;
@@ -97,6 +101,12 @@ static REVEALED: AtomicBool = AtomicBool::new(false);
 /// D3D11 swapchain directly to MPO / Independent Flip with zero overlay blending.
 static OVERLAY_BYPASS: AtomicBool = AtomicBool::new(false);
 static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
+/// Set when the player is about to come back from the taskbar with both windows
+/// cloaked, so the first finished frame grows it back instead of popping it up.
+static RESTORE_PENDING: AtomicBool = AtomicBool::new(false);
+/// An overlay bypass asked for while a transition owned the cloak.
+static BYPASS_PENDING: AtomicBool = AtomicBool::new(false);
+static TRANSITION_ID: AtomicUsize = AtomicUsize::new(0);
 static BYPASS_CURSOR_X: AtomicI32 = AtomicI32::new(0);
 static BYPASS_CURSOR_Y: AtomicI32 = AtomicI32::new(0);
 
@@ -138,22 +148,49 @@ const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 /// renderer after a restore, so the interface cannot stay cloaked forever if no
 /// frame follows.
 const UNCLOAK_TIMER: usize = 1;
-/// Drives the ~140 ms cubic ease-out NORMAL <-> MAXIMIZED host+overlay transition.
-const MAXIMIZE_ANIM_TIMER: usize = 2;
-const MAXIMIZE_ANIM_INTERVAL_MS: u32 = 8;
-const MAXIMIZE_ANIM_DURATION_MS: f64 = 140.0;
+/// Watchdog for a transition whose completion message never arrived.
+const TRANSITION_TIMER: usize = 2;
 
-struct MaximizeAnim {
-    from: RECT,
-    to: RECT,
-    started: Instant,
+/// Both windows cloaked for the length of a transition. Dropping it gives them
+/// back, on every path out — except that a minimized player keeps its overlay
+/// cloaked until `reveal`, as it always does.
+struct CloakGuard {
+    host: HWND,
+    overlay: HWND,
+}
+
+impl CloakGuard {
+    fn new(host: HWND, overlay: HWND) -> Option<Self> {
+        // Built first, so a half-done pair is undone by the drop below.
+        let guard = Self { host, overlay };
+        (set_cloaked(host, true) && set_cloaked(overlay, true)).then_some(guard)
+    }
+}
+
+impl Drop for CloakGuard {
+    fn drop(&mut self) {
+        set_cloaked(self.host, false);
+        // Said either way: measured, giving the host back also gave back the
+        // overlay it owns, which a minimized player must keep hidden.
+        let shown = REVEALED.load(Ordering::Relaxed) && !minimized(self.host);
+        set_cloaked(self.overlay, !shown);
+    }
+}
+
+struct Transition {
+    id: usize,
+    /// The host is minimized once the ghost has shrunk away.
+    minimizes: bool,
+    // Declared before the ghost: the windows are back before it closes.
+    _cloak: CloakGuard,
+    ghost: transition::Ghost,
 }
 
 thread_local! {
     // The idle request can survive Alt+Tab. Only undo a shape we cleared.
     static CURSOR_HIDDEN: Cell<bool> = const { Cell::new(false) };
     static CURSOR_CLEARED: Cell<bool> = const { Cell::new(false) };
-    static MAXIMIZE_ANIM: RefCell<Option<MaximizeAnim>> = const { RefCell::new(None) };
+    static TRANSITION: RefCell<Option<Transition>> = const { RefCell::new(None) };
     static THEME_HANDLER: RefCell<Option<Box<dyn Fn(bool)>>> = const { RefCell::new(None) };
     static DROP_HANDLER: RefCell<Option<Box<dyn Fn(String)>>> = const { RefCell::new(None) };
     static WAKE_HANDLER: RefCell<Option<Box<dyn Fn(OverlayWake)>>> = const { RefCell::new(None) };
@@ -251,6 +288,28 @@ fn notify_children_on_monitor_change(host: HWND) {
     tracing::info!("window: monitor changed, display re-read requested");
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SizeCommand {
+    Default,
+    Ignore,
+    Toggle,
+    Restore,
+    Minimize,
+}
+
+/// What a `WM_SYSCOMMAND` means for a window that keeps its own size state.
+/// The low four bits of the command belong to the system.
+fn system_size_command(command: usize, state: u8, iconic: bool) -> SizeCommand {
+    match (command as u32 & 0xFFF0, iconic) {
+        (SC_MINIMIZE, false) => SizeCommand::Minimize,
+        (SC_MAXIMIZE, true) => SizeCommand::Restore,
+        (SC_MAXIMIZE, false) if state == NORMAL => SizeCommand::Toggle,
+        (SC_MAXIMIZE, false) => SizeCommand::Ignore,
+        (SC_RESTORE, false) if state == MAXIMIZED => SizeCommand::Toggle,
+        _ => SizeCommand::Default,
+    }
+}
+
 /// The host's own message handling: the frameless chrome, dropped files, and
 /// keeping the overlay glued on top through every move and resize.
 ///
@@ -261,6 +320,19 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         return reply;
     }
     match msg {
+        FOLLOW_OVERLAY => {
+            let raw = OVERLAY.load(Ordering::Relaxed);
+            if raw != 0 && !minimized(hwnd) {
+                follow_overlay_monitor(hwnd, HWND(raw as *mut core::ffi::c_void));
+            }
+            return LRESULT(0);
+        }
+        TRANSITION_DONE => {
+            if TRANSITION.with(|slot| slot.borrow().as_ref().is_some_and(|t| t.id == w.0)) {
+                finish_transition(true);
+            }
+            return LRESULT(0);
+        }
         BEGIN_CAPTION_DRAG => {
             // A quick release may already have ended the gesture.
             // SAFETY: query this UI thread's input queue.
@@ -335,12 +407,14 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         // composited until `reveal` has a finished frame.
         //
         // Only the overlay. The host keeps its taskbar thumbnail, and behind
-        // the interface it is black, which is what belongs there.
+        // the interface it is black, which is what belongs there. It is cloaked
+        // on the way back only, in `WM_QUERYOPEN`.
         WM_SIZE => {
             let raw = OVERLAY.load(Ordering::Relaxed);
             if raw != 0 {
                 if w.0 == SIZE_MINIMIZED as usize {
-                    cancel_maximize_anim(hwnd, false);
+                    finish_transition(false);
+                    RESTORE_PENDING.store(false, Ordering::Relaxed);
                     OVERLAY_BYPASS.store(false, Ordering::SeqCst);
                     set_cloaked(HWND(raw as *mut core::ffi::c_void), true);
                     REVEALED.store(false, Ordering::Relaxed);
@@ -363,9 +437,50 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             show_windows();
             return LRESULT(0);
         }
-        WM_TIMER if w.0 == MAXIMIZE_ANIM_TIMER => {
-            step_maximize_anim(hwnd);
+        WM_TIMER if w.0 == TRANSITION_TIMER => {
+            finish_transition(true);
             return LRESULT(0);
+        }
+        // Maximize and restore as the system asks for them. The frameless
+        // window is maximized by hand, so the default would zoom it past the
+        // work area, over the taskbar, with `WIN_STATE` knowing nothing of it.
+        WM_SYSCOMMAND => {
+            let state = WIN_STATE.load(Ordering::Relaxed);
+            match system_size_command(w.0, state, minimized(hwnd)) {
+                SizeCommand::Default => {}
+                SizeCommand::Ignore => return LRESULT(0),
+                SizeCommand::Toggle => {
+                    toggle_host_maximize(hwnd);
+                    return LRESULT(0);
+                }
+                // The taskbar button: the same way down as the window's own.
+                SizeCommand::Minimize => {
+                    minimize_host(hwnd);
+                    return LRESULT(0);
+                }
+                SizeCommand::Restore => {
+                    // SAFETY: default handling of a plain restore.
+                    let answer = unsafe { DefWindowProcW(hwnd, msg, WPARAM(SC_RESTORE as usize), l) };
+                    // Still cloaked here, so the size changes unseen and the
+                    // restore that follows grows to the maximized rectangle.
+                    if state == NORMAL && !minimized(hwnd) {
+                        toggle_host_maximize(hwnd);
+                    }
+                    return answer;
+                }
+            }
+        }
+        // Sent before a minimized window is restored. Cloaked here, the host is
+        // not seen at full size before the ghost has grown it back. Default
+        // handling below still answers that the restore may go ahead.
+        WM_QUERYOPEN => {
+            if !REDUCE_MOTION.load(Ordering::Relaxed)
+                && !REVEALED.load(Ordering::Relaxed)
+                && OVERLAY.load(Ordering::Relaxed) != 0
+            {
+                set_cloaked(hwnd, true);
+                RESTORE_PENDING.store(true, Ordering::Relaxed);
+            }
         }
         // Focus belongs to the overlay: it is the window with the UI in it, and
         // the one Slint reads the keyboard from.
@@ -751,9 +866,8 @@ pub fn hide_all(_ui: &slint::Window) {
 /// reason — the overlay has to go before the video does, or the last thing seen
 /// is an interface floating over nothing.
 fn hide_windows() {
-    if let Some(h) = host() {
-        cancel_maximize_anim(h, false);
-    }
+    finish_transition(false);
+    RESTORE_PENDING.store(false, Ordering::Relaxed);
     OVERLAY_BYPASS.store(false, Ordering::SeqCst);
     let overlay = OVERLAY.load(Ordering::Relaxed);
     // Cloaked before being hidden, for the reason `reveal` uncloaks rather than
@@ -980,6 +1094,14 @@ fn exit_overlay_bypass() -> bool {
 /// playback so DWM can remove it from composition and promote mpv's D3D11
 /// swapchain directly to MPO / Independent Flip.
 pub fn set_overlay_bypass(_win: &slint::Window, bypass: bool) {
+    let busy = bypass && TRANSITION.with(|slot| slot.borrow().is_some());
+    BYPASS_PENDING.store(busy, Ordering::Relaxed);
+    if !busy {
+        apply_overlay_bypass(bypass);
+    }
+}
+
+fn apply_overlay_bypass(bypass: bool) {
     let raw = OVERLAY.load(Ordering::Relaxed);
     let Some(host) = host() else { return };
     if raw == 0 {
@@ -1057,17 +1179,20 @@ fn enforce_frameless(hwnd: HWND) {
 /// the state Windows keeps minimized ones in — which cost the player every
 /// click. Cloaking is the only one of the three with no side effect: there is
 /// no appearance to animate, because the window was already there.
-fn set_cloaked(hwnd: HWND, cloaked: bool) {
+///
+/// Reports whether DWM took the change.
+pub(super) fn set_cloaked(hwnd: HWND, cloaked: bool) -> bool {
     let value: BOOL = if cloaked { TRUE } else { FALSE };
     // SAFETY: `hwnd` is live; the attribute pointer is a live BOOL of the size
     // the attribute expects.
     unsafe {
-        let _ = DwmSetWindowAttribute(
+        DwmSetWindowAttribute(
             hwnd,
             DWMWA_CLOAK,
             std::ptr::addr_of!(value).cast(),
             core::mem::size_of::<BOOL>() as u32,
-        );
+        )
+        .is_ok()
     }
 }
 
@@ -1227,7 +1352,9 @@ pub fn reveal(ui: &slint::Window) -> bool {
     if minimized(host) || REVEALED.swap(true, Ordering::Relaxed) {
         return false;
     }
-    uncloak(host, overlay);
+    if !(RESTORE_PENDING.swap(false, Ordering::Relaxed) && start_restore(host)) {
+        uncloak(host, overlay);
+    }
     // SAFETY: the handle is live; this only moves focus.
     unsafe {
         let _ = SetForegroundWindow(overlay);
@@ -1253,9 +1380,11 @@ fn uncloak(host: HWND, overlay: HWND) {
 fn show_windows() {
     let raw = OVERLAY.load(Ordering::Relaxed);
     let (Some(host), true) = (host(), raw != 0) else { return };
-    if minimized(host) {
+    // A transition under way gives the windows back itself.
+    if minimized(host) || TRANSITION.with(|slot| slot.borrow().is_some()) {
         return;
     }
+    RESTORE_PENDING.store(false, Ordering::Relaxed);
     REVEALED.store(true, Ordering::Relaxed);
     uncloak(host, HWND(raw as *mut core::ffi::c_void));
 }
@@ -1276,6 +1405,20 @@ pub fn set_edge_handler(cb: impl Fn(i32, u32) + 'static) {
 }
 
 unsafe extern "system" fn ui_subclass(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // Win+Shift+Arrow can target the focused Slint HWND alone. Let the
+    // shell and winit finish moving it before touching its owner.
+    if msg == WM_WINDOWPOSCHANGED && REVEALED.load(Ordering::Relaxed) {
+        if let Some(owner) = host() {
+            // SAFETY: both windows are live on this UI thread.
+            unsafe {
+                if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                    != MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST)
+                {
+                    let _ = PostMessageW(Some(owner), FOLLOW_OVERLAY, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
     // No native frame on this window either, by the same refusals as the host —
     // and it needs them for a reason of its own: winit's femtovg backend
     // re-decorates the window on activation, so a classic caption can appear on
@@ -1469,6 +1612,46 @@ fn monitor_rect(hwnd: HWND, work_area: bool) -> Option<RECT> {
             .as_bool()
             .then_some(if work_area { mi.rcWork } else { mi.rcMonitor })
     }
+}
+
+fn follow_overlay_monitor(host: HWND, ui: HWND) {
+    let (Some(from), Some(to)) = (monitor_rect(host, false), monitor_rect(ui, false)) else { return };
+    // A host-driven move may already have synchronized both windows.
+    if from == to || minimized(ui) { return; }
+    let state = WIN_STATE.load(Ordering::Relaxed);
+    let target = match state {
+        FULLSCREEN => to,
+        MAXIMIZED => {
+            let Some(work) = monitor_rect(ui, true) else { return };
+            work
+        }
+        _ => {
+            let (Some(mut r), Some(outer)) = (current_rect(ui), current_rect(host)) else { return };
+            let (x, y, w, h) = client_rect_on_screen(host);
+            if w == 0 || h == 0 { return; }
+            r.left += outer.left - x;
+            r.top += outer.top - y;
+            r.right += outer.right - x - w as i32;
+            r.bottom += outer.bottom - y - h as i32;
+            r
+        }
+    };
+    if state != NORMAL {
+        // Restore on the new screen, including when it is narrower.
+        if let (Some(work), Ok(mut saved)) = (monitor_rect(ui, true), SAVED_RECT.lock()) {
+            if let Some(r) = saved.as_mut() {
+                let width = (r.right - r.left).min(work.right - work.left);
+                let height = (r.bottom - r.top).min(work.bottom - work.top);
+                r.left = (to.left + (r.left - from.left)).clamp(work.left, work.right - width);
+                r.top = (to.top + (r.top - from.top)).clamp(work.top, work.bottom - height);
+                r.right = r.left + width;
+                r.bottom = r.top + height;
+            }
+        }
+    }
+    set_rect_with_overlay(host, target, ALWAYS_ON_TOP.load(Ordering::Relaxed));
+    if state == NORMAL { remember_rect(host); }
+    notify_placement_changed();
 }
 
 fn set_rect(hwnd: HWND, r: RECT, topmost: bool) {
@@ -1792,166 +1975,197 @@ fn restore_rect(hwnd: HWND) {
     }
 }
 
-/// Mirror the UI's reduce-motion / low-effects flag so maximize transitions snap immediately.
+/// Mirror the UI's reduce-motion / low-effects flag so window transitions snap immediately.
 pub fn set_reduce_motion(reduced: bool) {
     REDUCE_MOTION.store(reduced, Ordering::Relaxed);
 }
 
-fn ease_out_cubic(t: f64) -> f64 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
+/// The overlay, when there is something on screen that can be animated.
+fn animatable(host: HWND) -> Option<HWND> {
+    let raw = OVERLAY.load(Ordering::Relaxed);
+    let on_screen = !REDUCE_MOTION.load(Ordering::Relaxed)
+        && REVEALED.load(Ordering::Relaxed)
+        && !minimized(host)
+        // SAFETY: `host` is live; IsWindowVisible only reads.
+        && unsafe { IsWindowVisible(host) }.as_bool();
+    (on_screen && raw != 0).then_some(HWND(raw as *mut core::ffi::c_void))
 }
 
-fn lerp_rect(a: RECT, b: RECT, t: f64) -> RECT {
-    let t = t.clamp(0.0, 1.0);
-    let lerp = |x: i32, y: i32| (f64::from(x) + f64::from(y - x) * t).round() as i32;
-    RECT {
-        left: lerp(a.left, b.left),
-        top: lerp(a.top, b.top),
-        right: lerp(a.right, b.right),
-        bottom: lerp(a.bottom, b.bottom),
-    }
+/// Host and overlay rectangles, in the ghost's thumbnail order.
+fn window_rects(host: HWND, overlay: HWND) -> Option<[RECT; 2]> {
+    Some([current_rect(host)?, current_rect(overlay)?])
 }
 
-fn cancel_maximize_anim(host: HWND, snap_to_target: bool) -> bool {
-    let active = MAXIMIZE_ANIM.with(|slot| slot.borrow_mut().take());
-    let Some(anim) = active else { return false };
-    // SAFETY: `host` is live; killing an expired timer is a no-op.
-    unsafe {
-        let _ = KillTimer(Some(host), MAXIMIZE_ANIM_TIMER);
-    }
-    if snap_to_target {
-        set_rect_with_overlay(host, anim.to, ALWAYS_ON_TOP.load(Ordering::Relaxed));
-        notify_state_changed();
-    }
+/// Put the ghost up over both windows and cloak them. `false` leaves everything
+/// as it was, and the caller takes the instant path.
+fn begin_transition(
+    host: HWND,
+    overlay: HWND,
+    from: [RECT; 2],
+    from_opacity: u8,
+    to: RECT,
+    duration: Duration,
+    minimizes: bool,
+) -> bool {
+    let Some(monitor) = monitor_rect(host, false) else { return false };
+    let id = TRANSITION_ID.fetch_add(1, Ordering::Relaxed) + 1;
+    let Some(ghost) = transition::Ghost::prepare(transition::Spec {
+        cover: transition::cover_rect(monitor, from[0], to),
+        sources: [host.0 as isize, overlay.0 as isize],
+        from,
+        from_opacity,
+        duration,
+        message: TRANSITION_DONE,
+        id,
+    }) else {
+        tracing::warn!("window: transition unavailable");
+        return false;
+    };
+    // The ghost is composed by now, so cloaking swaps like for like.
+    let Some(cloak) = CloakGuard::new(host, overlay) else { return false };
+    TRANSITION.with(|slot| *slot.borrow_mut() = Some(Transition { id, minimizes, _cloak: cloak, ghost }));
+    // SAFETY: `host` is live; SetTimer only schedules WM_TIMER on this thread.
+    unsafe { SetTimer(Some(host), TRANSITION_TIMER, transition::LIMIT.as_millis() as u32, None) };
     true
 }
 
-fn start_maximize_anim(host: HWND, target: RECT, instant: bool) {
-    if instant || REDUCE_MOTION.load(Ordering::Relaxed) {
-        set_rect_with_overlay(host, target, ALWAYS_ON_TOP.load(Ordering::Relaxed));
-        notify_state_changed();
-        return;
-    }
-    let Some(from) = current_rect(host) else {
-        set_rect_with_overlay(host, target, ALWAYS_ON_TOP.load(Ordering::Relaxed));
-        notify_state_changed();
-        return;
-    };
-    if from == target {
-        set_rect_with_overlay(host, target, ALWAYS_ON_TOP.load(Ordering::Relaxed));
-        notify_state_changed();
-        return;
-    }
-    MAXIMIZE_ANIM.with(|slot| {
-        *slot.borrow_mut() = Some(MaximizeAnim { from, to: target, started: Instant::now() });
+fn run_transition(to: [RECT; 2], opacity: u8) {
+    TRANSITION.with(|slot| {
+        if let Some(t) = slot.borrow().as_ref() {
+            t.ghost.run(to, opacity);
+        }
     });
-    // SAFETY: `host` is live; SetTimer only schedules WM_TIMER on this UI thread.
-    let timer_ok =
-        unsafe { SetTimer(Some(host), MAXIMIZE_ANIM_TIMER, MAXIMIZE_ANIM_INTERVAL_MS, None) } != 0;
-    if !timer_ok {
-        MAXIMIZE_ANIM.with(|slot| *slot.borrow_mut() = None);
-        set_rect_with_overlay(host, target, ALWAYS_ON_TOP.load(Ordering::Relaxed));
-        notify_state_changed();
+}
+
+/// End the transition under way, if any. `complete` carries out a minimize still
+/// pending; without it the newer request wins and the window stays.
+fn finish_transition(complete: bool) {
+    // Taken out first: minimizing sends WM_SIZE back into this function.
+    let Some(t) = TRANSITION.with(|slot| slot.borrow_mut().take()) else { return };
+    if let Some(host) = host() {
+        // SAFETY: `host` is live; killing a timer that already fired is a no-op,
+        // and ShowWindow only changes show state.
+        unsafe {
+            let _ = KillTimer(Some(host), TRANSITION_TIMER);
+            if complete && t.minimizes {
+                let _ = ShowWindow(host, SW_MINIMIZE);
+            }
+        }
+    }
+    drop(t);
+    if BYPASS_PENDING.swap(false, Ordering::Relaxed) {
+        apply_overlay_bypass(true);
     }
 }
 
-fn step_maximize_anim(host: HWND) {
-    let state = MAXIMIZE_ANIM.with(|slot| slot.borrow().as_ref().map(|a| (a.from, a.to, a.started)));
-    let Some((from, to, started)) = state else {
-        // SAFETY: `host` is live; killing an expired timer is a no-op.
-        unsafe {
-            let _ = KillTimer(Some(host), MAXIMIZE_ANIM_TIMER);
+/// Run `apply`, which gives both windows their new geometry once, and have the
+/// ghost carry the picture from the old rectangle to the new one meanwhile.
+fn animate_geometry(host: HWND, target: Option<RECT>, duration: Duration, apply: impl FnOnce()) {
+    let overlay = target.and_then(|to| {
+        let overlay = animatable(host)?;
+        let from = window_rects(host, overlay)?;
+        (from[0] != to && begin_transition(host, overlay, from, u8::MAX, to, duration, false)).then_some(overlay)
+    });
+    apply();
+    if let Some(overlay) = overlay {
+        match window_rects(host, overlay) {
+            Some(to) => run_transition(to, u8::MAX),
+            None => finish_transition(true),
         }
-        return;
-    };
-    let raw_t = (started.elapsed().as_secs_f64() * 1000.0) / MAXIMIZE_ANIM_DURATION_MS;
-    if raw_t >= 1.0 {
-        MAXIMIZE_ANIM.with(|slot| *slot.borrow_mut() = None);
-        // SAFETY: `host` is live; killing the timer on completion.
-        unsafe {
-            let _ = KillTimer(Some(host), MAXIMIZE_ANIM_TIMER);
-        }
-        set_rect_with_overlay(host, to, ALWAYS_ON_TOP.load(Ordering::Relaxed));
-        notify_state_changed();
-    } else {
-        let rect = lerp_rect(from, to, ease_out_cubic(raw_t));
-        set_rect_with_overlay(host, rect, ALWAYS_ON_TOP.load(Ordering::Relaxed));
     }
+}
+
+fn start_minimize(host: HWND) -> bool {
+    let Some(overlay) = animatable(host) else { return false };
+    // The transition owns the overlay's cloak from here on.
+    let _ = exit_overlay_bypass();
+    let (Some(from), Some(monitor), Some(work)) =
+        (window_rects(host, overlay), monitor_rect(host, false), monitor_rect(host, true))
+    else {
+        return false;
+    };
+    let to = transition::minimized_rect(from[0], monitor, work);
+    if !begin_transition(host, overlay, from, u8::MAX, to, transition::MINIMIZE, true) {
+        return false;
+    }
+    run_transition([to, to], 0);
+    true
+}
+
+fn start_restore(host: HWND) -> bool {
+    OVERLAY_BYPASS.store(false, Ordering::SeqCst);
+    let Some(overlay) = animatable(host) else { return false };
+    let (Some(to), Some(monitor), Some(work)) =
+        (window_rects(host, overlay), monitor_rect(host, false), monitor_rect(host, true))
+    else {
+        return false;
+    };
+    let from = transition::minimized_rect(to[0], monitor, work);
+    if !begin_transition(host, overlay, [from, from], 0, to[0], transition::RESTORE, false) {
+        return false;
+    }
+    run_transition(to, u8::MAX);
+    true
 }
 
 /// Toggle borderless fullscreen (covers the whole monitor). Returns the new state.
 /// Preserves whether the window was NORMAL or MAXIMIZED before entering fullscreen.
 pub fn toggle_fullscreen(_win: &slint::Window) -> bool {
     let Some(host) = host() else { return false };
-    cancel_maximize_anim(host, true);
-    if WIN_STATE.load(Ordering::Relaxed) == FULLSCREEN {
-        let _ = exit_overlay_bypass();
-        let prev = PRE_FS_STATE.load(Ordering::Relaxed);
-        if prev == MAXIMIZED {
-            WIN_STATE.store(MAXIMIZED, Ordering::Relaxed);
-            apply_corner_style();
-            if let Some(r) = monitor_rect(host, true) {
-                set_rect_with_overlay(host, r, ALWAYS_ON_TOP.load(Ordering::Relaxed));
-            }
-        } else {
-            WIN_STATE.store(NORMAL, Ordering::Relaxed);
-            apply_corner_style();
-            restore_rect(host);
-        }
-        notify_state_changed();
-        false
-    } else {
+    finish_transition(false);
+    let entering = WIN_STATE.load(Ordering::Relaxed) != FULLSCREEN;
+    let (state, target) = if entering {
         let cur = WIN_STATE.load(Ordering::Relaxed);
         PRE_FS_STATE.store(cur, Ordering::Relaxed);
         if cur == NORMAL {
             remember_rect(host);
         }
-        WIN_STATE.store(FULLSCREEN, Ordering::Relaxed);
-        apply_corner_style();
-        if let Some(r) = monitor_rect(host, false) {
-            set_rect_with_overlay(host, r, ALWAYS_ON_TOP.load(Ordering::Relaxed));
+        (FULLSCREEN, monitor_rect(host, false))
+    } else {
+        let _ = exit_overlay_bypass();
+        if PRE_FS_STATE.load(Ordering::Relaxed) == MAXIMIZED {
+            (MAXIMIZED, monitor_rect(host, true))
+        } else {
+            (NORMAL, restore_target_rect(host))
         }
-        notify_state_changed();
-        true
-    }
+    };
+    set_window_state(host, state, target, transition::FULLSCREEN);
+    entering
 }
 
 /// Toggle maximize to the monitor work area. Exits fullscreen to maximized if fullscreen.
 pub fn toggle_maximize(_win: &slint::Window) {
-    let Some(host) = host() else { return };
-    let interrupted = cancel_maximize_anim(host, false);
-    let cur = WIN_STATE.load(Ordering::Relaxed);
-    if cur == FULLSCREEN {
-        let _ = exit_overlay_bypass();
-        WIN_STATE.store(MAXIMIZED, Ordering::Relaxed);
+    if let Some(host) = host() {
+        toggle_host_maximize(host);
+    }
+}
+
+fn toggle_host_maximize(host: HWND) {
+    finish_transition(false);
+    match WIN_STATE.load(Ordering::Relaxed) {
+        FULLSCREEN => {
+            let _ = exit_overlay_bypass();
+            set_window_state(host, MAXIMIZED, monitor_rect(host, true), transition::FULLSCREEN);
+        }
+        MAXIMIZED => set_window_state(host, NORMAL, restore_target_rect(host), transition::MAXIMIZE),
+        _ => {
+            remember_rect(host);
+            set_window_state(host, MAXIMIZED, monitor_rect(host, true), transition::MAXIMIZE);
+        }
+    }
+}
+
+/// Enter `state` at `target`. The state and the geometry are final as soon as
+/// this returns; only the picture of them is still moving.
+fn set_window_state(host: HWND, state: u8, target: Option<RECT>, duration: Duration) {
+    animate_geometry(host, target, duration, || {
+        WIN_STATE.store(state, Ordering::Relaxed);
         apply_corner_style();
-        if let Some(r) = monitor_rect(host, true) {
+        if let Some(r) = target {
             set_rect_with_overlay(host, r, ALWAYS_ON_TOP.load(Ordering::Relaxed));
         }
         notify_state_changed();
-        return;
-    }
-    if cur == MAXIMIZED {
-        WIN_STATE.store(NORMAL, Ordering::Relaxed);
-        apply_corner_style();
-        if let Some(target) = restore_target_rect(host) {
-            start_maximize_anim(host, target, interrupted);
-        } else {
-            notify_state_changed();
-        }
-    } else {
-        if !interrupted {
-            remember_rect(host);
-        }
-        WIN_STATE.store(MAXIMIZED, Ordering::Relaxed);
-        apply_corner_style();
-        if let Some(target) = monitor_rect(host, true) {
-            start_maximize_anim(host, target, interrupted);
-        } else {
-            notify_state_changed();
-        }
-    }
+    });
 }
 
 /// Pin the window above the others. Always honoured here — the return exists
@@ -1977,7 +2191,7 @@ pub fn start_drag(_win: &slint::Window) {
 }
 
 fn begin_caption_drag(host: HWND) {
-    cancel_maximize_anim(host, true);
+    finish_transition(false);
     let cur = WIN_STATE.load(Ordering::Relaxed);
     if cur == FULLSCREEN {
         return;
@@ -2030,11 +2244,18 @@ fn begin_caption_drag(host: HWND) {
 }
 
 pub fn minimize(_win: &slint::Window) {
-    let Some(host) = host() else { return };
-    cancel_maximize_anim(host, true);
-    // SAFETY: `host` valid; ShowWindow only changes show-state.
-    unsafe {
-        let _ = ShowWindow(host, SW_MINIMIZE);
+    if let Some(host) = host() {
+        minimize_host(host);
+    }
+}
+
+fn minimize_host(host: HWND) {
+    finish_transition(false);
+    if !start_minimize(host) {
+        // SAFETY: `host` valid; ShowWindow only changes show-state.
+        unsafe {
+            let _ = ShowWindow(host, SW_MINIMIZE);
+        }
     }
 }
 
@@ -2116,7 +2337,27 @@ pub fn dialog_needs_owner() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ease_out_cubic, lerp_rect, overlay_rect, should_wake_move, RECT};
+    use super::{
+        overlay_rect, should_wake_move, system_size_command, SizeCommand, FULLSCREEN, MAXIMIZED,
+        NORMAL, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
+    };
+
+    #[test]
+    fn system_maximize_and_restore_follow_the_state_kept_here() {
+        // The mouse adds low bits to the command; they must not matter.
+        let max = SC_MAXIMIZE as usize | 2;
+        let restore = SC_RESTORE as usize | 2;
+        assert_eq!(system_size_command(max, NORMAL, false), SizeCommand::Toggle);
+        assert_eq!(system_size_command(max, MAXIMIZED, false), SizeCommand::Ignore);
+        assert_eq!(system_size_command(max, FULLSCREEN, false), SizeCommand::Ignore);
+        assert_eq!(system_size_command(restore, MAXIMIZED, false), SizeCommand::Toggle);
+        assert_eq!(system_size_command(restore, NORMAL, false), SizeCommand::Default);
+        assert_eq!(system_size_command(SC_MINIMIZE as usize, MAXIMIZED, false), SizeCommand::Minimize);
+        assert_eq!(system_size_command(SC_MINIMIZE as usize, NORMAL, true), SizeCommand::Default);
+        // Coming back from the taskbar stays with the system.
+        assert_eq!(system_size_command(restore, MAXIMIZED, true), SizeCommand::Default);
+        assert_eq!(system_size_command(max, MAXIMIZED, true), SizeCommand::Restore);
+    }
 
     #[test]
     fn bypass_move_threshold_ignores_stationary_jitter_and_wakes_on_motion() {
@@ -2131,29 +2372,5 @@ mod tests {
         assert_eq!(overlay_rect(100, 50, 1280, 720, false), (100, 50, 1280, 720));
         assert_eq!(overlay_rect(0, 0, 1920, 1080, true), (-1, -1, 1922, 1082));
         assert_eq!(overlay_rect(-1920, 0, 1920, 1080, true), (-1921, -1, 1922, 1082));
-    }
-
-    #[test]
-    fn window_maximize_animation_easing_and_lerp() {
-        assert_eq!(ease_out_cubic(0.0), 0.0);
-        assert_eq!(ease_out_cubic(1.0), 1.0);
-        assert!(ease_out_cubic(0.5) > 0.5);
-
-        let a = RECT { left: 200, top: 120, right: 1400, bottom: 860 };
-        let b = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
-        assert_eq!(lerp_rect(a, b, 0.0), a);
-        assert_eq!(lerp_rect(a, b, 1.0), b);
-
-        let mut prev = lerp_rect(a, b, 0.0);
-        for step in 1..=10 {
-            let t = f64::from(step) / 10.0;
-            let cur = lerp_rect(a, b, ease_out_cubic(t));
-            assert!(cur.left <= prev.left && cur.left >= b.left);
-            assert!(cur.top <= prev.top && cur.top >= b.top);
-            assert!(cur.right >= prev.right && cur.right <= b.right);
-            assert!(cur.bottom >= prev.bottom && cur.bottom <= b.bottom);
-            prev = cur;
-        }
-        assert_eq!(prev, b);
     }
 }
