@@ -9,7 +9,7 @@ Windows için hafif, yüksek kaliteli, tamamen yerel çalışan medya uygulamas�
 - Otomatik Türkçe altyazı çevirisi, altyazı eşitleme
 - Ses/görüntü eşleştirme (Audio Fusion) ve hareket yumuşatma (2× kare ara değerleme: Open-SVPFlow veya isteğe bağlı RIFE)
 - Favoriler, izleme geçmişi, sonraki bölüm, kaldığın yerden devam
-- Uygulama içi güncelleme (Ayarlar → Hakkında → "Güncellemeleri denetle")
+- Uygulama içi güncelleme: yeni sürüm ana ekranda bildirilir (elle: Ayarlar → Hakkında)
 - Telemetri yok; TLS doğrulaması her zaman açık
 
 ## Kurulum

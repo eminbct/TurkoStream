@@ -8311,8 +8311,8 @@ fn load_avatar(w: Weak<MainWindow>, app: Arc<AppState>, saved: Option<std::path:
 }
 
 fn apply_settings(ui: &MainWindow, app_state: &Arc<AppState>) {
-    let Ok((mode, rm, le, profile, an, hr, st, cc)) = app_state.with(|s, _| {
-        (s.theme_mode.clone(), s.reduce_motion, s.low_effects, s.profile.clone(), s.smartskip.auto_next, s.home_recs, s.seek_thumbs, s.credits_card)
+    let Ok((mode, rm, le, profile, an, hr, st, cc, uc)) = app_state.with(|s, _| {
+        (s.theme_mode.clone(), s.reduce_motion, s.low_effects, s.profile.clone(), s.smartskip.auto_next, s.home_recs, s.seek_thumbs, s.credits_card, s.update_check)
     }) else {
         return;
     };
@@ -8329,6 +8329,7 @@ fn apply_settings(ui: &MainWindow, app_state: &Arc<AppState>) {
     }
     sh.set_auto_next(an);
     sh.set_seek_thumbs(st);
+    sh.set_update_auto(uc);
     sh.set_credits_card(cc);
     sh.set_home_recs(hr);
     sh.set_version(env!("CARGO_PKG_VERSION").into());
@@ -9374,6 +9375,7 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
                 "low-effects" => s.low_effects = v,
                 "auto-next" => s.auto_next = v,
                 "seek-thumbs" => s.seek_thumbs = v,
+                "update-auto" => s.update_check = v,
                 "credits-card" => s.credits_card = v,
                 "home-recs" => s.home_recs = v,
                 _ => {}
@@ -9389,6 +9391,7 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
                 }
                 "auto-next" => sh.set_auto_next(v),
                 "seek-thumbs" => sh.set_seek_thumbs(v),
+                "update-auto" => sh.set_update_auto(v),
                 "credits-card" => {
                     sh.set_credits_card(v);
                     if !v {

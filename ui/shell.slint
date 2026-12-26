@@ -338,6 +338,11 @@ export global Shell {
     in-out property <string> sub-cache-size;
     in-out property <string> cache-size;
     in-out property <string> version;
+    // App update (bridge::settings); status and detail are PlayerState.update-*.
+    in-out property <bool> update-auto: true;
+    in-out property <bool> update-card;
+    in-out property <int> update-progress;
+    callback update-do(string);      // "check" | "install" | "restart" | "later" | "page"
 
     // Player (catalog playback)
     in-out property <bool> p-catalog;
@@ -1062,6 +1067,36 @@ component Action inherits Rectangle {
     touch := TouchArea { mouse-cursor: pointer; clicked => { root.activate(); } }
 }
 
+// The update's state in words, for the notice and the About tab alike.
+global UpdateText {
+    out property <bool> ready: PlayerState.update-status == 3 || PlayerState.update-status == 6;
+    out property <string> line: PlayerState.update-status == 1 ? "Denetleniyor…"
+        : PlayerState.update-status == 2 ? "En güncel sürümü kullanıyorsunuz."
+        : PlayerState.update-status == 3 ? "TurkoStream \{PlayerState.update-detail} hazır. Ayarlarınız ve izleme geçmişiniz korunur."
+        : PlayerState.update-status == 4 ? PlayerState.update-detail
+        : PlayerState.update-status == 5 ? "İndiriliyor · %\{Shell.update-progress}"
+        : PlayerState.update-status == 6 ? "Yeni sürüm indirildi. Kurmak için yeniden başlatın."
+        : "";
+}
+
+component UpdateButton inherits Btn {
+    property <bool> own: PlayerState.install-kind == "self";
+    property <string> act: PlayerState.update-status == 6 ? "restart"
+        : PlayerState.update-status == 3 ? (root.own ? "install" : "page")
+        : "check";
+    label: root.act == "restart" ? "Yeniden başlat" : root.act == "install" ? "Güncelle" : root.act == "page" ? "Sürüm sayfası"
+        : PlayerState.update-status == 4 ? "Yeniden dene" : "Güncellemeleri denetle";
+    kind: UpdateText.ready ? "accent" : "secondary";
+    busy: PlayerState.update-status == 1 || PlayerState.update-status == 5;
+    clicked => { Shell.update-do(root.act); }
+}
+
+component UpdateDot inherits Rectangle {
+    width: 8px; height: 8px; border-radius: 4px;
+    background: Ts.accent;
+    visible: UpdateText.ready;
+}
+
 component Destination inherits Action {
     in property <string> icon;
     in property <bool> compact;
@@ -1115,7 +1150,7 @@ component TopFloatingNav inherits Frost {
         search := Destination { compact: root.compact; label: "Ara"; icon: Ti.search; active: root.page == "search"; activate => { root.go("search"); } }
         library := Destination { compact: root.compact; label: "Kitaplık"; icon: Ti.library; active: root.page == "library"; activate => { root.go("library"); } }
         plugins := Destination { compact: root.compact; label: "Eklentiler"; icon: Ti.plugins; active: root.page == "plugins"; activate => { root.go("plugins"); } }
-        settings := Destination { compact: root.compact; label: "Ayarlar"; icon: Ti.settings; active: root.page == "settings"; activate => { root.go("settings"); } }
+        settings := Destination { compact: root.compact; label: "Ayarlar"; icon: Ti.settings; active: root.page == "settings"; activate => { root.go("settings"); } UpdateDot { x: parent.width - (root.compact ? 13px : 12px); y: 8px; width: 7px; height: 7px; } }
     }
 }
 
@@ -2847,6 +2882,7 @@ component SettingsTab {
     }
     TsIcon { x: 12px; y: 10px; d: root.icon; size: 20px; color: root.selected ? Ts.text : Ts.text-2; }
     Text { x: 44px; text: root.label; color: root.selected ? Ts.text : Ts.text-2; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+    @children
 }
 
 component SettingsPage inherits Rectangle {
@@ -2877,6 +2913,7 @@ component SettingsPage inherits Rectangle {
                 SettingsTab { icon: Ti.shield; label: "Gizlilik"; selected: Shell.settings-tab == 6; clicked => { Shell.settings-tab = 6; } }
                 SettingsTab { icon: Ti.film; label: "Metadata"; selected: Shell.settings-tab == 8; clicked => { Shell.settings-tab = 8; } }
                 SettingsTab { icon: Ti.next; label: "SmartSkip"; selected: Shell.settings-tab == 7; clicked => { Shell.settings-tab = 7; } }
+                SettingsTab { icon: Ti.info; label: "Hakkında"; selected: Shell.settings-tab == 9; clicked => { Shell.settings-tab = 9; } UpdateDot { x: parent.width - 18px; y: 16px; } }
                 }
             }
             Rectangle {
@@ -2912,7 +2949,6 @@ component SettingsPage inherits Rectangle {
                                     SettingRow { title: "Kaldığın yerden devam"; desc: "Yerel dosyalarda konumu hatırlar. Katalog içerikleri izleme geçmişinden devam eder."; Toggle { on: PlayerState.remember-position; toggled => { root.player-setting("remember-position"); } } }
         SettingRow { title: "Zaman çubuğu önizlemesi"; desc: "Yerel dosyalarda imleci çubuğun üzerinde tutunca önizleme gösterir. Ağ yayınlarında yalnızca süre görünür."; Toggle { on: Shell.seek-thumbs; toggled => { Shell.set-flag("seek-thumbs", !Shell.seek-thumbs); } } }
 
-                                    SettingRow { title: "Sürüm"; desc: "TurkoStream " + Shell.version; }
                                 }
                                 if Shell.settings-tab == 1: VerticalLayout {
                                     SettingRow {
@@ -2973,6 +3009,15 @@ component SettingsPage inherits Rectangle {
                                 if Shell.settings-tab == 6: VerticalLayout {
                                     SettingRow { title: "Telemetri yok"; desc: "TurkoStream kullanım verisi toplamaz ve hiçbir yere göndermez. Ağ istekleri yalnızca sizin eklediğiniz depolara, eklentilerin sağlayıcılarına, görsellere, OpenSubtitles aramasına ve izin verdiğiniz çeviri hizmetlerine gider."; }
                                     SettingRow { title: "İzleme geçmişini temizle"; desc: "İzlemeye devam et ve izlendi işaretleri silinir."; Btn { label: "Temizle"; kind: "danger"; clicked => { Shell.clear-history(); } } }
+                                }
+                                if Shell.settings-tab == 9: VerticalLayout {
+                                    SettingRow {
+                                        title: "TurkoStream " + Shell.version;
+                                        desc: PlayerState.update-status == 0 ? "Yeni sürüm olup olmadığını denetleyin." : UpdateText.line;
+                                        UpdateButton {}
+                                    }
+                                    SettingRow { title: "Güncellemeleri açılışta denetle"; desc: "Uygulama açılınca GitHub'daki sürüm bilgisi bir kez okunur. Yeni sürüm varsa bildirilir, siz onaylamadan indirilmez."; Toggle { on: Shell.update-auto; toggled => { Shell.set-flag("update-auto", !Shell.update-auto); } } }
+                                    SettingRow { title: "Sürüm notları"; desc: "Yenilikler ve kurulum dosyaları GitHub sayfasında."; Btn { label: "Aç"; clicked => { Shell.update-do("page"); } } }
                                 }
                                 if Shell.settings-tab == 8: VerticalLayout {
                                     spacing: 14px; padding-top: 20px; padding-bottom: 20px;
@@ -3349,6 +3394,38 @@ export component AppShell inherits Rectangle {
             interval: 12s;
             running: Shell.seek-offer != "";
             triggered => { Shell.seek-offer = ""; }
+        }
+
+        // New version: stays until answered; the About tab says the same itself.
+        update-motion := Presence { active: Shell.update-card && PlayerState.update-status >= 3 && !(Shell.page == "settings" && Shell.settings-tab == 9); }
+        if update-motion.mounted: Glass {
+            opacity: update-motion.progress;
+            width: min(380px, root.width - 56px);
+            height: up-col.preferred-height;
+            x: root.width - self.width - 28px;
+            y: root.height - self.height - 28px - (toast-motion.active || offer-motion.active ? 56px : 0px) + (1 - update-motion.progress) * 8px;
+            fill: Ts.glass-strong;
+            TouchArea {}
+            up-col := VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                Text {
+                    text: PlayerState.update-status == 4 ? "Güncellenemedi" : PlayerState.update-status == 5 ? "Güncelleniyor" : "Güncelleme var";
+                    color: Ts.text; font-size: 15px; font-weight: 700;
+                }
+                Text { text: UpdateText.line; color: Ts.text-2; font-size: 13px; wrap: word-wrap; }
+                if PlayerState.update-status == 5: Rectangle {
+                    height: 4px; border-radius: 2px; background: Ts.line;
+                    Rectangle { x: 0; width: parent.width * Shell.update-progress / 100; height: 100%; border-radius: 2px; background: Ts.accent; }
+                }
+                if PlayerState.update-status != 5: HorizontalLayout {
+                    spacing: 8px;
+                    UpdateButton {}
+                    Btn { label: "Yenilikler"; kind: "ghost"; clicked => { Shell.update-do("page"); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Btn { label: "Sonra"; kind: "ghost"; clicked => { Shell.update-do("later"); } }
+                }
+            }
         }
 
         // Extension settings: a scrim over everything but the toast.

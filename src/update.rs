@@ -68,7 +68,17 @@ pub async fn check() -> Result<Option<UpdateInfo>, String> {
         return Err(format!("Güncelleme sunucusu HTTP {} döndürdü", resp.status().as_u16()));
     }
     let json: serde_json::Value = resp.json().await.map_err(|e| format!("Güncelleme bilgisi okunamadı: {e}"))?;
-    parse_feed(&json, env!("CARGO_PKG_VERSION"))
+    parse_feed(&json, &running_version())
+}
+
+/// The version compared with the feed. Debug builds can pretend to be older, to
+/// exercise the update path against the real feed.
+fn running_version() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(v) = std::env::var("TURKOSTREAM_FAKE_VERSION") {
+        return v;
+    }
+    env!("CARGO_PKG_VERSION").to_owned()
 }
 
 /// Pick this platform's entry from the feed; `None` when it is not newer than
@@ -112,18 +122,23 @@ fn check_final_host(url: &reqwest::Url) -> Result<(), String> {
 
 /// Download the new binary, verify its SHA-256 digest against the feed, and
 /// swap it in for the running executable in place. The caller then relaunches
-/// and exits so the new image takes over. Async — drive it on a worker runtime.
-pub async fn download_and_apply(info: &UpdateInfo) -> Result<(), String> {
+/// and exits so the new image takes over. `progress` gets the whole percentage,
+/// once per change. Async — drive it on a worker runtime.
+pub async fn download_and_apply(info: &UpdateInfo, progress: impl Fn(u8)) -> Result<(), String> {
     check_url(&info.url)?;
     let resp = client()?
         .get(&info.url)
+        // The shared client gives a whole request 30 s; the installer is over
+        // 200 MB. `fetch_to` bounds each silent stretch instead.
+        .timeout(DOWNLOAD_LIMIT)
         .send().await.map_err(|e| format!("İndirme başarısız: {e}"))?
         .error_for_status().map_err(|e| format!("İndirme başarısız: {e}"))?;
     check_final_host(resp.url())?;
-    let bytes = resp.bytes().await.map_err(|e| format!("İndirme başarısız: {e}"))?;
-    verify_sha256(&bytes, &info.sha256)?;
     let staged = std::env::temp_dir().join(STAGED_NAME);
-    std::fs::write(&staged, &bytes).map_err(|e| format!("Güncelleme dosyası yazılamadı: {e}"))?;
+    if let Err(e) = fetch_to(resp, &staged, &info.sha256, progress).await {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
     #[cfg(windows)]
     {
         // The installer runs on relaunch(); remember which digest it must still have.
@@ -137,6 +152,47 @@ pub async fn download_and_apply(info: &UpdateInfo) -> Result<(), String> {
         let _ = std::fs::remove_file(&staged);
         swapped
     }
+}
+
+/// Longest a whole download may take, and longest it may stay silent.
+const DOWNLOAD_LIMIT: std::time::Duration = std::time::Duration::from_secs(3 * 3600);
+const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Stream the body to `path`, hashing on the way: the installer never sits in
+/// memory. An incomplete or altered file is an error; the caller removes it.
+async fn fetch_to(mut resp: reqwest::Response, path: &std::path::Path, sha256: &str, progress: impl Fn(u8)) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+    let write_err = |e: std::io::Error| format!("Güncelleme dosyası yazılamadı: {e}");
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = tokio::io::BufWriter::with_capacity(1 << 20, tokio::fs::File::create(path).await.map_err(write_err)?);
+    let (mut hash, mut got, mut shown) = (Sha256::new(), 0u64, 0u8);
+    loop {
+        let chunk = tokio::time::timeout(STALL_LIMIT, resp.chunk()).await
+            .map_err(|_| "İndirme durdu; bağlantıyı denetleyip yeniden deneyin".to_owned())?
+            .map_err(|e| format!("İndirme başarısız: {e}"))?;
+        let Some(chunk) = chunk else { break };
+        hash.update(&chunk);
+        file.write_all(&chunk).await.map_err(write_err)?;
+        got += chunk.len() as u64;
+        let pct = (got * 100).checked_div(total).unwrap_or(0).min(100) as u8;
+        if pct != shown {
+            shown = pct;
+            progress(pct);
+        }
+    }
+    file.flush().await.map_err(write_err)?;
+    matches_digest(hash, sha256)
+}
+
+/// Drop the installer an earlier update left behind. A recent file is left
+/// alone: another window may be downloading it, or Setup still running from it.
+pub fn clean_staged() {
+    let staged = std::env::temp_dir().join(STAGED_NAME);
+    let old = std::fs::metadata(&staged).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > DOWNLOAD_LIMIT);
+    if old { std::fs::remove_file(&staged).log_err("remove old update installer"); }
 }
 
 /// Digest of the staged Setup.exe, set once it has been downloaded and verified.
@@ -157,7 +213,7 @@ fn installer_args(install_dir: &std::path::Path) -> Vec<String> {
 }
 
 /// How this build is installed, as the token the About page switches on:
-/// `"self"`, `"flatpak"` or `"managed"`.
+/// `"self"`, `"flatpak"`, `"portable"` or `"managed"`.
 ///
 /// Offering an update that cannot be applied is worse than offering none: the
 /// user clicks, waits out a download, and is handed an error about their own
@@ -176,6 +232,13 @@ pub fn install_kind() -> &'static str {
         // the user runs `flatpak update`, or their software centre does it.
         if std::path::Path::new("/.flatpak-info").exists() {
             return "flatpak";
+        }
+        // The Windows update runs Setup over this directory. A copy Setup did
+        // not put there (a build folder, an unpacked archive) must not become
+        // an install behind the user's back.
+        #[cfg(windows)]
+        if !std::env::current_exe().is_ok_and(|exe| exe.with_file_name("unins000.exe").is_file()) {
+            return "portable";
         }
         // Everything else reduces to one question: can this process create a
         // file in the directory holding the binary? That is precisely what
@@ -214,11 +277,20 @@ fn describe_replace_error(e: &std::io::Error) -> String {
     format!("Uygulama dosyası değiştirilemedi: {e}")
 }
 
-/// Reject a download whose SHA-256 digest does not match the feed's.
-fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+/// Reject a file whose SHA-256 digest does not match the feed's.
+#[cfg(any(windows, test))]
+fn verify_file(path: &std::path::Path, expected_hex: &str) -> Result<(), String> {
     use sha2::{Digest, Sha256};
-    let got = Sha256::digest(bytes);
-    let got: String = got.iter().map(|b| format!("{b:02x}")).collect();
+    let mut hash = Sha256::new();
+    std::fs::File::open(path)
+        .and_then(|mut f| std::io::copy(&mut f, &mut hash))
+        .map_err(|e| format!("Güncelleme dosyası okunamadı: {e}"))?;
+    matches_digest(hash, expected_hex)
+}
+
+fn matches_digest(hash: sha2::Sha256, expected_hex: &str) -> Result<(), String> {
+    use sha2::Digest;
+    let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
     if got.eq_ignore_ascii_case(expected_hex) {
         Ok(())
     } else {
@@ -238,10 +310,10 @@ pub fn relaunch() {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         let staged = std::env::temp_dir().join(STAGED_NAME);
         let expected = STAGED_SHA256.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let intact = match (expected, std::fs::read(&staged)) {
-            (Some(want), Ok(bytes)) => verify_sha256(&bytes, &want).is_ok(),
-            _ => false,
-        };
+        let intact = expected.is_some_and(|want| verify_file(&staged, &want).is_ok());
+        // With a pretended version the real Setup must not touch this machine.
+        #[cfg(debug_assertions)]
+        let staged = std::env::var_os("TURKOSTREAM_FAKE_SETUP").map_or(staged, Into::into);
         if intact {
             if let Some(dir) = exe.parent() {
                 let mut cmd = std::process::Command::new(&staged);
@@ -336,9 +408,48 @@ mod tests {
 
     #[test]
     fn sha256_mismatch_is_rejected() {
+        let p = std::env::temp_dir().join(format!("ts-update-digest-{}", std::process::id()));
+        std::fs::write(&p, b"").unwrap();
         // SHA-256 of the empty input.
-        assert!(verify_sha256(b"", H).is_ok());
-        assert!(verify_sha256(b"x", H).is_err());
+        assert!(verify_file(&p, H).is_ok());
+        std::fs::write(&p, b"x").unwrap();
+        assert!(verify_file(&p, H).is_err());
+        std::fs::remove_file(&p).unwrap();
+        assert!(verify_file(&p, H).is_err());
+    }
+
+    /// The body is streamed to disk with rising progress, and a cut or altered
+    /// one is refused.
+    #[test]
+    fn download_streams_verifies_and_reports() {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Write};
+        let body: Vec<u8> = (0..300_000u32).map(|i| i as u8).collect();
+        let good: String = Sha256::digest(&body).iter().map(|b| format!("{b:02x}")).collect();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let sent = body.clone();
+        let server = std::thread::spawn(move || {
+            for part in [sent.len(), sent.len(), 1000] {
+                let (mut s, _) = l.accept().unwrap();
+                let _ = s.read(&mut [0u8; 2048]);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", sent.len());
+                let _ = s.write_all(&sent[..part]);
+            }
+        });
+        let p = std::env::temp_dir().join(format!("ts-update-fetch-{}", std::process::id()));
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let c = reqwest::Client::builder().no_proxy().build().unwrap();
+            let seen = std::cell::RefCell::new(Vec::new());
+            fetch_to(c.get(&url).send().await.unwrap(), &p, &good, |x| seen.borrow_mut().push(x)).await.unwrap();
+            assert_eq!(std::fs::read(&p).unwrap(), body);
+            assert_eq!(seen.borrow().last(), Some(&100));
+            assert!(seen.borrow().windows(2).all(|w| w[0] < w[1]));
+            assert!(fetch_to(c.get(&url).send().await.unwrap(), &p, H, |_| {}).await.is_err(), "wrong digest");
+            assert!(fetch_to(c.get(&url).send().await.unwrap(), &p, &good, |_| {}).await.is_err(), "cut body");
+        });
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

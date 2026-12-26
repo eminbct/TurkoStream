@@ -79,6 +79,9 @@ pub struct PlayerSettings {
     /// Hover preview on the seek bar (local files only).
     #[serde(default = "default_true")]
     pub seek_thumbs: bool,
+    /// Look for a new version once per launch.
+    #[serde(default = "default_true")]
+    pub update_check: bool,
     /// Next-episode card near the credits (chapter marks, else the last seconds).
     #[serde(default = "default_true")]
     pub credits_card: bool,
@@ -325,6 +328,7 @@ impl Default for PlayerSettings {
             tmdb_sealed: Vec::new(),
             auto_next: false,
             seek_thumbs: true,
+            update_check: true,
             credits_card: true,
             source_labels: Default::default(),
             source_audio_pref: Default::default(),

@@ -14,7 +14,7 @@ use crate::services;
 use crate::services::audio_fx::AudioFxService;
 use crate::services::video::VideoService;
 use crate::state::{AppState, MpvState};
-use crate::{MainWindow, ShortcutRow};
+use crate::{MainWindow, Shell, ShortcutRow};
 
 /// A UI language's name in its own language (matches the Settings list).
 fn ui_lang_name(code: &str) -> &'static str {
@@ -197,60 +197,103 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
     //   0 idle · 1 checking · 2 latest · 3 available · 4 failed
     //   5 installing · 6 installed (restart pending)
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
-    ui.on_check_updates({
+    ui.on_check_updates(on_ui(ui, |ui| check_updates(ui, true)));
+    ui.on_install_update(on_ui(ui, install_update));
+    ui.on_relaunch_app(on_ui(ui, relaunch_app));
+    let sh = ui.global::<Shell>();
+    sh.on_update_do({
         let ui_w = ui.as_weak();
-        move || {
+        move |what| {
             let Some(ui) = ui_w.upgrade() else { return };
-            ui.set_update_status(1); // checking
-            let w = ui.as_weak();
-            crate::bridge::runtime().spawn(async move {
-                let res = crate::update::check().await;
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(ui) = w.upgrade() else { return };
-                    match res {
-                        // Stash the verified UpdateInfo so "Install" can apply it.
-                        Ok(Some(info)) => {
-                            ui.set_update_detail(info.version.clone().into());
-                            PENDING_UPDATE.with(|p| *p.borrow_mut() = Some(info));
-                            ui.set_update_status(3);
-                        }
-                        Ok(None) => ui.set_update_status(2),
-                        Err(e) => { ui.set_update_detail(e.into()); ui.set_update_status(4); }
-                    }
-                });
-            });
+            match what.as_str() {
+                "check" => check_updates(&ui, true),
+                "install" => install_update(&ui),
+                "restart" => relaunch_app(&ui),
+                "later" => ui.global::<Shell>().set_update_card(false),
+                _ => crate::update::open_release_page(),
+            }
         }
     });
-    ui.on_install_update({
+    crate::bridge::runtime().spawn_blocking(crate::update::clean_staged);
+    // One quiet check per launch, once the first pages have had the network to
+    // themselves. No polling after that.
+    if app_state.with(|s, _| s.update_check).unwrap_or(true) {
         let ui_w = ui.as_weak();
-        move || {
-            let Some(ui) = ui_w.upgrade() else { return };
-            let Some(info) = PENDING_UPDATE.with(|p| p.borrow().clone()) else { return };
-            ui.set_update_status(5); // installing
-            let w = ui.as_weak();
-            crate::bridge::runtime().spawn(async move {
-                let res = crate::update::download_and_apply(&info).await;
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(ui) = w.upgrade() else { return };
-                    match res {
-                        Ok(()) => ui.set_update_status(6), // installed — restart to apply
-                        Err(e) => { ui.set_update_detail(e.into()); ui.set_update_status(4); }
-                    }
-                });
-            });
-        }
-    });
-    ui.on_relaunch_app({
-        let ui_w = ui.as_weak();
-        move || {
-            crate::update::relaunch();
-            // Same exit as the close button: the replacement is already starting,
-            // and the old window hanging about while this one dies looks like two
-            // copies of the app.
-            if let Some(ui) = ui_w.upgrade() { crate::bridge::window::close_app(&ui); }
-        }
-    });
+        slint::Timer::single_shot(std::time::Duration::from_secs(6), move || {
+            if let Some(ui) = ui_w.upgrade() { check_updates(&ui, false); }
+        });
+    }
     ui.on_open_release_page(crate::update::open_release_page);
+}
+
+fn on_ui(ui: &MainWindow, f: fn(&MainWindow)) -> impl Fn() + 'static {
+    let ui_w = ui.as_weak();
+    move || if let Some(ui) = ui_w.upgrade() { f(&ui) }
+}
+
+/// Ask the feed. A check nobody asked for reports only good news.
+fn check_updates(ui: &MainWindow, asked: bool) {
+    // Never over a check, a download or an update that is already there.
+    if matches!(ui.get_update_status(), 1 | 5 | 6) || (!asked && ui.get_update_status() != 0) { return; }
+    if asked { ui.set_update_status(1); } // checking
+    let w = ui.as_weak();
+    crate::bridge::runtime().spawn(async move {
+        let res = crate::update::check().await;
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = w.upgrade() else { return };
+            // The user went ahead meanwhile; theirs is the one to report.
+            if !asked && ui.get_update_status() != 0 { return; }
+            match res {
+                // Stash the verified UpdateInfo so "Install" can apply it.
+                Ok(Some(info)) => {
+                    ui.set_update_detail(info.version.trim_start_matches('v').into());
+                    PENDING_UPDATE.with(|p| *p.borrow_mut() = Some(info));
+                    ui.set_update_status(3);
+                    ui.global::<Shell>().set_update_card(true);
+                }
+                Ok(None) if asked => ui.set_update_status(2),
+                Ok(None) => {}
+                Err(e) if asked => { ui.set_update_detail(e.into()); ui.set_update_status(4); }
+                Err(e) => tracing::info!(error = %e, "update check"),
+            }
+        });
+    });
+}
+
+/// Download and verify, then restart into the new version — or, while something
+/// is playing, leave the restart to the user.
+fn install_update(ui: &MainWindow) {
+    if matches!(ui.get_update_status(), 1 | 5 | 6) { return; }
+    let Some(info) = PENDING_UPDATE.with(|p| p.borrow().clone()) else { return };
+    ui.global::<Shell>().set_update_progress(0);
+    ui.global::<Shell>().set_update_card(true);
+    ui.set_update_status(5); // installing
+    let w = ui.as_weak();
+    crate::bridge::runtime().spawn(async move {
+        let bar = w.clone();
+        let res = crate::update::download_and_apply(&info, move |pct| {
+            let _ = bar.upgrade_in_event_loop(move |ui| ui.global::<Shell>().set_update_progress(i32::from(pct)));
+        }).await;
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = w.upgrade() else { return };
+            match res {
+                Ok(()) => {
+                    ui.set_update_status(6); // installed — restart to apply
+                    if !ui.get_has_file() { relaunch_app(&ui); }
+                }
+                Err(e) => { ui.set_update_detail(e.into()); ui.set_update_status(4); }
+            }
+        });
+    });
+}
+
+fn relaunch_app(ui: &MainWindow) {
+    if ui.get_closing() { return; }
+    crate::update::relaunch();
+    // Same exit as the close button: the replacement is already starting,
+    // and the old window hanging about while this one dies looks like two
+    // copies of the app.
+    crate::bridge::window::close_app(ui);
 }
 
 thread_local! {
