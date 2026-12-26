@@ -712,6 +712,32 @@ fn fusion_live_slow_near_leaves_far_budget() {
     std::env::remove_var("TURKOSTREAM_TEST_LAVF_KBPS");
 }
 
+/// A slow line: the player fills its buffer for 13 s, then the source answers
+/// at 700 kbit/s. The wait is not the source's time (it was: every candidate
+/// then failed unread at 12 s, as with the short deadline here).
+#[test]
+#[ignore = "needs ffmpeg; generates media and runs a local HTTP server"]
+fn fusion_live_slow_line_probe() {
+    std::env::set_var("TURKOSTREAM_TEST_LAVF_KBPS", "700");
+    let cand = src("dub_multi.mkv", &[]);
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let run = |limit: u64| {
+        let (r, t) = (Reads::default(), Instant::now());
+        r.defer_while(Arc::new(move || t.elapsed() < Duration::from_secs(13)));
+        let out = rt.block_on(r.probe(&cand, t + Duration::from_secs(limit)));
+        println!("limit {limit} s: {:?} after {:?}", out.as_ref().map(|p| p.audio.len()), t.elapsed());
+        (out.is_ok(), r.paced(Duration::from_secs(12)))
+    };
+    let ((short, _), (long, paced)) = std::thread::scope(|s| {
+        let a = s.spawn(|| run(12));
+        let b = s.spawn(|| run(30));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    std::env::remove_var("TURKOSTREAM_TEST_LAVF_KBPS");
+    assert!(!short && long);
+    assert!(paced > Duration::from_secs(12), "{paced:?}");
+}
+
 /// Operation 05B: shared music, mono fallback without a second read, an
 /// unknown duration, disguised HLS segments and the deadline.
 #[test]

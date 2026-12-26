@@ -153,7 +153,7 @@ fn rife_vulkan_double_rate() {
         "-c:v","libx264","-preset","ultrafast",video.to_str().unwrap()]).unwrap();
     let script = dir.path().join("rife.vpy");
     let dll = crate::mpv::ffi::rife_path().expect("verified RIFE assets");
-    std::fs::write(&script, motion::rife_script(&dll, 24., Quality::Balanced)).unwrap();
+    std::fs::write(&script, motion::rife_script(&dll, 24., Quality::Balanced, None)).unwrap();
     let output = dir.path().join("frames");
     let logs = play_to_png(&video, &output, "auto-copy", &motion::svp_vf_string(script.to_str().unwrap())).unwrap();
     let mut frames: Vec<_> = std::fs::read_dir(output).unwrap().map(|f| f.unwrap().path()).collect();
@@ -427,7 +427,7 @@ fn open_svpflow_synthesizes_real_frames() {
 
     let rate60 = motion::SvpRate { num: 60, den: 1, abs: true };
     let vpy_path = tmp.path().join("open_svpflow_60.vpy");
-    std::fs::write(&vpy_path, motion::svp_script(Quality::Balanced, rate60)).expect("write vpy");
+    std::fs::write(&vpy_path, motion::svp_script(Quality::Balanced, rate60, None)).expect("write vpy");
     let svp_vf = motion::svp_vf_string(&vpy_path.to_string_lossy());
 
     let svp_dir = tmp.path().join("svp60");
@@ -539,7 +539,7 @@ fn open_svpflow_quality_hevc10_804p_60fps() {
 
     let rate60 = motion::SvpRate { num: 60, den: 1, abs: true };
     let vpy = tmp.path().join("quality_60.vpy");
-    let mut script = motion::svp_script(Quality::Quality, rate60);
+    let mut script = motion::svp_script(Quality::Quality, rate60, None);
     // Bisect aid: KMOTION_TEST_REPL="from=>to;from=>to" rewrites the script.
     if let Ok(spec) = std::env::var("KMOTION_TEST_REPL") {
         for pair in spec.split(';').filter(|p| !p.is_empty()) {
@@ -607,9 +607,9 @@ fn open_svpflow_av_sync_live() {
     let rife = env("KMOTION_AV_RIFE", "") == "1";
     let clock = env("KMOTION_AV_CLOCK", if rife { "audio" } else { "display-resample" });
     let mut script = if rife {
-        motion::rife_script(&crate::mpv::ffi::rife_path().expect("RIFE assets"), 24000. / 1001., Quality::Performance)
+        motion::rife_script(&crate::mpv::ffi::rife_path().expect("RIFE assets"), 24000. / 1001., Quality::Performance, None)
     } else {
-        motion::svp_script(Quality::Balanced, motion::SvpRate { num: 2, den: 1, abs: false })
+        motion::svp_script(Quality::Balanced, motion::SvpRate { num: 2, den: 1, abs: false }, None)
     };
     let mut pre = String::new();
     if !threads.is_empty() {

@@ -25,6 +25,9 @@ export global GlassState {
     in-out property <image> switch-tex;
     // Analytic spring outputs
     in-out property <float> slider-press: 0.0;
+    // All sliders share one spring and texture. Only the seek bar keeps its lens
+    // up while the spring settles, so it must know the last drag was its own.
+    in-out property <bool> slider-is-seek;
     in-out property <float> slider-val: 0.0;
     in-out property <float> tabs-pos: 0.0;
     in-out property <float> tabs-travel: 0.0;

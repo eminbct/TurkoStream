@@ -4,7 +4,7 @@ import { MenuItem, MenuSep, MenuSurface, VScroll } from "widgets.slint";
 import { Shell } from "shell.slint";
 import { PlayerState, RatioRow, Catalog } from "state.slint";
 
-// The right-click / hamburger context menu. Subtitles, audio and speed live
+// The right-click context menu, the only way to the settings during playback. Subtitles, audio and speed live
 // on the bottom bar only (no duplicates here). Reads/writes shared state through
 // PlayerState; the actions it triggers are declared as callbacks here and
 // forwarded to the window's handlers at the instantiation site.
@@ -13,6 +13,7 @@ export component ContextMenu inherits Rectangle {
 
     in property <float> pop;
     callback open-info();
+    callback open-settings();
     callback set-display-profile(string);
     callback seek-chapter(int);
     callback set-aspect(string);
@@ -55,6 +56,7 @@ export component ContextMenu inherits Rectangle {
                 opacity: 0.25 + 0.75 * section.progress;
                 padding-top: 8px;
                 MenuItem { icon: Ic.arrow-back; label: "Kataloğa dön"; key-hint: "Ctrl+K"; clicked => { PlayerState.ctx-show = false; Shell.player-back(); } }
+                MenuItem { icon: Ic.settings; label: @tr("Settings"); clicked => { PlayerState.ctx-show = false; root.open-settings(); } }
                 MenuSep {}
             }
         }
@@ -75,7 +77,6 @@ export component ContextMenu inherits Rectangle {
                     value-hint: PlayerState.sleep-remaining; arrow: PlayerState.sleep-remaining == "";
                     clicked => { PlayerState.ctx-page = "sleep"; }
                 }
-                MenuItem { icon: Ic.settings; label: @tr("Settings"); clicked => { PlayerState.active-panel = "settings"; PlayerState.ctx-show = false; } }
             }
             if PlayerState.ctx-page == "chapters": VerticalLayout {
                 opacity: 0.25 + 0.75 * section.progress;

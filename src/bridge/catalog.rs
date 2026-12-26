@@ -67,7 +67,13 @@ const PROVIDERS_WAIT: Duration = Duration::from_secs(8);
 /// this long: the rest join live instead of holding back the ready ones.
 const PROVIDERS_SETTLE: Duration = Duration::from_millis(1500);
 /// Fusion discovery: one provider's search (its plugin load is timed apart).
-const PER_PROVIDER: Duration = Duration::from_secs(45);
+const PER_PROVIDER: Duration = Duration::from_secs(70);
+/// A provider still working after this long gives its pipeline to the next
+/// one and goes on beside it: on a slow line nothing asked for is thrown away,
+/// and a dead site holds nobody up.
+const SLOW_PROVIDER: Duration = Duration::from_secs(12);
+/// … at most this many at once.
+const SLOW_PIPELINES: usize = 4;
 /// Fusion discovery: provider searches running at once (one per plugin).
 const DUB_PIPELINES: usize = 6;
 /// Fusion discovery: head start of the two best-ranked providers.
@@ -373,6 +379,11 @@ struct St {
     /// home is narrowed to right now (`""` = all chosen).
     home_sel: Option<Vec<String>>,
     home_only: String,
+    /// Providers left out of the search, every provider the filter last listed,
+    /// and the clock of the last search status (elapsed, last answer with results).
+    search_off: HashSet<String>,
+    search_known: Vec<String>,
+    search_clock: (Duration, Option<Duration>),
     continue_keys: Vec<i32>,
     continue_gen: u64,
     library_gen: u64,
@@ -3135,10 +3146,102 @@ fn load_featured(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, i: usize) {
     });
 }
 
+/// Per asked provider of the current search: does the filter still show it?
+fn shown_chips(ctx: &Ctx, sh: &Shell) -> Vec<bool> {
+    let st = ctx.st();
+    sh.get_chips().iter().map(|c| !st.search_off.contains(c.name.as_str())).collect()
+}
+
+/// Answers by provider in arrival order, without the hidden providers.
+fn shown_groups(results: &[(usize, i32)], shown: &[bool]) -> Vec<(usize, Vec<i32>)> {
+    let mut groups: Vec<(usize, Vec<i32>)> = Vec::new();
+    for &(pi, key) in results.iter().filter(|(pi, _)| shown.get(*pi) == Some(&true)) {
+        match groups.iter_mut().find(|g| g.0 == pi) {
+            Some(g) => g.1.push(key),
+            None => groups.push((pi, vec![key])),
+        }
+    }
+    groups
+}
+
+/// Redraw the answers already here after the filter changed, asking no one again.
+fn refilter_search(ctx: &Arc<Ctx>, ui: &MainWindow) {
+    let sh = ui.global::<Shell>();
+    let chips = sh.get_chips();
+    if chips.row_count() == 0 { return; }
+    push_results(ctx, ui);
+    let shown = shown_chips(ctx, &sh);
+    let groups = shown_groups(&ctx.st().results, &shown);
+    let repos = repo_map(ctx);
+    let rows: Vec<CardRow> = groups.into_iter().filter_map(|(pi, keys)| Some(CardRow {
+        title: chips.row_data(pi)?.name,
+        items: model_rc(&card_model(ctx, &keys, &repos)),
+        ..Default::default()
+    })).collect();
+    sh.set_groups(ModelRc::new(VecModel::from(rows)));
+    let (elapsed, last_hit) = ctx.st().search_clock;
+    show_search_status(ctx, ui, elapsed, last_hit);
+}
+
+/// The filter list: every provider matching its search box, ticked unless left
+/// out, with what it answered to the current search when it already did.
+fn refresh_search_picks(ctx: &Arc<Ctx>, w: &Weak<MainWindow>) {
+    let (ctx, w) = (ctx.clone(), w.clone());
+    runtime().spawn(async move {
+        let all = ctx.providers().await;
+        ui_do(&w, move |ui| {
+            let sh = ui.global::<Shell>();
+            let q = sh.get_search_pick_query().to_lowercase();
+            let answers: HashMap<String, ProviderChip> = sh.get_chips().iter().map(|c| (c.name.to_string(), c)).collect();
+            let mut st = ctx.st();
+            st.search_known = all.iter().map(|p| p.name.clone()).collect();
+            let list: Vec<PickItem> = all.iter().filter(|p| pick_matches(p, &q)).map(|p| PickItem {
+                key: p.name.clone().into(),
+                name: identity::provider_display(&p.name).into(),
+                sub: match answers.get(&p.name) {
+                    Some(c) if c.state == 1 => format!("{} sonuç", c.count),
+                    Some(c) if c.state == 2 => "yanıt vermedi".into(),
+                    _ if p.repo.is_empty() => p.plugin.clone(),
+                    _ => format!("{} · {}", p.plugin, p.repo),
+                }.into(),
+                selected: !st.search_off.contains(&p.name),
+                supported: true,
+            }).collect();
+            let count = all.iter().filter(|p| !st.search_off.contains(&p.name)).count();
+            drop(st);
+            sh.set_search_pick_count(count as i32);
+            sh.set_search_pick_total(all.len() as i32);
+            sh.set_search_picks(ModelRc::new(VecModel::from(list)));
+        });
+    });
+}
+
+fn change_search_off(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, app: &Arc<AppState>, edit: impl FnOnce(&mut HashSet<String>, &[String])) {
+    let Some(ui) = w.upgrade() else { return };
+    let mut off = {
+        let mut st = ctx.st();
+        let known = st.search_known.clone();
+        edit(&mut st.search_off, &known);
+        st.search_off.iter().cloned().collect::<Vec<_>>()
+    };
+    off.sort();
+    let _ = app.with(|s, _| s.search_off = off);
+    crate::bridge::persist::save_debounced(app);
+    refilter_search(ctx, &ui);
+    refresh_search_picks(ctx, w);
+}
+
+/// "Yalnızca": leave out everyone else; a second time brings everyone back.
+fn only_search_pick(off: &mut HashSet<String>, known: &[String], name: &str) {
+    let others: HashSet<String> = known.iter().filter(|n| *n != name).cloned().collect();
+    let was_only = !off.contains(name) && others.iter().all(|n| off.contains(n));
+    *off = if was_only { HashSet::new() } else { others };
+}
+
 fn push_results(ctx: &Arc<Ctx>, ui: &MainWindow) {
     let sh = ui.global::<Shell>();
-    let chip = sh.get_chip();
-    let keys: Vec<i32> = ctx.st().results.iter().filter(|(p, _)| chip < 0 || *p == chip as usize).map(|r| r.1).collect();
+    let shown = shown_chips(ctx, &sh);
+    let keys: Vec<i32> = ctx.st().results.iter().filter(|(p, _)| shown.get(*p) == Some(&true)).map(|r| r.1).collect();
     let model = card_model(ctx, &keys, &repo_map(ctx));
     sh.set_results(model_rc(&model));
     RESULTS.with(|slot| *slot.borrow_mut() = Some(model));
@@ -3198,13 +3301,26 @@ fn search_status(total: usize, pending: usize, failed: usize, elapsed: Duration,
 
 fn show_search_status(ctx: &Ctx, ui: &MainWindow, elapsed: Duration, last_hit: Option<Duration>) {
     let sh = ui.global::<Shell>();
-    let chips = sh.get_chips();
-    let total = ctx.st().results.len();
-    let pending = chips.row_count().saturating_sub(sh.get_answered() as usize);
-    let failed = chips.iter().filter(|c| c.state == 2).count();
-    if let Some(msg) = search_status(total, pending, failed, elapsed, last_hit) {
-        sh.set_search_state(2);
-        sh.set_search_msg(msg.into());
+    let shown = shown_chips(ctx, &sh);
+    let total = {
+        let mut st = ctx.st();
+        st.search_clock = (elapsed, last_hit);
+        st.results.iter().filter(|(pi, _)| shown.get(*pi) == Some(&true)).count()
+    };
+    if !shown.is_empty() && !shown.contains(&true) {
+        sh.set_search_state(4);
+        sh.set_search_msg(SharedString::new());
+        return;
+    }
+    let states: Vec<i32> = sh.get_chips().iter().zip(&shown).filter(|(_, s)| **s).map(|(c, _)| c.state).collect();
+    let count = |state| states.iter().filter(|s| **s == state).count();
+    match search_status(total, count(0), count(2), elapsed, last_hit) {
+        Some(msg) => {
+            sh.set_search_state(2);
+            sh.set_search_msg(msg.into());
+        }
+        // Only a changed filter gets here from a settled state.
+        None => sh.set_search_state(1),
     }
 }
 
@@ -3220,7 +3336,6 @@ fn search(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, q: String, live: bool, history: 
     push_results(ctx, &ui);
     sh.set_groups(ModelRc::new(VecModel::<CardRow>::default()));
     sh.set_chips(ModelRc::default());
-    sh.set_chip(-1);
     sh.set_answered(0);
     sh.set_search_state(if q.is_empty() { 0 } else { 1 });
     sh.set_search_msg(SharedString::new());
@@ -3231,7 +3346,12 @@ fn search(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, q: String, live: bool, history: 
         let ctx = owner;
         if live { tokio::time::sleep(Duration::from_millis(300)).await; }
         let started = tokio::time::Instant::now();
-        let provs = ctx.providers().await;
+        let mut provs = ctx.providers().await;
+        let installed = !provs.is_empty();
+        {
+            let st = ctx.st();
+            provs.retain(|p| !st.search_off.contains(&p.name));
+        }
         let names: Vec<_> = provs.iter().map(|p| p.name.clone()).collect();
         let repos: Arc<HashMap<String, String>> = Arc::new(
             provs.iter().filter(|p| !p.repo.is_empty()).map(|p| (p.name.clone(), p.repo.clone())).collect()
@@ -3243,7 +3363,7 @@ fn search(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, q: String, live: bool, history: 
             let sh = ui.global::<Shell>();
             if names.is_empty() {
                 st.search_busy = None;
-                sh.set_search_state(3);
+                sh.set_search_state(if installed { 4 } else { 3 });
                 return;
             }
             drop(st);
@@ -3299,9 +3419,9 @@ fn search(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, q: String, live: bool, history: 
                 if let Some(mut chip) = chips.row_data(pi) {
                     chip.count = keys.len() as i32;
                     chip.state = state;
-                    if !keys.is_empty() {
-                        let shown = sh.get_chip() < 0 || sh.get_chip() == pi as i32;
-                        let list = shown.then(|| RESULTS.with(|slot| slot.borrow().clone())).flatten();
+                    let hidden = owner.st().search_off.contains(chip.name.as_str());
+                    if !keys.is_empty() && !hidden {
+                        let list = RESULTS.with(|slot| slot.borrow().clone());
                         let items = shelf_and_list(|| card_model(&owner, &keys, &repos), list.as_ref());
                         let groups = sh.get_groups();
                         if let Some(rows) = groups.as_any().downcast_ref::<VecModel<CardRow>>() {
@@ -3336,6 +3456,21 @@ fn search_shelf_and_flat_list_both_receive_posters() {
     assert!(shelf.iter().all(|c| c.pstate == 2), "shelf posters");
     assert!(list.iter().all(|c| c.pstate == 2), "flat list posters");
     assert_eq!(slots.len(), 4);
+}
+
+#[cfg(test)]
+#[test]
+fn search_filter_hides_providers_and_only_toggles_back() {
+    let results = [(1, 10), (0, 20), (1, 11), (2, 30)];
+    assert_eq!(shown_groups(&results, &[true, true, false]), vec![(1, vec![10, 11]), (0, vec![20])]);
+    assert!(shown_groups(&results, &[false; 3]).is_empty());
+
+    let known: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+    let mut off = HashSet::from(["b".to_string()]);
+    only_search_pick(&mut off, &known, "b");
+    assert_eq!(off, HashSet::from(["a".to_string(), "c".to_string()]));
+    only_search_pick(&mut off, &known, "b");
+    assert!(off.is_empty());
 }
 
 #[cfg(test)]
@@ -3909,6 +4044,7 @@ fn open_detail(ctx: &Arc<Ctx>, ui: &MainWindow, key: i32, autoplay: bool) {
             }
             st.detail = det.clone();
         }
+        if det.eps.get(target).is_some() { warm_names(query_for(&det, target)); }
         let plot = s(&d, "plot");
         let (pname, pplugin, prepo) = (p.name.clone(), p.plugin.clone(), p.repo.clone());
         let lookup_season = series.then(|| det.eps[target].season);
@@ -5055,7 +5191,21 @@ pub(crate) async fn find_dubs(q: DubQuery, tx: tokio::sync::mpsc::Sender<DubLink
         });
         cell
     });
+    // The Turkish name is asked for now, not when the first provider misses,
+    // and once more while the search runs if no service could answer.
+    {
+        let (names, q, identity) = (localized.clone(), q.clone(), identity.clone());
+        jobs.spawn(async move {
+            for _ in 0..4 {
+                let found = names.metadata.get_or_try_init(|| local_titles(&q, identity.as_ref())).await;
+                tracing::info!(state = match found { Ok(Some(_)) => "found", Ok(None) => "none", Err(_) => "unavailable" }, ms = t0.elapsed().as_millis() as u64, "fusion: Turkish title");
+                if found.is_ok() { break; }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
     let permits = Arc::new(tokio::sync::Semaphore::new(DUB_PIPELINES));
+    let slow = Arc::new(tokio::sync::Semaphore::new(SLOW_PIPELINES));
     let mut plugins = HashMap::new();
     let mut started = 0usize;
     loop {
@@ -5097,8 +5247,9 @@ pub(crate) async fn find_dubs(q: DubQuery, tx: tokio::sync::mpsc::Sender<DubLink
         let gate = plugins.entry(p.path.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone();
         let localized = localized.clone();
         let (ctx, q, tx, work_key, identity) = (ctx.clone(), q.clone(), tx.clone(), work_key.clone(), identity.clone());
+        let slow = slow.clone();
         jobs.spawn(async move {
-            let _permit = permit;
+            let mut permit = Some(permit);
             if tx.is_closed() {
                 return;
             }
@@ -5120,7 +5271,17 @@ pub(crate) async fn find_dubs(q: DubQuery, tx: tokio::sync::mpsc::Sender<DubLink
                 return;
             }
             let t1 = std::time::Instant::now();
-            let res = tokio::time::timeout(PER_PROVIDER, dubs_of(&ctx, cid, &p, &q, &localized, identity.as_ref(), &work_key, Some(&tx))).await;
+            let search = tokio::time::timeout(PER_PROVIDER, dubs_of(&ctx, cid, &p, &q, &localized, identity.as_ref(), &work_key, Some(&tx)));
+            tokio::pin!(search);
+            let mut _slow = None;
+            let res = tokio::select! {
+                r = &mut search => r,
+                () = tokio::time::sleep(SLOW_PROVIDER) => {
+                    _slow = slow.try_acquire_owned().ok();
+                    if _slow.is_some() { permit.take(); }
+                    search.await
+                }
+            };
             let ms = t1.elapsed().as_millis() as u64;
             match res {
                 Ok((sent, hinted, timed_out, cache_hit)) => {
@@ -5183,6 +5344,8 @@ fn collect_dub_links(provider: &str, item_title: &str, links: &[Value]) -> Vec<D
 /// The Identity Resolver's imdb id, resolved once per `find_dubs` in the background.
 type Identity = Arc<tokio::sync::OnceCell<Option<String>>>;
 const IDENTITY_WAIT: Duration = Duration::from_secs(8);
+/// How long one provider waits for the Turkish name before it searches on without it.
+const TITLE_WAIT: Duration = Duration::from_secs(14);
 
 /// `q` with the resolved imdb id (waiting for the resolver, which bounds
 /// itself to `IDENTITY_WAIT` from the search start).
@@ -5197,6 +5360,27 @@ async fn with_identity(q: &DubQuery, identity: Option<&Identity>) -> DubQuery {
         }
     }
     q
+}
+
+/// The work's Turkish name: by title, year and the plugin's own ids first;
+/// the resolver's IMDb id only when that gave nothing.
+async fn local_titles(q: &DubQuery, identity: Option<&Identity>) -> Result<Option<metadata::dub::Titles>, metadata::dub::Unavailable> {
+    let (tmdb, imdb) = (q.ids.tmdb.as_deref(), q.ids.imdb.as_deref());
+    let first = metadata::dub::lookup(&q.title, q.year, q.series, tmdb, imdb).await;
+    if matches!(first, Ok(Some(_))) || tmdb.is_some() || imdb.is_some() { return first; }
+    match with_identity(q, identity).await.ids.imdb {
+        Some(id) => metadata::dub::lookup(&q.title, q.year, q.series, None, Some(&id)).await,
+        None => first,
+    }
+}
+
+/// Opening a title already asks for its IMDb id and Turkish name (two small
+/// answers, kept on disk): both are there when it is played.
+fn warm_names(q: DubQuery) {
+    runtime().spawn(async move {
+        let identity: Option<Identity> = (q.ids.imdb.is_none() && q.ids.tmdb.is_none()).then(Identity::default);
+        let _ = local_titles(&q, identity.as_ref()).await;
+    });
 }
 
 /// Shared only by providers searching the same work. A two-language card
@@ -5233,8 +5417,8 @@ async fn dubs_of(ctx: &Arc<Ctx>, cid: u64, p: &Prov, q: &DubQuery, localized: &D
     let call = |m: &'static str, v: Value| async move {
         let t = match m {
             "loadLinks" => Duration::from_secs(35),
-            "load" => Duration::from_secs(12),
-            _ => Duration::from_secs(10),
+            "load" => Duration::from_secs(18),
+            _ => Duration::from_secs(16),
         };
         let started = std::time::Instant::now();
         if m == "loadLinks" {
@@ -5334,32 +5518,10 @@ async fn dubs_of(ctx: &Arc<Ctx>, cid: u64, p: &Prov, q: &DubQuery, localized: &D
         }
     }
     let titles = async {
-        localized.metadata
-            .get_or_init(|| async {
-                let imdb = if q.ids.imdb.is_some() {
-                    q.ids.imdb.clone()
-                } else if let Some(cell) = identity {
-                    tokio::time::timeout(
-                        Duration::from_millis(2500),
-                        cell.get_or_init(|| async {
-                            tokio::time::timeout(
-                                IDENTITY_WAIT,
-                                crate::services::smartskip::online::resolve_title(&q.title, q.year, q.series),
-                            )
-                            .await
-                            .map_or(None, |r| r.0)
-                        }),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|o| o.clone())
-                } else {
-                    None
-                };
-                metadata::dub::lookup(&q.title, q.year, q.series, q.ids.tmdb.as_deref(), imdb.as_deref()).await
-            })
-            .await
-            .clone()
+        // Bounded for this provider only: the name itself is still asked for
+        // by the search, and a failure is not kept as "no Turkish name".
+        tokio::time::timeout(TITLE_WAIT, localized.metadata.get_or_try_init(|| local_titles(q, identity)))
+            .await.ok()?.ok()?.clone()
     };
     search_dubs(p, &base, identity, work_key, tx, call, titles, Some(localized)).await
 }
@@ -8216,6 +8378,7 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
     FAVS.with(|f| *f.borrow_mut() = ctx.db.get_watchlist().unwrap_or_default().into_iter().map(|x| x.media_id).collect());
     refresh_plugins_async(&ctx, &w);
     ctx.st().home_sel = app_state.with(|s, _| s.home_providers.clone()).unwrap_or(None);
+    ctx.st().search_off = app_state.with(|s, _| s.search_off.iter().cloned().collect()).unwrap_or_default();
     let sealed = app_state.with(|s, _| s.tmdb_sealed.clone()).unwrap_or_default();
     sh.set_tmdb_enabled(!sealed.is_empty());
     metadata::configure(sealed);
@@ -8477,13 +8640,51 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
         let (ctx, w) = (ctx.clone(), w.clone());
         move |q| search(&ctx, &w, q.to_string(), false, history.clone())
     });
-    sh.on_set_chip({
+    sh.on_refresh_search_picks({
         let (ctx, w) = (ctx.clone(), w.clone());
-        move |c| {
-            if let Some(ui) = w.upgrade() {
-                ui.global::<Shell>().set_chip(c);
-                push_results(&ctx, &ui);
+        move || refresh_search_picks(&ctx, &w)
+    });
+    sh.on_toggle_search_pick({
+        let (ctx, w, app) = (ctx.clone(), w.clone(), app_state.clone());
+        move |name| change_search_off(&ctx, &w, &app, |off, _| {
+            if !off.remove(name.as_str()) { off.insert(name.to_string()); }
+        })
+    });
+    sh.on_search_pick_only({
+        let (ctx, w, app) = (ctx.clone(), w.clone(), app_state.clone());
+        move |name| change_search_off(&ctx, &w, &app, |off, known| only_search_pick(off, known, &name))
+    });
+    sh.on_search_pick_all({
+        let (ctx, w, app) = (ctx.clone(), w.clone(), app_state.clone());
+        move |on| {
+            // With text in the filter's search box, only the rows it shows.
+            let Some(ui) = w.upgrade() else { return };
+            let sh = ui.global::<Shell>();
+            let listed: Option<Vec<String>> = (!sh.get_search_pick_query().is_empty())
+                .then(|| sh.get_search_picks().iter().map(|p| p.key.to_string()).collect());
+            change_search_off(&ctx, &w, &app, |off, known| match (on, listed) {
+                (true, None) => off.clear(),
+                (true, Some(l)) => l.iter().for_each(|n| { off.remove(n); }),
+                (false, l) => off.extend(l.unwrap_or_else(|| known.to_vec())),
+            });
+        }
+    });
+    // The filter closed. Hiding is already applied; only a provider this search
+    // has not asked yet needs it to run again.
+    sh.on_apply_search_picks({
+        let (ctx, w, history) = (ctx.clone(), w.clone(), history.clone());
+        move || {
+            let Some(ui) = w.upgrade() else { return };
+            let sh = ui.global::<Shell>();
+            let q = sh.get_query().to_string();
+            if q.trim().is_empty() || sh.get_search_state() == 0 { return; }
+            let asked: HashSet<String> = sh.get_chips().iter().map(|c| c.name.to_string()).collect();
+            {
+                let mut st = ctx.st();
+                if !st.search_known.iter().any(|n| !st.search_off.contains(n) && !asked.contains(n)) { return; }
+                st.search_busy = None;
             }
+            search(&ctx, &w, q, false, history.clone());
         }
     });
     bind_episode_reveal(ui);
@@ -9448,6 +9649,8 @@ fn demo(w: Weak<MainWindow>, mpv: Arc<MpvState>, spec: String) {
         }
         let q = parts[2].clone();
         run(Box::new(move |u| {
+            // The scripted title may live on a provider the user filtered out.
+            if let Some(ctx) = CTX.get() { ctx.st().search_off.clear(); }
             let sh = u.global::<Shell>();
             sh.set_page("search".into());
             sh.set_query(q.clone().into());
@@ -10600,7 +10803,7 @@ mod dub_discovery_tests {
             let (tx, _rx) = tokio::sync::mpsc::channel(2);
             let titles = async {
                 untranslated.then(|| metadata::dub::Titles {
-                    id: "123".into(), original: q.title.clone(), local: q.title.clone(), year: 2026,
+                    id: "123".into(), original: q.title.clone(), local: q.title.clone(), year: 2026, imdb: String::new(),
                 })
             };
             let result = search_dubs(&p, &q, None, "peer-empty", Some(&tx), call, titles, Some(&names)).await;
@@ -11033,7 +11236,8 @@ mod dub_discovery_tests {
         assert!(scan.provs_of(PathBuf::from("Gone.cs3"), None, true, false).is_empty());
         let all: Vec<_> = scan.provs(true, false).into_iter().map(|p| p.engine).collect();
         assert_eq!(all, ["Warm", "Cold"]);
-        assert_eq!((PER_PROVIDER, DUB_PIPELINES), (Duration::from_secs(45), 6));
+        assert_eq!((PER_PROVIDER, DUB_PIPELINES), (Duration::from_secs(70), 6));
+        assert!(SLOW_PROVIDER + Duration::from_secs(35) < PER_PROVIDER);
     }
 
     #[test]

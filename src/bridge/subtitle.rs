@@ -96,6 +96,7 @@ fn no_source_note(tracks: &[TrackInfo]) -> &'static str {
 
 mod flow;
 mod live;
+mod partial;
 use flow::{Policy, Target, Io};
 use services::tracks::TrackInfo;
 
@@ -116,14 +117,17 @@ fn is_translatable_track(t: &services::tracks::TrackInfo) -> bool {
         && (t.external || t.ff_index.is_some_and(|i| i >= 0))
 }
 
+/// Order among sources: English first, then without sound descriptions.
+fn source_rank(t: &services::tracks::TrackInfo) -> (bool, bool, i64) {
+    let en = util::same_language(&t.lang, "en") || util::same_language(&t.title, "en");
+    (!en, hearing(t), t.id)
+}
+
 fn pick_translate_source(tracks: &[services::tracks::TrackInfo]) -> Option<&services::tracks::TrackInfo> {
     tracks
         .iter()
         .filter(|t| is_translatable_track(t))
-        .min_by_key(|t| {
-            let en = util::same_language(&t.lang, "en") || util::same_language(&t.title, "en");
-            (t.external, !en, hearing(t), t.id)
-        })
+        .min_by_key(|t| (t.external, source_rank(t)))
 }
 
 fn pick_selected_or_translate_source(tracks: &[services::tracks::TrackInfo]) -> Option<&services::tracks::TrackInfo> {
@@ -342,6 +346,17 @@ thread_local! {
     static AUTO_JOB: RefCell<Option<tokio::task::AbortHandle>> = const { RefCell::new(None) };
 }
 
+/// The session (`SYNC_GEN`) whose timing check runs now; 0: none.
+static SYNCING: AtomicU64 = AtomicU64::new(0);
+
+fn syncing() -> bool {
+    SYNCING.load(Ordering::SeqCst) == SYNC_GEN.load(Ordering::SeqCst)
+}
+
+fn auto_running() -> bool {
+    AUTO_JOB.with_borrow(|job| job.as_ref().is_some_and(|j| !j.is_finished()))
+}
+
 fn stop_auto() {
     READ_WAIT.take();
     if let Some(job) = AUTO_JOB.take() { job.abort(); }
@@ -479,10 +494,14 @@ pub(super) fn tracks_changed(ui: &MainWindow, ms: &Arc<MpvState>, app: &Arc<AppS
 pub(super) fn on_time(ui: &MainWindow, ms: &Arc<MpvState>, app: &Arc<AppState>, t: f64) {
     if let Some(s) = AUTO_SESSION.get() {
         if s.epoch != crate::mpv::events::analysis_epoch() {
-            if s.translate_only && !s.settled && s.source.is_some() {
+            if syncing() {
+                // The timing of the whole file does not depend on the position:
+                // a seek (SmartSkip's own among them) must not end the check.
+                AUTO_SESSION.set(Some(Session { epoch: crate::mpv::events::analysis_epoch(), ..s }));
+            } else if s.translate_only && !s.settled && s.source.is_some() {
                 // An explicit translation follows the seek on the same source.
                 start(ui, ms, app, true, true, s.source);
-            } else if s.manual || s.settled && !s.resume.is_finite() {
+            } else if s.manual || s.settled && !s.resume.is_finite() && !auto_running() {
                 stop_auto();
                 next_coord_generation();
                 AUTO_SESSION.set(if s.manual { None } else { Some(Session { epoch:crate::mpv::events::analysis_epoch(), ..s }) });
@@ -572,9 +591,16 @@ fn start(ui: &MainWindow, ms: &Arc<MpvState>, app: &Arc<AppState>, manual: bool,
         let mut tracks = tracks;
         let native_embedded = native.is_some_and(|id| tracks.iter().any(|t| t.id == id && !t.external));
         if !manual && !native_embedded && super::catalog::waiting_for_subs() {
-            let _ = tokio::time::timeout(Duration::from_millis(2500), super::catalog::subs_ready()).await;
-            let Some(updated) = job.refresh_tracks().await else {return};
-            tracks = updated;
+            // A Turkish track that is already here is checked now; the ones
+            // still downloading are looked at if its timing is not proven.
+            for _ in 0..5 {
+                let ready = |t: &services::tracks::TrackInfo| policy.sync && flow::ready_tr(t);
+                if tracks.iter().any(ready) { break; }
+                let done = tokio::time::timeout(Duration::from_millis(500), super::catalog::subs_ready()).await.is_ok();
+                let Some(updated) = job.refresh_tracks().await else {return};
+                tracks = updated;
+                if done { break; }
+            }
         }
         if !job.current() { return; }
         let near = job.position();
@@ -874,16 +900,28 @@ async fn remote_embedded_cache_dump(
     let sub_ordinal = live::embedded_sub_ordinal(tracks, t, &[sid, sec_sid])?;
     // A track pinned as the sync reference has packets only from its pin on.
     let since = live::reference_pin_since(video_path, t.id);
+    // Slices begin where playback is (or the pin was): only a slice holding a
+    // cue that was on screen can have its clock checked.
+    let mut points = Vec::with_capacity(chosen.len() + 1);
+    points.extend(since.or_else(|| mpv.get::<f64>("time-pos").ok().map(|p| (p - 5.0).max(0.0))));
+    points.extend_from_slice(chosen);
     let cache_plan = || {
         mpv.get_property_string("demuxer-cache-state")
             .ok()
             .as_deref()
             .and_then(services::smartskip::stream::parse_cache_state)
-            .map(|cs| plan_cache_slices(&cs.ranges, chosen, since))
+            .map(|cs| plan_cache_slices(&cs.ranges, &points, since))
             .unwrap_or_default()
     };
     let mut slices = cache_plan();
     let cancel = coord_cancel_rx_shared();
+    // Cues seen on screen while waiting: they put the dumps on mpv's clock.
+    let mut shown: Vec<(String, f64)> = Vec::new();
+    let see = |shown: &mut Vec<(String, f64)>| {
+        if let Some(c) = live::shown_cue(mpv, t.id).filter(|c| shown.last() != Some(c)) {
+            shown.push(c);
+        }
+    };
     if since.is_some() {
         // Freshly pinned: the cache is still filling from the pin position.
         let deadline = std::time::Instant::now() + REFERENCE_FILL_WAIT;
@@ -891,6 +929,7 @@ async fn remote_embedded_cache_dump(
             if *cancel.borrow() || mpv.get_property_string("path").ok().as_deref() != Some(video_path) {
                 return None;
             }
+            see(&mut shown);
             tokio::time::sleep(Duration::from_millis(500)).await;
             slices = cache_plan();
         }
@@ -933,6 +972,24 @@ async fn remote_embedded_cache_dump(
         drop(dir);
         if let Some(mut doc) = doc.filter(|d| !d.cues.is_empty()) {
             doc.apply_affine(1.0, a);
+            // A dump starts at a keyframe or an earlier packet and its clock
+            // can be off by a part of a second, which would go straight into
+            // the correction. Compare it with the cue mpv shows.
+            let deadline = std::time::Instant::now() + CLOCK_CHECK_WAIT;
+            let clock = loop {
+                see(&mut shown);
+                let found = shown.iter().rev().find_map(|(text, at)| live::calibration_match(&doc, text, *at));
+                let playing = mpv.get::<f64>("time-pos").is_ok_and(|p| p >= a && p < b)
+                    && !mpv.get::<bool>("pause").unwrap_or(false);
+                if found.is_some() || !playing || *cancel.borrow() || std::time::Instant::now() >= deadline {
+                    break found;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            };
+            tracing::info!(from = a, seen = shown.len(), offset_ms = ?clock.map(|o| (o * 1000.0).round() as i64), "sub_sync: reference clock check");
+            if let Some(off) = clock.filter(|o| o.abs() >= 0.02) {
+                doc.apply_affine(1.0, off);
+            }
             used_starts.extend(windows);
             cues.extend(sub_sync::dialogue_spans(&doc));
             if used_starts.len() >= 3 && sub_sync::sampled_reference_usable(&cues, &used_starts) {
@@ -945,6 +1002,9 @@ async fn remote_embedded_cache_dump(
 
 /// How long a freshly pinned reference track may take to fill enough cache.
 const REFERENCE_FILL_WAIT: Duration = Duration::from_secs(20);
+
+/// How long a cache dump waits for a cue on screen to check its clock.
+const CLOCK_CHECK_WAIT: Duration = Duration::from_secs(8);
 
 fn slice_windows(slices: &[(f64, f64, Vec<f64>)]) -> usize {
     slices.iter().map(|s| s.2.len()).sum()
@@ -1036,7 +1096,7 @@ async fn remote_embedded_reference(
         };
         let mut cues = Vec::new();
         let mut used_starts = chosen.clone();
-        if http_allowed && gate() {
+        if http_allowed && !live::http_window_failed(video_path) && gate() {
             for &s in &chosen {
                 if !gate() {
                     break;
@@ -1057,9 +1117,15 @@ async fn remote_embedded_reference(
                 .await
                 .ok()
                 .flatten();
-                if let Some(doc) = doc {
-                    cues.extend(sub_sync::dialogue_spans(&doc));
-                }
+                let Some(doc) = doc else {
+                    // The other windows and tracks of this link would fail the
+                    // same way, seconds each; mpv's cache has the text.
+                    if gate() && !*coord_cancel_rx_shared().borrow() {
+                        live::note_http_window_failed(video_path);
+                    }
+                    break;
+                };
+                cues.extend(sub_sync::dialogue_spans(&doc));
             }
         }
         // Same density rule as `sync_to_sampled_reference` (>= 2 windows with
@@ -1138,10 +1204,25 @@ fn coord_cancel_rx_shared() -> tokio::sync::watch::Receiver<bool> {
 // Only the alternatives of a single request share extracted dialogue.
 #[derive(Default)]
 struct TextReferences {
+    /// The file's own subtitles, timed by its index; empty: it has none.
+    indexed: Option<Vec<services::mkv_cues::IndexedTrack>>,
     external: Option<Vec<(f64, f64)>>,
     embedded: Option<Vec<(f64, f64)>>,
     remote_embedded: Option<(Vec<f64>, SampledText)>,
     hls: Option<(Vec<f64>, SampledText)>,
+    /// The stream's HLS playlist as its address gives it; empty: unread.
+    playlist: Option<String>,
+    /// Reads the audio's bytes alone; inner `None`: not offered here.
+    audio: Option<Option<Arc<partial::AudioReader>>>,
+    /// Dialogue of the last subtitle proven in time (another language of the
+    /// same film): the best reference there is, and it costs no read.
+    verified: Option<Vec<(f64, f64)>>,
+    /// Ask `verified` alone, read nothing.
+    verified_only: bool,
+    /// Audio windows already read for an earlier candidate, of this stream.
+    heard: (Option<u32>, Vec<(f64, Vec<f32>)>),
+    /// Until when reads wait for the player's buffer (`AUTO_SYNC_WAIT`).
+    turn: Option<std::time::Instant>,
 }
 
 struct SampledText {
@@ -1149,7 +1230,77 @@ struct SampledText {
     cues: Vec<(f64, f64)>,
 }
 
-/// One alignment of `doc` to the playing file: remote external plugin subtitle,
+/// `cues` against the subtitle already proven in time, if that settles it.
+fn against_verified(cues: &[(f64, f64)], duration_s: f64, avoid: &[(f64, f64)], refs: &TextReferences) -> Option<sub_sync::SyncPlan> {
+    let reference = refs.verified.as_ref()?;
+    let plan = sub_sync::sync_to_reference(cues, reference, duration_s, avoid);
+    tracing::info!(reference_cues = reference.len(), verified = plan.verified(), summary = %plan.summary(), "sub_sync: verified subtitle reference");
+    plan.verified().then_some(plan)
+}
+
+const INDEX_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Embedded subtitle timing from the Matroska index of the playing file: two
+/// small reads, so neither the player's buffer nor its bandwidth matters.
+async fn indexed_references(mpv: &MpvPlayer, video_path: &str, stream_http: Option<&HttpCtx>, duration_s: f64) -> Vec<services::mkv_cues::IndexedTrack> {
+    let t = std::time::Instant::now();
+    let ctx = sync_source(video_path, stream_http, None).ctx;
+    let run = async {
+        if ctx.is_http() {
+            if video_path.to_ascii_lowercase().contains(".m3u8") || playback::refresh_cap(mpv) == crate::services::stream_caps::Seek::CacheOnly {
+                return Err("aralık okunamayan akış");
+            }
+            let headers: Vec<(String, String)> = ctx.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let (url, headers) = (&ctx.url, &headers);
+            services::mkv_cues::indexed_subtitles(|at, len| async move {
+                let mut got = subfiles::get_range(url, headers, at, len).await;
+                if got.is_err() {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    got = subfiles::get_range(url, headers, at, len).await;
+                }
+                got.map_err(|e| tracing::info!(error = %e, "sub_sync: index range not read")).ok()
+            }).await
+        } else if !video_path.contains("://") {
+            services::mkv_cues::indexed_subtitles(|at, len| async move {
+                use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                let mut f = tokio::fs::File::open(video_path).await.ok()?;
+                f.seek(std::io::SeekFrom::Start(at)).await.ok()?;
+                let mut out = Vec::new();
+                f.take(len as u64).read_to_end(&mut out).await.ok()?;
+                Some(out)
+            }).await
+        } else {
+            Err("desteklenmeyen kaynak")
+        }
+    };
+    let found = tokio::time::timeout(INDEX_TIMEOUT, run).await.unwrap_or(Err("zaman aşımı"));
+    let ms = t.elapsed().as_millis() as u64;
+    let mut tracks = match found {
+        Ok(tracks) => tracks,
+        Err(reason) => {
+            tracing::info!(reason, ms, "sub_sync: no subtitle index");
+            return Vec::new();
+        }
+    };
+    // mpv's clock starts at zero, the file's may not.
+    let origin = mpv.get::<f64>("demuxer-start-time").ok().filter(|t| t.is_finite()).unwrap_or(0.0);
+    for t in &mut tracks {
+        t.spans.iter_mut().for_each(|s| *s = (s.0 - origin, s.1 - origin));
+    }
+    tracks.retain(|t| index_covers(&t.spans, duration_s));
+    tracks.truncate(3);
+    tracing::info!(ms, origin, tracks = ?tracks.iter().map(|t| (t.codec.as_str(), t.spans.len())).collect::<Vec<_>>(), "sub_sync: subtitle index read");
+    tracks
+}
+
+/// Dialogue of the whole film: what does not fit it belongs to another cut.
+fn index_covers(spans: &[(f64, f64)], duration_s: f64) -> bool {
+    let (Some(first), Some(last)) = (spans.first(), spans.last()) else { return false };
+    spans.len() >= 100 && last.1 - first.0 >= duration_s * 0.5
+}
+
+/// One alignment of `doc` to the playing file: the file's own subtitle index,
+/// remote external plugin subtitle,
 /// local embedded reference, remote embedded sampled text, HLS WebVTT, then the
 /// reference audio stream. Returns the plan and its basis. `Err`: cancelled, or
 /// no safe reference.
@@ -1170,6 +1321,34 @@ async fn align_doc(
         return Ok((sub_sync::SyncPlan::unchanged(sub_sync::UnverifiedReason::NoReference, "Yeterli diyalog veya süre yok"), "altyazı"));
     }
     if !alive() { return Err("iptal edildi".into()); }
+    if let Some(plan) = against_verified(&cues, duration_s, &avoid, refs) {
+        return Ok((plan, "doğrulanmış altyazı"));
+    }
+    if refs.verified_only {
+        return Ok((sub_sync::SyncPlan::unchanged(sub_sync::UnverifiedReason::LowConfidence, "Doğrulanmış altyazıyla eşleşmedi"), "altyazı"));
+    }
+    if refs.indexed.is_none() {
+        refs.indexed = Some(indexed_references(mpv, video_path, stream_http, duration_s).await);
+        if !alive() { return Err("iptal edildi".into()); }
+    }
+    if let Some(tracks) = refs.indexed.as_ref().filter(|t| !t.is_empty()) {
+        let (tracks, avoid, t) = (tracks.clone(), avoid.clone(), std::time::Instant::now());
+        let plan = tokio::task::spawn_blocking(move || {
+            let mut plan = sub_sync::SyncPlan::unchanged(sub_sync::UnverifiedReason::LowConfidence, "Dosyanın altyazı dizinine uymuyor");
+            for track in &tracks {
+                let next = sub_sync::sync_to_reference(&cues, &track.spans, duration_s, &avoid);
+                if next.verified() {
+                    plan = next;
+                    break;
+                }
+            }
+            plan
+        }).await.map_err(|e| e.to_string())?;
+        tracing::info!(ms = t.elapsed().as_millis() as u64, verified = plan.verified(), summary = %plan.summary(), "sub_sync: subtitle index reference");
+        // A rejection is an answer too: the audio would only say it later.
+        return Ok((plan, "dosyanın altyazı dizini"));
+    }
+    let begun = std::time::Instant::now();
     if video_path.contains("://") && refs.external.is_none() {
         refs.external = external_reference(mpv, video_path, stream_http, duration_s).await;
     }
@@ -1185,6 +1364,7 @@ async fn align_doc(
     if !alive() {
         return Err("iptal edildi".into());
     }
+    tracing::info!(ms = begun.elapsed().as_millis() as u64, found = refs.external.is_some(), "sub_sync: external reference looked up");
     if refs.embedded.is_none() { refs.embedded = embedded_reference(mpv, video_path).await; }
     if let Some(reference) = &refs.embedded {
         let plan = sub_sync::sync_to_reference(&cues, reference, duration_s, &avoid);
@@ -1197,25 +1377,15 @@ async fn align_doc(
         return Err("iptal edildi".into());
     }
     let starts = sub_sync::reference_starts(duration_s, &avoid);
-    let t_rem = std::time::Instant::now();
-    if refs.remote_embedded.as_ref().is_none_or(|(plan, _)| *plan != starts) {
-        refs.remote_embedded = remote_embedded_reference(mpv, video_path, stream_http, &starts, gate)
-            .await
-            .map(|r| (starts.clone(), r));
-    }
-    if let Some((_, reference)) = &refs.remote_embedded {
-        let plan = sub_sync::sync_to_sampled_reference(&cues, &reference.cues, &reference.starts, duration_s);
-        tracing::info!(reference_cues = reference.cues.len(), ms = t_rem.elapsed().as_millis() as u64, verified = plan.verified(), summary = %plan.summary(), "sub_sync: remote embedded reference");
-        if plan.verified() {
-            return Ok((plan, "gömülü altyazı"));
-        }
-    }
-    if !alive() {
-        return Err("iptal edildi".into());
-    }
+    // One wait for the whole file: later candidates do not begin it again.
+    let turn = *refs.turn.get_or_insert_with(|| std::time::Instant::now() + AUTO_SYNC_WAIT);
     let t = std::time::Instant::now();
     if refs.hls.as_ref().is_none_or(|(plan, _)| *plan != starts) {
-        refs.hls = hls_reference(video_path, stream_http, duration_s, &starts, gate).await.map(|r| (starts, r));
+        // Small text files, so they need little of the player's buffer.
+        let text = || alive() && playback::may_read_text(mpv);
+        if video_path.to_ascii_lowercase().contains(".m3u8") { wait_turn(&text, alive, turn).await; }
+        if refs.playlist.is_none() && text() { refs.playlist = Some(hls_playlist(video_path, stream_http).await.unwrap_or_default()); }
+        refs.hls = hls_reference(refs.playlist.as_deref().unwrap_or_default(), video_path, stream_http, duration_s, &starts, &text).await.map(|r| (starts.clone(), r));
     }
     if let Some((_, reference)) = &refs.hls {
         let plan = sub_sync::sync_to_sampled_reference(&cues, &reference.cues, &reference.starts, duration_s);
@@ -1227,18 +1397,59 @@ async fn align_doc(
     if !alive() {
         return Err("iptal edildi".into());
     }
+    tracing::info!(ms = begun.elapsed().as_millis() as u64, found = refs.hls.is_some(), "sub_sync: stream text looked up");
+    let t_rem = std::time::Instant::now();
+    if refs.remote_embedded.as_ref().is_none_or(|(plan, _)| *plan != starts) {
+        if video_path.contains("://") && pick_reference_sub(&TracksService::get_all(mpv)).is_some() {
+            // Refused or late: mpv's own cache may still hold the text.
+            wait_turn(gate, alive, turn.min(std::time::Instant::now() + REMOTE_EMBEDDED_GATE_WAIT)).await;
+        }
+        refs.remote_embedded = remote_embedded_reference(mpv, video_path, stream_http, &starts, gate)
+            .await
+            .map(|r| (starts, r));
+    }
+    if let Some((_, reference)) = &refs.remote_embedded {
+        let plan = sub_sync::sync_to_sampled_reference(&cues, &reference.cues, &reference.starts, duration_s);
+        tracing::info!(reference_cues = reference.cues.len(), ms = t_rem.elapsed().as_millis() as u64, verified = plan.verified(), summary = %plan.summary(), "sub_sync: remote embedded reference");
+        if plan.verified() {
+            return Ok((plan, "gömülü altyazı"));
+        }
+    }
+    if !alive() {
+        return Err("iptal edildi".into());
+    }
     let stream = current_reference_audio(mpv).ok_or_else(|| "özgün ses izi belirsiz".to_string())?;
     let src = sync_source(video_path, stream_http, stream);
     let reads = fusion::sync::Reads::playing();
+    if refs.audio.is_none() && alive() {
+        let origin = mpv.get::<f64>("demuxer-start-time").ok().filter(|t| t.is_finite());
+        refs.audio = Some(match (refs.playlist.as_deref().filter(|p| !p.is_empty()), origin) {
+            (Some(playlist), Some(origin)) => partial::AudioReader::open(&src.ctx, playlist, duration_s, origin).await,
+            _ => None,
+        });
+    }
+    let partial = refs.audio.clone().flatten().filter(|_| stream.is_some());
+    // The audio alone is as small as text: it needs little of the buffer.
+    let gate = &|| if partial.as_ref().is_some_and(|p| p.usable()) { playback::may_read_text(mpv) } else { gate() };
     if src.ctx.is_http() && stream.is_some() {
-        let epoch = crate::mpv::events::analysis_epoch();
+        let epoch = crate::mpv::events::media_epoch();
         let generation = SYNC_GEN.load(Ordering::SeqCst);
         let dump = super::fusion::buffer_dump(mpv.clone(), video_path.to_owned(), stream, move ||
-            epoch == crate::mpv::events::analysis_epoch() && generation == SYNC_GEN.load(Ordering::SeqCst));
+            epoch == crate::mpv::events::media_epoch() && generation == SYNC_GEN.load(Ordering::SeqCst));
+        let dump = match &partial {
+            Some(p) => {
+                // Where it fails, a whole-stream read waits its usual turn.
+                let (reader, p, m) = (p.clone(), p.clone(), mpv.clone());
+                reads.defer_while(Arc::new(move || !p.usable() && !playback::may_read(&m, Helper::Fusion)));
+                reader.dump(dump)
+            }
+            None => dump,
+        };
         reads.use_cache(&src, dump, Arc::new(|| None));
     }
-    let near = mpv.get::<f64>("time-pos").ok().filter(|t| t.is_finite() && *t >= 0.0);
-    let cached_ranges = if src.ctx.is_http() {
+    if refs.heard.0 != stream { refs.heard = (stream, Vec::new()); }
+    // It starts with the episode, while the stream still fills its buffer.
+    let cached_now = || if src.ctx.is_http() {
         mpv.get_property_string("demuxer-cache-state")
             .ok()
             .and_then(|json| services::smartskip::stream::parse_cache_state(&json))
@@ -1247,7 +1458,19 @@ async fn align_doc(
     } else {
         Vec::new()
     };
-    let plan = sub_sync::sync_standalone_subtitle_with(doc, &src, &reads, duration_s, &avoid, gate, alive, read_reach(mpv), near, &cached_ranges).await;
+    // Without spare bandwidth the played part is all there is to listen to:
+    // keep enough of it for a window.
+    let _back = (src.ctx.is_http() && !gate()).then(|| playback::KeepPlayed::start(mpv));
+    if src.ctx.is_http() {
+        let enough = || gate() || cached_now().iter().any(|r| r.1 - r.0 > sub_sync::WIN_S + 5.0);
+        wait_turn(&enough, alive, turn).await;
+    }
+    if !alive() {
+        return Err("iptal edildi".into());
+    }
+    tracing::info!(ms = begun.elapsed().as_millis() as u64, admitted = gate(), "sub_sync: listening to the audio");
+    let near = mpv.get::<f64>("time-pos").ok().filter(|t| t.is_finite() && *t >= 0.0);
+    let plan = sub_sync::sync_standalone_subtitle_with(doc, &src, &reads, duration_s, &avoid, gate, alive, read_reach(mpv), near, &cached_now, &mut refs.heard.1).await;
     if !alive() || current_reference_audio(mpv) != Some(stream) {
         return Err("iptal edildi".into());
     }
@@ -1295,24 +1518,36 @@ fn hls_sample(timeline: &[services::subtitle_extract::HlsTimedSegment], starts: 
     (kept.len() >= 2).then(|| (picked.into_iter().collect(), kept))
 }
 
+fn stream_headers(video_path: &str, stream_http: Option<&HttpCtx>) -> Vec<(String, String)> {
+    stream_http
+        .filter(|h| h.url == video_path)
+        .map(|h| h.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default()
+}
+
+/// The playing HLS stream's own playlist (the player has fetched it already;
+/// small). `None`: not HLS, or no answer.
+async fn hls_playlist(video_path: &str, stream_http: Option<&HttpCtx>) -> Option<String> {
+    if !video_path.starts_with("http") || !video_path.to_ascii_lowercase().contains(".m3u8") { return None; }
+    let headers = stream_headers(video_path, stream_http);
+    let got = tokio::time::timeout(HLS_REF_TIMEOUT, subfiles::get_bytes(video_path, &headers, video_path)).await.ok()?.ok()?;
+    Some(String::from_utf8_lossy(&got).into_owned())
+}
+
 /// Dialogue spans of the playing HLS stream's own WebVTT rendition, sampled
-/// only in the windows at `starts`: the master playlist (already fetched by
-/// the player, fetched again here, small), the rendition's media playlist,
+/// only in the windows at `starts`: the `master` playlist, the rendition's
+/// media playlist,
 /// and at most `HLS_REF_MAX_SEGMENTS` small segments. `None` (go on to the
 /// audio): not HLS, no single subtitle group, a live or broken timeline, a
 /// playlist whose length is not the video's, an ambiguous time base, a
 /// cancel or any fetch failure.
-async fn hls_reference(video_path: &str, stream_http: Option<&HttpCtx>, duration_s: f64, starts: &[f64], gate: &(dyn Fn() -> bool + Send + Sync)) -> Option<SampledText> {
-    if starts.len() < 2 || !video_path.starts_with("http") || !video_path.to_ascii_lowercase().contains(".m3u8") || !gate() {
+async fn hls_reference(master: &str, video_path: &str, stream_http: Option<&HttpCtx>, duration_s: f64, starts: &[f64], gate: &(dyn Fn() -> bool + Send + Sync)) -> Option<SampledText> {
+    if starts.len() < 2 || master.is_empty() || !gate() {
         return None;
     }
-    let headers: Vec<(String, String)> = stream_http
-        .filter(|h| h.url == video_path)
-        .map(|h| h.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default();
+    let headers = stream_headers(video_path, stream_http);
     let run = async {
-        let master = String::from_utf8_lossy(&subfiles::get_bytes(video_path, &headers, video_path).await.ok()?).into_owned();
-        let rendition = services::subtitle_extract::pick_hls_sub_rendition(&master, video_path)?;
+        let rendition = services::subtitle_extract::pick_hls_sub_rendition(master, video_path)?;
         if !gate() { return None; }
         let media = String::from_utf8_lossy(&subfiles::get_bytes(&rendition, &headers, video_path).await.ok()?).into_owned();
         let timeline = services::subtitle_extract::parse_hls_sub_timeline(&media, &rendition)?;
@@ -1404,6 +1639,30 @@ enum AutoSync {
     Unverified(&'static str),
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn a_sync_waits_for_its_turn_and_no_longer() {
+    use std::time::Instant;
+    let t = Instant::now();
+    let far = t + Duration::from_secs(20);
+    assert!(wait_turn(&|| t.elapsed() >= Duration::from_millis(600), &|| true, far).await);
+    assert!(t.elapsed() < Duration::from_secs(2));
+    assert!(!wait_turn(&|| false, &|| false, far).await, "file left");
+    assert!(!wait_turn(&|| false, &|| true, Instant::now() + Duration::from_millis(300)).await);
+    assert!(wait_turn(&|| true, &|| true, t).await, "an open budget needs no time");
+}
+
+/// Until the read budget admits a read, `end`, or the file is left.
+async fn wait_turn(gate: &(dyn Fn() -> bool + Send + Sync), alive: &(dyn Fn() -> bool + Send + Sync), end: std::time::Instant) -> bool {
+    loop {
+        if gate() { return true; }
+        if !alive() || std::time::Instant::now() >= end { return false; }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+const REMOTE_EMBEDDED_GATE_WAIT: Duration = Duration::from_secs(8);
+
 /// How long automatic alignment waits for the read budget to admit it.
 const AUTO_SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -1421,16 +1680,20 @@ async fn run_auto_sync_file(
     let reference = current_reference_audio(&mpv);
     let hint = search_hint().unwrap_or_default();
     let meta = (!video_path.contains("://")).then(|| std::fs::metadata(video_path).ok()).flatten();
-    let version = super::sources::digest((episode_key(&hint), video_path, &hint.release,
-        stream_http.map(|ctx| &ctx.headers), duration_s.to_bits(), reference,
-        mpv.get::<i64>("file-size").ok(), mpv.get::<f64>("container-fps").ok().map(f64::to_bits),
+    // The same file under a new signed link is still the same file: its exact
+    // size and duration name it, the link only where the size is unknown.
+    let size = mpv.get::<i64>("file-size").ok().filter(|n| *n > 0);
+    let link = size.is_none_or(|_| !video_path.contains("://")).then_some((video_path, &hint.release, stream_http.map(|ctx| &ctx.headers)));
+    let version = super::sources::digest((episode_key(&hint), link, duration_s.to_bits(), reference,
+        size, mpv.get::<f64>("container-fps").ok().map(f64::to_bits),
         meta.and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()),
-        std::fs::metadata(sub_path).ok().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()), sub_path.to_string_lossy()));
+        std::fs::read(sub_path).map_err(|_| "Altyazı okunamadı")?, "sync-2"));
     let out = subfiles::cache_dir().join("auto_tr").join(format!("{version}.synced.{}", doc.format.ext()));
-    if out.is_file() && services::subtitle_extract::extract_doc_from_file(&out.to_string_lossy(), "", true).is_ok() {
+    if let Some(ready) = out.is_file().then(|| services::subtitle_extract::extract_doc_from_file(&out.to_string_lossy(), "", true).ok()).flatten() {
+        refs.verified = Some(sub_sync::dialogue_spans(&ready));
         return Ok(AutoSync::Synced(out));
     }
-    let epoch = crate::mpv::events::analysis_epoch();
+    let epoch = crate::mpv::events::media_epoch();
     // Use `Helper::Fusion` (enter 10 s / exit 6 s, immediate stop on `paused-for-cache`)
     // instead of `Helper::Verify` (enter 20 s / exit 14 s + strict `cache-speed >= 1.25 * rate`
     // check): HLS streams routinely report `cache-speed == 0` between segment fetches and hover
@@ -1438,35 +1701,9 @@ async fn run_auto_sync_file(
     // protected by Fusion's 10 s/6 s buffer floor, and `sub_sync::read_pcm_cache_first` adds
     // 1.5 s continuous-refusal hysteresis so a single 250 ms dip does not kill an in-flight ffmpeg.
     let admitted = sync_gate(mpv.clone(), video_path.to_string(), generation, Helper::Fusion);
-    let gate = || epoch == crate::mpv::events::analysis_epoch() && admitted();
-    let alive = || epoch == crate::mpv::events::analysis_epoch() && SYNC_GEN.load(Ordering::SeqCst) == generation && mpv.get_property_string("path").unwrap_or_default() == video_path;
-    // It starts with the episode, while the stream still fills its buffer and
-    // the read budget admits no helper: wait (bounded) for its turn instead
-    // of giving up on the first refusal.
+    let gate = || epoch == crate::mpv::events::media_epoch() && admitted();
+    let alive = || epoch == crate::mpv::events::media_epoch() && SYNC_GEN.load(Ordering::SeqCst) == generation && mpv.get_property_string("path").unwrap_or_default() == video_path;
     let waited = std::time::Instant::now();
-    let needs_playlist = refs.hls.is_none() && video_path.to_ascii_lowercase().contains(".m3u8");
-    let needs_remote_embedded = !needs_playlist
-        && refs.remote_embedded.is_none()
-        && video_path.contains("://");
-    const REMOTE_EMBEDDED_GATE_WAIT: Duration = Duration::from_secs(8);
-    while needs_playlist && !gate() {
-        if !alive() {
-            return Err("iptal edildi".into());
-        }
-        if waited.elapsed() >= AUTO_SYNC_WAIT {
-            return Err("okuma bütçesi açılmadı".into());
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    while needs_remote_embedded && !gate() {
-        if !alive() {
-            return Err("iptal edildi".into());
-        }
-        if waited.elapsed() >= REMOTE_EMBEDDED_GATE_WAIT {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
     let (plan, basis) = align_doc(&doc, &mpv, video_path, stream_http, duration_s, &gate, &alive, refs).await?;
     let summary = format!("{} · {basis}", plan.summary());
     if !alive() || current_reference_audio(&mpv) != reference { return Err("iptal edildi".into()); }
@@ -1474,10 +1711,12 @@ async fn run_auto_sync_file(
         if let Some(parent) = out.parent() { std::fs::create_dir_all(parent).map_err(|_| "Önbellek açılamadı")?; }
         doc.write_atomic(&out)?;
         tracing::info!(summary = %summary, waited_ms = waited.elapsed().as_millis() as u64, "sub_sync: applied automatic alignment");
+        refs.verified = Some(sub_sync::dialogue_spans(&doc));
         return Ok(AutoSync::Synced(out));
     }
     tracing::info!(summary = %summary, verified = plan.verified(), "sub_sync: automatic alignment unchanged");
     Ok(if plan.verified() {
+        refs.verified = Some(sub_sync::dialogue_spans(&doc));
         AutoSync::InSync
     } else {
         AutoSync::Unverified(plan.unverified_reason().map_or(SYNC_NOTE_LOW_CONF, sync_reason_note))
@@ -1521,14 +1760,14 @@ pub(crate) fn sync_active_subtitle(ui: &MainWindow, mpv_state: &Arc<MpvState>, a
     let (w, mpv_s, app_s) = (ui.as_weak(), mpv_state.clone(), app_state.clone());
     // A new manual run supersedes any running one.
     let generation = user_edit();
-    let epoch = crate::mpv::events::analysis_epoch();
+    let epoch = crate::mpv::events::media_epoch();
     ui.set_toast("Altyazı sesle senkronize ediliyor…".into());
 
     spawn_file_task(async move {
         let t = std::time::Instant::now();
         let admitted = sync_gate(mpv.clone(), video_path.clone(), generation, Helper::Fusion);
-        let gate = || epoch == crate::mpv::events::analysis_epoch() && admitted();
-        let alive = || epoch == crate::mpv::events::analysis_epoch() && SYNC_GEN.load(Ordering::SeqCst) == generation && mpv.get_property_string("path").unwrap_or_default() == video_path;
+        let gate = || epoch == crate::mpv::events::media_epoch() && admitted();
+        let alive = || epoch == crate::mpv::events::media_epoch() && SYNC_GEN.load(Ordering::SeqCst) == generation && mpv.get_property_string("path").unwrap_or_default() == video_path;
         let res = match services::subtitle_extract::extract_doc_from_file(&sub_file.to_string_lossy(), "", true) {
             Ok(doc) => match align_doc(&doc, &mpv, &video_path, hint.stream_http.as_ref(), dur, &gate, &alive, &mut TextReferences::default()).await {
                 Err(e) if e == "iptal edildi" => return,
@@ -1540,7 +1779,7 @@ pub(crate) fn sync_active_subtitle(ui: &MainWindow, mpv_state: &Arc<MpvState>, a
         tracing::info!(ms = t.elapsed().as_millis() as u64, success = res.is_ok(), "sub_sync: manual result");
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = w.upgrade() else { return };
-            if epoch != crate::mpv::events::analysis_epoch() || SYNC_GEN.load(Ordering::SeqCst) != generation {
+            if epoch != crate::mpv::events::media_epoch() || SYNC_GEN.load(Ordering::SeqCst) != generation {
                 return;
             }
             let Ok(m) = mpv_s.get() else { return };
@@ -1920,9 +2159,11 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
                     let fresh = live::Owner::new(ui, &mpv_c, &app_c, o.m.clone(), edit);
                     let _ = tx.send((reset, fresh));
                 });
-                let Ok((delay_reset, owner)) = rx.await else { return };
+                let Ok((delay_reset, mut owner)) = rx.await else { return };
                 if !auto_sync || dur < 90.0 { return; }
+                owner.whole_file(true);
                 let result = run_auto_sync_file(&path, m, &vp, hint.stream_http.as_ref(), dur, edit, &mut TextReferences::default()).await;
+                owner.whole_file(false);
                 let base_note = match result {
                     Ok(AutoSync::Synced(out)) if owner.clone().activate(Target::Replace(path,out.clone()),title,lang).await => "Eşitlenmiş iz seçildi.",
                     Ok(AutoSync::Synced(_)) => "Eşitlenmiş iz seçilemedi.",

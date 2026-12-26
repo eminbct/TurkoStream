@@ -98,6 +98,7 @@ export component HSlider {
         mouse-cursor: pointer;
         clicked => { root.emit(); }
         changed pressed => {
+            if self.pressed { GlassState.slider-is-seek = false; }
             if (GlassState.gl-ready && !Ts.low-effects) {
                 GlassState.slider-input(clamp(root.p, 0.0, 1.0), self.pressed, self.width / 1px);
             }

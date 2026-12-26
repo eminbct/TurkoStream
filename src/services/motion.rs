@@ -71,11 +71,12 @@ impl Mode {
 /// Open-SVPFlow search depth. Ordered heaviest first: stepping down is `lighter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Quality {
-    /// `pel:2, w:16, refine, fast:0`: finest motion vectors up to 1080p.
+    /// Full-resolution refined search up to 1080 lines, half-resolution above.
     Quality,
-    /// `pel:2, w:32, fast:1`: balanced motion search for mid/high resolutions.
+    /// Half-resolution vectors up to 1440 lines, the lightest search above.
     Balanced,
-    /// `pel:1, w:32, fast:2`: lightest search (also enforced above 1080p by the 4K guard).
+    /// The lightest search; above 1080p the picture is also interpolated one
+    /// size smaller (`fit`).
     Performance,
 }
 
@@ -113,12 +114,9 @@ impl Quality {
         }
     }
 
-    /// What "auto" starts from. Up to 1080p `Quality` (`pel:2, w:16, refine`),
-    /// above 1080p `Balanced` (and the 4K script guard caps >1080p to
-    /// `Performance` parameters).
-    pub const fn for_height(h: u32) -> Self {
-        if h <= 1080 { Self::Quality } else { Self::Balanced }
-    }
+    /// What "auto" starts from. Half-resolution vectors cost about a quarter
+    /// of `Quality` for 0.1-0.4 dB, so every GPU starts here.
+    pub const AUTO: Self = Self::Balanced;
 }
 
 // ---------------------------------------------------------------------------
@@ -135,6 +133,9 @@ pub struct Source {
     pub display_fps: f64,
     pub w: u32,
     pub h: u32,
+    /// Pixels of the monitor showing the video, 0 when unknown.
+    pub screen_w: u32,
+    pub screen_h: u32,
     /// `hwdec-current`: "d3d11va", "d3d11va-copy", "no", "" …
     pub hwdec: String,
     /// The decoded surface format: `hw-pixelformat` for hardware frames,
@@ -161,6 +162,47 @@ impl Source {
     pub fn known(&self) -> bool {
         self.fps > 0.0 && self.h > 0
     }
+}
+
+/// Size Motion works at when it is smaller than the source.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fit {
+    pub w: u32,
+    pub h: u32,
+    /// `d3d11vpp=scale` that yields exactly `w`x`h`.
+    pub scale: f32,
+}
+
+/// Pixels the screen cannot show only cost copies: every frame goes to system
+/// memory and twice as many come back. Interpolate at the size that fits the
+/// monitor. SVPFlow's `Performance` goes one size below that above 1080p, so
+/// the governor has a really lighter step left on a 4K screen.
+pub fn fit(src: &Source, q: Quality, rife: bool) -> Option<Fit> {
+    if src.w == 0 || src.h == 0 || crate::services::video::ab("svp.scale") == Some("off") {
+        return None;
+    }
+    let inside = |bw: u32, bh: u32| (f64::from(bw) / f64::from(src.w)).min(f64::from(bh) / f64::from(src.h)).min(1.0);
+    let mut f = if src.screen_w > 0 && src.screen_h > 0 { inside(src.screen_w.max(1280), src.screen_h.max(720)) } else { 1.0 };
+    if q == Quality::Performance && !rife {
+        let lines = [(2560, 1440), (1920, 1080)].map(|(w, h)| inside(w, h));
+        // `inside` ignores rounding: a 1% margin keeps an exact fit in place.
+        f = lines.into_iter().find(|l| *l < f * 0.99).unwrap_or(f);
+    }
+    // A few percent fewer pixels do not pay for another resampling.
+    if f > 0.9 {
+        return None;
+    }
+    let size = |scale: f32| {
+        // Exactly what vf_d3d11vpp computes: truncate, then round up to even.
+        let even = |v: u32| ((scale * v as f32) as u32).next_multiple_of(2);
+        Fit { w: even(src.w), h: even(src.h), scale }
+    };
+    let w = (f64::from(src.w) * f).round() as u32 / 4 * 4;
+    let near = |k: u32| size((w.saturating_sub(4 * k) as f32 + 0.25) / src.w as f32);
+    // mpv rounds the crop separately; it must not reach past the picture.
+    let legal = |s: &Fit| (s.scale * src.w as f32).round() as u32 <= s.w && (s.scale * src.h as f32).round() as u32 <= s.h;
+    // Half-resolution vectors need both sides divisible by four.
+    (0..12).map(near).find(|s| legal(s) && s.w % 4 == 0 && s.h % 4 == 0).or_else(|| (0..12).map(near).find(legal))
 }
 
 /// What this machine offers, probed once.
@@ -299,9 +341,10 @@ pub fn svp_target_rate(mode: Mode, src: &Source) -> Result<SvpRate, String> {
 }
 
 /// Keep original frames bit-exact. Bound only neural inference resolution.
-pub fn rife_script(path: &str, fps: f64, q: Quality) -> String {
+pub fn rife_script(path: &str, fps: f64, q: Quality, shrink: Option<Fit>) -> String {
     let width = match q { Quality::Quality => 1920, Quality::Balanced => 1280, Quality::Performance => 960 };
     let path = serde_json::to_string(path).expect("path");
+    let shrink = shrink_line(shrink);
     format!(r#"import vapoursynth as vs
 from fractions import Fraction
 core = vs.core
@@ -320,7 +363,8 @@ def _dur(n, f):
     if num <= 0 or den <= 0 or num * 1000000 == nominal_us * den:
         return nominal
     return original
-src = core.std.ModifyFrame(clip, [video_in, clip], _dur)
+clip = core.std.ModifyFrame(clip, [video_in, clip], _dur)
+{shrink}src = clip
 # Detect hard cuts on downscaled luma before converting the network input.
 y = core.std.ShufflePlanes(clip, 0, vs.GRAY).resize.Bilinear(width=160, height=90, format=vs.GRAY8)
 diff = core.std.PlaneStats(y, y[1:] + y[-1])
@@ -343,34 +387,32 @@ out.set_output()
 "#)
 }
 
-pub fn svp_script(q: Quality, rate: SvpRate) -> String {
-    let guard_4k = crate::services::video::ab("svp.4k") != Some("off");
-    svp_script_inner(q, rate, guard_4k)
+/// Script-side fallback for `Fit` when the decoder's frames are not on the GPU.
+fn shrink_line(shrink: Option<Fit>) -> String {
+    shrink.map_or_else(String::new, |f| {
+        format!("if clip.width > {0}: clip = clip.resize.Bicubic(width={0}, height={1})\n", f.w, f.h)
+    })
 }
 
 #[allow(clippy::literal_string_with_formatting_args)]
-fn svp_script_inner(q: Quality, rate: SvpRate, guard_4k: bool) -> String {
-    let (sup_opts, ana_opts, fast_tail, mask) = match q {
-        Quality::Quality => (
-            "{pel:2,gpu:1,fast:0}",
-            "{block:{w:16,overlap:2},main:{search:{coarse:{distance:-8,trymany:true,bad:{sad:2000}}}},refine:[{thsad:250,search:{distance:-1,satd:true}}],fast:0}",
-            ",fast:0",
-            // `peel` in the mask crashes vf_vapoursynth (0xC0000005) on 10-bit HEVC
-            // 1920x804 (bisected live; every other Quality parameter is stable).
-            "still:true",
-        ),
-        Quality::Balanced => (
-            "{pel:2,gpu:1,fast:1}",
-            "{block:{w:32,overlap:2},main:{search:{coarse:{distance:-8,trymany:true,bad:{sad:2000}}}},fast:1}",
-            ",fast:1",
-            "still:true",
-        ),
-        Quality::Performance => (
-            "{pel:1,gpu:1,fast:2}",
-            "{block:{w:32,overlap:1},main:{search:{coarse:{distance:-8,trymany:true,bad:{sad:2000}}}},fast:2}",
-            ",fast:2",
-            "still:true",
-        ),
+pub fn svp_script(q: Quality, rate: SvpRate, shrink: Option<Fit>) -> String {
+    // (Super, Analyse, SmoothFps tail, half-resolution vectors).
+    // `peel` in the mask crashes vf_vapoursynth (0xC0000005) on 10-bit HEVC
+    // 1920x804 (bisected live; every other parameter is stable).
+    // The half path must keep `pel:2`: with `pel:1` it falls back to the CPU.
+    const SETUP: &str = "\
+_se = 'search:{coarse:{distance:-8,trymany:true,bad:{sad:2000}}}'\n\
+_fine = ('{pel:2,gpu:1,fast:0}', '{block:{w:16,overlap:2},main:{' + _se + '},refine:[{thsad:250,search:{distance:-1,satd:true}}],fast:0}', ',fast:0', False)\n\
+_half = ('{pel:2,gpu:1,lean:true,fast:true}', '{gpu:1,exact:false,block:{w:16,overlap:2},main:{' + _se + '},fast:true}', ',fast:true', True)\n\
+_wide = ('{pel:2,gpu:1,fast:1}', '{block:{w:32,overlap:2},main:{' + _se + '},fast:1}', ',fast:1', False)\n\
+_light = ('{pel:1,gpu:1,fast:2}', '{block:{w:32,overlap:1},main:{' + _se + '},fast:2}', ',fast:2', False)\n\
+_h = clip.height\n\
+if clip.width % 4 or _h % 4: _half = _wide if _h <= 1080 else _light\n";
+    // Below 576 lines the refined search is already cheap and half is too coarse.
+    let pick = match q {
+        Quality::Quality => "_fine if _h <= 1080 else _half",
+        Quality::Balanced => "_fine if _h <= 576 else _half if _h <= 1440 else _light",
+        Quality::Performance => "_light",
     };
     let ab = crate::services::video::ab;
     let mut core_opts = String::new();
@@ -381,23 +423,7 @@ fn svp_script_inner(q: Quality, rate: SvpRate, guard_4k: bool) -> String {
         core_opts.push_str(&format!("core.max_cache_size = {c}\n"));
     }
     let rate_expr = rate.json_expr();
-    let svp_block = if guard_4k {
-        const PERF_SUP: &str = "{pel:1,gpu:1,fast:2}";
-        const PERF_ANA: &str = "{block:{w:32,overlap:1},main:{search:{coarse:{distance:-8,trymany:true,bad:{sad:2000}}}},fast:2}";
-        const PERF_FAST: &str = ",fast:2";
-        format!(
-            "_sup, _ana, _fast = (\"{PERF_SUP}\", \"{PERF_ANA}\", \"{PERF_FAST}\") if clip.height > 1080 else (\"{sup_opts}\", \"{ana_opts}\", \"{fast_tail}\")\n\
-             sup = core.svp1.Super(super_clip, _sup)\n\
-             vec = core.svp1.Analyse(sup[\"clip\"], sup[\"data\"], super_clip, _ana)\n\
-             out = core.svp2.SmoothFps(clip, sup[\"clip\"], sup[\"data\"], vec[\"clip\"], vec[\"data\"], \"{{gpuid:0,algo:23,rate:{{{rate_expr}}}\" + _fast + \",mask:{{{mask}}},scene:{{mode:0,blend:false,limits:{{blocks:50}}}}}}\")\n"
-        )
-    } else {
-        format!(
-            "sup = core.svp1.Super(super_clip, \"{sup_opts}\")\n\
-             vec = core.svp1.Analyse(sup[\"clip\"], sup[\"data\"], super_clip, \"{ana_opts}\")\n\
-             out = core.svp2.SmoothFps(clip, sup[\"clip\"], sup[\"data\"], vec[\"clip\"], vec[\"data\"], \"{{gpuid:0,algo:23,rate:{{{rate_expr}}}{fast_tail},mask:{{{mask}}},scene:{{mode:0,blend:false,limits:{{blocks:50}}}}}}\")\n"
-        )
-    };
+    let shrink = shrink_line(shrink);
     format!(
         "from fractions import Fraction\n\
          import vapoursynth as vs\n\
@@ -409,6 +435,7 @@ fn svp_script_inner(q: Quality, rate: SvpRate, guard_4k: bool) -> String {
          _hit = [v for k, v in _common.items() if abs(k - src_fps) < 0.005]\n\
          frac = Fraction(*_hit[0]) if _hit else Fraction(src_fps).limit_denominator(1001)\n\
          clip = core.std.AssumeFPS(clip, fpsnum=frac.numerator, fpsden=frac.denominator)\n\
+         {shrink}\
          if clip.format.color_family == vs.YUV and clip.format.subsampling_w == 1 and clip.format.subsampling_h == 0:\n\
          \x20   clip = clip.resize.Bicubic(format=vs.YUV420P10 if clip.format.bits_per_sample > 8 else vs.YUV420P8)\n\
          if clip.format.id in (vs.YUV420P8, vs.YUV444P8):\n\
@@ -417,7 +444,15 @@ fn svp_script_inner(q: Quality, rate: SvpRate, guard_4k: bool) -> String {
          \x20   super_clip = clip.resize.Point(format=vs.YUV444P8)\n\
          else:\n\
          \x20   super_clip = clip.resize.Point(format=vs.YUV420P8)\n\
-         {svp_block}\
+         {SETUP}\
+         _sup, _ana, _fast, _dbl = {pick}\n\
+         search = core.svp1.Halve(super_clip, _sup) if _dbl else super_clip\n\
+         sup = core.svp1.Super(search, _sup)\n\
+         vec = core.svp1.Analyse(sup['clip'], sup['data'], search, _ana)\n\
+         if _dbl:\n\
+         \x20   vec = core.svp1.DoubleVectors(vec['clip'], vec['data'])\n\
+         \x20   sup = core.svp1.Super(super_clip, '{{pel:1,lean:true,gpu:1}}')\n\
+         out = core.svp2.SmoothFps(clip, sup['clip'], sup['data'], vec['clip'], vec['data'], '{{gpuid:0,algo:23,rate:{{{rate_expr}}}' + _fast + ',mask:{{still:true}},scene:{{mode:0,blend:false,limits:{{blocks:50}}}}}}')\n\
          out = core.std.AssumeFPS(out, fpsnum=out.fps_num, fpsden=out.fps_den)\n\
          out.set_output()\n"
     )
@@ -457,6 +492,8 @@ pub struct Plan {
     pub source_fps: f64,
     pub target_fps: f64,
     pub svp_rate: Option<SvpRate>,
+    /// Smaller working size, part of `filter`'s identity.
+    pub fit: Option<Fit>,
     /// Shown under the status; empty when there is nothing to explain.
     pub note: String,
 }
@@ -481,12 +518,18 @@ pub fn filter_string(q: Quality) -> String {
     format!("open_svpflow:{}", q.id())
 }
 
+fn fit_id(fit: Option<Fit>) -> String {
+    fit.map_or_else(String::new, |f| format!(":{}x{}", f.w, f.h))
+}
+
 fn plan_open_svpflow(mode: Mode, src: &Source, caps: &Caps, failed: bool, start: Quality) -> Result<Plan, String> {
     let feed = open_svpflow_backend(src, caps, failed)?;
     let rate = svp_target_rate(mode, src)?;
     let target_fps = rate.target_fps(src.fps);
+    let fit = fit(src, start, false);
     Ok(Plan {
-        filter: Some(format!("open_svpflow:{}:{}", start.id(), rate.json_expr())),
+        filter: Some(format!("open_svpflow:{}:{}{}", start.id(), rate.json_expr(), fit_id(fit))),
+        fit,
         feed: Some(feed),
         quality: Some(start),
         source_fps: src.fps,
@@ -543,7 +586,8 @@ pub fn plan_stopped(s: &MotionSettings, src: &Source, caps: &Caps, failed: bool,
                 p.note = "HDR renklerini korumak için Open-SVPFlow etkin.".into();
                 return p;
             }
-            p.filter = Some(format!("rife:4.25-lite:{}:{:.5}", start.id(), src.fps));
+            p.fit = fit(src, start, true);
+            p.filter = Some(format!("rife:4.25-lite:{}:{:.5}{}", start.id(), src.fps, fit_id(p.fit)));
             p
         }
         Ok(p) => p,
@@ -599,7 +643,7 @@ pub fn start_quality(s: &MotionSettings, src: &Source, cached: Option<Quality>) 
         Some(q) => q,
         None if s.engine == "rife" && !src.hdr && (src.h > 1080 || src.w > 1920) => Quality::Performance,
         None if s.engine == "rife" && !src.hdr => cached.unwrap_or(Quality::Balanced).max(Quality::Balanced),
-        None => cached.unwrap_or_else(|| Quality::for_height(src.h)),
+        None => cached.unwrap_or(Quality::AUTO),
     }
 }
 
@@ -700,10 +744,10 @@ impl Governor {
         }
     }
 
-    pub fn for_plan(q: Quality, source_fps: f64, target_fps: f64, settings: &MotionSettings, height: u32) -> Self {
+    pub fn for_plan(q: Quality, source_fps: f64, target_fps: f64, settings: &MotionSettings) -> Self {
         Self {
             automatic: Quality::parse(&settings.quality).is_none(),
-            ceiling: if settings.engine == "rife" { q } else { Quality::for_height(height) },
+            ceiling: if settings.engine == "rife" { q } else { Quality::AUTO },
             ..Self::new(q, source_fps, target_fps)
         }
     }
@@ -907,14 +951,15 @@ pub struct CacheEntry {
 }
 
 pub fn cache_key(caps: &Caps, src: &Source) -> String {
-    let res = match src.h {
+    // The load follows the size Motion works at, not the file's.
+    let res = match fit(src, Quality::AUTO, false).map_or(src.h, |f| f.h) {
         0..=720 => "720",
         721..=1080 => "1080",
         1081..=1440 => "1440",
         _ => "2160",
     };
     format!(
-        "{}|{:04x}|open_svpflow|{res}|{}|{}",
+        "{}|{:04x}|open_svpflow2|{res}|{}|{}",
         caps.gpu,
         caps.vendor,
         if src.format.contains("10") { "10bit" } else { "8bit" },
@@ -1179,8 +1224,8 @@ mod tests {
         let s = on("x2");
         assert_eq!(start_quality(&s, &src(24.0, 2160), None), Quality::Balanced);
         assert_eq!(start_quality(&s, &src(24.0, 1440), None), Quality::Balanced);
-        assert_eq!(start_quality(&s, &src(24.0, 1080), None), Quality::Quality);
-        assert_eq!(start_quality(&s, &src(24.0, 720), None), Quality::Quality);
+        assert_eq!(start_quality(&s, &src(24.0, 1080), None), Quality::Balanced);
+        assert_eq!(start_quality(&s, &src(24.0, 720), None), Quality::Balanced);
         assert_eq!(start_quality(&s, &src(24.0, 2160), Some(Quality::Performance)), Quality::Performance);
         let s = MotionSettings { mode: "x2".into(), quality: "quality".into(), engine: String::new() };
         assert_eq!(start_quality(&s, &src(24.0, 1080), Some(Quality::Performance)), Quality::Quality);
@@ -1285,7 +1330,7 @@ mod tests {
     fn manual_quality_resists_drops_and_vision_and_auto_respects_resolution() {
         for q in [Quality::Quality, Quality::Balanced, Quality::Performance] {
             let s = MotionSettings { mode: "x2".into(), quality: q.id().into(), engine: String::new() };
-            let mut g = Governor::for_plan(q, 24.0, 48.0, &s, 1080);
+            let mut g = Governor::for_plan(q, 24.0, 48.0, &s);
             assert_eq!(g.tick(&sm(0, 0.0), &sm(0, 48.0)), Verdict::Verified);
             assert_eq!(g.step(), Verdict::Hold);
             for i in 0..10 {
@@ -1294,7 +1339,7 @@ mod tests {
             assert_eq!(g.quality, q);
             assert_eq!(g.recovery_candidate(), None);
         }
-        let mut g = Governor::for_plan(Quality::Performance, 24.0, 48.0, &on("x2"), 2160);
+        let mut g = Governor::for_plan(Quality::Performance, 24.0, 48.0, &on("x2"));
         let light = Sample { render_load: Some(0.1), ..sm(0, 48.0) };
         assert_eq!(g.tick(&light, &light), Verdict::Verified);
         for _ in 0..RECOVERY_TICKS {
@@ -1352,8 +1397,8 @@ mod tests {
         hdr.hdr = true;
         let b = cache_key(&svp_caps(), &hdr);
         assert_ne!(a, b);
-        assert!(a.contains("|open_svpflow|1080|8bit|sdr"), "{a}");
-        assert!(b.ends_with("|open_svpflow|2160|10bit|hdr"), "{b}");
+        assert!(a.contains("|open_svpflow2|1080|8bit|sdr"), "{a}");
+        assert!(b.ends_with("|open_svpflow2|2160|10bit|hdr"), "{b}");
         let mut c = ProfileCache::default();
         c.entries.insert(a.clone(), CacheEntry { ok: true, quality: "performance".into(), out_fps: 47.95, ..Default::default() });
         c.entries.insert(b.clone(), CacheEntry { ok: false, ..Default::default() });
@@ -1478,41 +1523,62 @@ mod tests {
     }
 
     #[test]
-    fn svp_script_4k_guard_uses_performance_profile_above_1080p() {
+    fn svp_script_tiers_follow_the_working_size() {
         let x2 = SvpRate { num: 2, den: 1, abs: false };
-        let q = svp_script(Quality::Quality, x2);
-        assert!(q.contains("rate:{num:2,den:1,abs:false}"));
-        assert!(q.contains("scene:{mode:0,blend:false"));
+        let q = svp_script(Quality::Quality, x2, None);
+        assert!(q.contains("rate:{num:2,den:1,abs:false}' + _fast + ',mask:{still:true},scene:{mode:0,blend:false,limits:{blocks:50}}}'"), "{q}");
         assert!(q.contains("AssumeFPS(clip, fpsnum=frac.numerator"));
-        assert!(q.contains("fast:0") && !q.contains("peel") && q.contains("still:true"));
-        assert!(svp_script(Quality::Balanced, x2).contains("fast:1"));
-        assert!(svp_script(Quality::Performance, x2).contains("fast:2"));
+        assert!(!q.contains("peel") && !q.contains("if clip.width >"));
+        assert!(q.contains("_sup, _ana, _fast, _dbl = _fine if _h <= 1080 else _half\n"));
+        assert!(svp_script(Quality::Balanced, x2, None).contains("= _fine if _h <= 576 else _half if _h <= 1440 else _light\n"));
+        assert!(svp_script(Quality::Performance, x2, None).contains("_dbl = _light\n"));
+        // `pel:1` in the half path runs on the CPU at 0.3 fps.
+        assert!(q.lines().any(|l| l.starts_with("_half = ('{pel:2,gpu:1,lean:true")));
+        assert!(q.contains("if clip.width % 4 or _h % 4: _half = "));
+        let shrunk = svp_script(Quality::Balanced, x2, Some(Fit { w: 1920, h: 1080, scale: 0.5 }));
+        assert!(shrunk.contains("if clip.width > 1920: clip = clip.resize.Bicubic(width=1920, height=1080)\n"));
+        let rife = rife_script("rife.dll", 24.0, Quality::Performance, Some(Fit { w: 1920, h: 1080, scale: 0.5 }));
+        assert!(rife.contains("height=1080)\nsrc = clip\n"), "{rife}");
         let vf = svp_vf_string(r"C:\Users\test\open-svpflow.vpy");
         assert!(vf.contains("buffered-frames=2:concurrent-frames=2"), "{vf}");
+    }
 
-        let guard_line = q
-            .lines()
-            .find(|l| l.starts_with("_sup, _ana, _fast = "))
-            .expect("4K guard assignment line");
-        let (gt_branch, le_branch) = guard_line
-            .split_once(" if clip.height > 1080 else ")
-            .expect("clip.height > 1080 branch");
-        assert!(gt_branch.contains("{pel:1,gpu:1,fast:2}"));
-        assert!(gt_branch.contains("{block:{w:32,overlap:1},main:{search:{coarse:{distance:-8,trymany:true,bad:{sad:2000}}}},fast:2}"));
-        assert!(gt_branch.contains(",fast:2"));
-        assert!(!gt_branch.contains("refine"), "4K branch must drop refine");
-        assert!(le_branch.contains("{pel:2,gpu:1,fast:0}"));
-        assert!(le_branch.contains("refine:[{thsad:250,search:{distance:-1,satd:true}}]"));
-        assert!(le_branch.contains(",fast:0"));
-        assert!(q.contains("core.svp1.Super(super_clip, _sup)"));
-        assert!(q.contains("core.svp1.Analyse(sup[\"clip\"], sup[\"data\"], super_clip, _ana)"));
-        assert!(q.contains("\"{gpuid:0,algo:23,rate:{num:2,den:1,abs:false}\" + _fast + \",mask:{still:true},scene:{mode:0,blend:false,limits:{blocks:50}}}\""));
-
-        // Disabled guard path (equivalent to ab("svp.4k") == Some("off")) emits legacy script.
-        let legacy = svp_script_inner(Quality::Quality, x2, false);
-        assert!(!legacy.contains("clip.height > 1080"));
-        assert!(legacy.contains("core.svp1.Super(super_clip, \"{pel:2,gpu:1,fast:0}\")"));
-        assert!(legacy.contains("rate:{num:2,den:1,abs:false},fast:0,mask:{still:true}"));
+    #[test]
+    fn motion_works_at_the_size_the_screen_can_show() {
+        let on_screen = |w, h, sw, sh| Source { w, h, screen_w: sw, screen_h: sh, ..src(24.0, h) };
+        let size = |s: &Source, q| fit(s, q, false).map(|f| (f.w, f.h));
+        let bal = Quality::Balanced;
+        assert_eq!(size(&on_screen(3840, 2160, 1920, 1080), bal), Some((1920, 1080)));
+        assert_eq!(size(&on_screen(3840, 1608, 1920, 1080), bal), Some((1920, 804)));
+        assert_eq!(size(&on_screen(3840, 2160, 2560, 1440), bal), Some((2560, 1440)));
+        assert_eq!(size(&on_screen(3840, 2160, 3440, 1440), bal), Some((2560, 1440)));
+        for full in [(3840, 2160, 3840, 2160), (1920, 1080, 1920, 1080), (1920, 1080, 3840, 2160), (3840, 2160, 0, 0)] {
+            assert_eq!(size(&on_screen(full.0, full.1, full.2, full.3), bal), None, "{full:?}");
+        }
+        // The governor's last step is really lighter on a 4K or 1440p screen.
+        let perf = Quality::Performance;
+        assert_eq!(size(&on_screen(3840, 2160, 3840, 2160), perf), Some((2560, 1440)));
+        assert_eq!(size(&on_screen(3840, 2160, 2560, 1440), perf), Some((1920, 1080)));
+        assert_eq!(size(&on_screen(3840, 2160, 1920, 1080), perf), Some((1920, 1080)));
+        assert_eq!(size(&on_screen(1920, 1080, 1920, 1080), perf), None);
+        assert_eq!(fit(&on_screen(3840, 2160, 3840, 2160), perf, true), None);
+        // Any size: what mpv computes is even, in bounds, and keeps the shape.
+        for w in (2400..=4096).step_by(2) {
+            for h in [1000, 1072, 1350, 1602, 1606, 1716, 2076, 2160] {
+                let s = on_screen(w, h, 1920, 1080);
+                let Some(f) = fit(&s, bal, false) else { continue };
+                assert!(f.w <= 1920 && f.h <= 1080 && f.w % 2 == 0 && f.h % 2 == 0, "{w}x{h} {f:?}");
+                assert!((f.scale * w as f32).round() as u32 <= f.w && (f.scale * h as f32).round() as u32 <= f.h, "{w}x{h} {f:?}");
+                let (a, b) = (f64::from(w) / f64::from(h), f64::from(f.w) / f64::from(f.h));
+                assert!((a / b - 1.0).abs() < 0.004, "{w}x{h} {f:?}");
+            }
+        }
+        // A new screen size is a new filter; the learned tier follows the load.
+        let p = |s: &Source| plan(&on("x2"), s, &svp_caps(), false, bal, false);
+        let (small, big) = (on_screen(3840, 2160, 1920, 1080), on_screen(3840, 2160, 3840, 2160));
+        assert_ne!(p(&small).filter, p(&big).filter);
+        assert_eq!(cache_key(&svp_caps(), &small), cache_key(&svp_caps(), &src(24.0, 1080)));
+        assert_ne!(cache_key(&svp_caps(), &small), cache_key(&svp_caps(), &big));
     }
 
     #[test]
@@ -1620,7 +1686,7 @@ mod tests {
 
     #[test]
     fn motion_svp_script_converts_422_before_super_clip() {
-        let script = svp_script(Quality::Quality, SvpRate { num: 2, den: 1, abs: false });
+        let script = svp_script(Quality::Quality, SvpRate { num: 2, den: 1, abs: false }, None);
         let assume_pos = script.find("core.std.AssumeFPS(clip").expect("AssumeFPS");
         let conv_pos = script
             .find("clip.format.subsampling_w == 1 and clip.format.subsampling_h == 0")

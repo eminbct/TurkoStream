@@ -228,13 +228,29 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
     #[cfg(windows)]
     {
-        use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+        use slint::winit_030::{winit::event::{ElementState, MouseButton, WindowEvent}, EventResult, WinitWindowAccessor};
         sync_motion(&ui);
         let weak = ui.as_weak();
-        ui.window().on_winit_window_event(move |_, event| {
+        let mut cursor = slint::PhysicalPosition::default();
+        ui.window().on_winit_window_event(move |win, event| {
             // Winit samples SPI_GETCLIENTAREAANIMATION *after* this filter.
             if matches!(event, WindowEvent::Focused(true)) {
                 let _ = weak.upgrade_in_event_loop(|ui| bridge::catalog::sync_glass_env(&ui));
+            }
+            match event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    cursor = slint::PhysicalPosition::new(position.x as i32, position.y as i32);
+                }
+                // During playback the menu opens wherever the click lands, bars,
+                // buttons and panels included; their touch areas would swallow it.
+                WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+                    if let Some(ui) = weak.upgrade().filter(|ui| ui.get_has_file() && !ui.get_cp_show() && !ui.get_url_show()) {
+                        let at = cursor.to_logical(win.scale_factor());
+                        ui.invoke_request_context_menu(at.x, at.y);
+                        return EventResult::PreventDefault;
+                    }
+                }
+                _ => {}
             }
             EventResult::Propagate
         });
@@ -355,19 +371,17 @@ fn main() -> Result<(), slint::PlatformError> {
             tracing::error!(error = %e, "could not install the video render notifier");
         }
     }
-    // With a window of its own, mpv is ready the moment it is created — there is
-    // no render context to wait for, so the file is opened straight away.
     #[cfg(windows)]
-    {
-        drop((request_redraw, redraw_now));
-        on_ready();
-    }
+    drop((request_redraw, redraw_now));
     // Kept for the shutdown below, which runs after both have been handed over.
     let (mpv_at_exit, app_at_exit) = (mpv_state.clone(), app_state.clone());
+    // With a window of its own, mpv is ready the moment it is created, but it is
+    // created on a background thread: opening the file from here raced it, and a
+    // lost race left the player empty ("not initialized").
     #[cfg(windows)]
-    bridge::app::spawn_mpv(ui.as_weak(), mpv_state, app_state, video_window);
+    bridge::app::spawn_mpv(ui.as_weak(), mpv_state, app_state, video_window, on_ready);
     #[cfg(unix)]
-    bridge::app::spawn_mpv(ui.as_weak(), mpv_state, app_state, None);
+    bridge::app::spawn_mpv(ui.as_weak(), mpv_state, app_state, None, || {});
 
     // The native window only exists once the event loop starts pumping — `show`
     // only queues its creation — so keep asking until it does, then hook it:

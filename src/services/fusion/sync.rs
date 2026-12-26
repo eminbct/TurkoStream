@@ -854,6 +854,8 @@ pub struct Reads {
     /// read, reads cut and restarted): this side's share of a slow search,
     /// apart from the network's.
     pub held_ms: AtomicU64,
+    /// Longest probe that did answer: what this line needs for one.
+    slowest_ms: AtomicU64,
     /// The playing video's host serves only from the start (set by the
     /// player side): a ranged read of it returns the wrong stretch and takes
     /// the playing stream's bandwidth, so its windows come from the buffer
@@ -874,6 +876,15 @@ pub struct Reads {
     paused: Mutex<Option<Waiting>>,
     /// Monotonic counter incremented whenever an audio anchor is found.
     pub anchors_found: AtomicU64,
+}
+
+/// How much slower than the measured fast line this one is: from its slowest
+/// answered probe (up to 6 s is ordinary) or the time reads waited for the
+/// player's own buffer (up to 4 s is an ordinary start).
+fn pace(slowest_ms: u64, held_ms: u64) -> f64 {
+    let probe = slowest_ms as f64 / 6000.0;
+    let held = 1.0 + (held_ms as f64 - 4000.0) / 16000.0;
+    probe.max(held).clamp(1.0, 2.0)
 }
 
 /// Whether the playing video waits for its network or has too little
@@ -1239,7 +1250,7 @@ async fn fetch_manifest(reads: &Reads, ctx: &HttpCtx) -> Option<Manifest> {
     let mut at = reqwest::Url::parse(&ctx.url).ok()?;
     let mut hops = 0;
     let mut resp = loop {
-        let mut rq = client.get(at.clone()).timeout(Duration::from_secs(3));
+        let mut rq = client.get(at.clone()).timeout(reads.paced(Duration::from_secs(3)));
         for (k, v) in headers_for(ctx, at.as_str()) {
             rq = rq.header(super::canonical(&k), v);
         }
@@ -1382,10 +1393,10 @@ impl Reads {
 
     async fn read_video_start(&self, ctx: &HttpCtx, deadline: Instant) -> Option<f64> {
         let src = Source { ctx: ctx.clone(), stream: None };
-        let mut end = deadline.min(Instant::now() + Duration::from_secs(6));
-        if src.ctx.is_http() && self.wait_flow(&src, end).await != Flow::Go {
+        if src.ctx.is_http() && self.wait_flow(&src, deadline).await != Flow::Go {
             return None;
         }
+        let mut end = deadline.min(Instant::now() + self.paced(Duration::from_secs(6)));
         if self.forbidden(ctx) { return None; }
         let _ = self.manifest(ctx, end).await;
         if self.forbidden(ctx) || Instant::now() >= end { return None; }
@@ -1403,7 +1414,7 @@ impl Reads {
                 .stderr(Stdio::piped());
             self.spawns.fetch_add(1, Ordering::Relaxed);
             let t = Instant::now();
-            let soft = end.min(t + Duration::from_secs(5));
+            let soft = end.min(t + self.paced(Duration::from_secs(5)));
             let out = run_probe(c, soft, end).await.ok()?.ok()?;
             self.probe_ms.fetch_add(ms(t), Ordering::Relaxed);
             let err = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -1414,7 +1425,7 @@ impl Reads {
             }
             if lift(&src, &args, &err) {
                 // Its own window for the relaxed read.
-                end = deadline.min(Instant::now() + Duration::from_secs(6));
+                end = deadline.min(Instant::now() + self.paced(Duration::from_secs(6)));
                 continue;
             }
             break (err, out.status.success().then_some(out.stdout));
@@ -1506,6 +1517,12 @@ impl Reads {
         }
         let main = self.main_host.lock().ok()?.clone()?;
         (main != host(src)).then(|| self.paused.lock().ok()?.clone()).flatten()
+    }
+
+    /// `d` with the room this line has shown it needs (1–2 times): the fixed
+    /// limits were measured on a fast one, where they stay as they are.
+    pub fn paced(&self, d: Duration) -> Duration {
+        d.mul_f64(pace(self.slowest_ms.load(Ordering::Relaxed), self.held_ms.load(Ordering::Relaxed)))
     }
 
     /// Until `src` may start a read: the player's budget for its own host
@@ -1891,8 +1908,10 @@ impl Reads {
     /// the current candidate go on; their own turn then reuses the result.
     pub fn prefetch(self: &Arc<Self>, src: Source, deadline: Instant) -> tokio::task::AbortHandle {
         let me = self.clone();
-        let end = deadline.min(Instant::now() + PREFETCH_CAP);
         tokio::spawn(async move {
+            // The wait for the player's buffer is not the source's time.
+            if src.ctx.is_http() && me.wait_flow(&src, deadline).await != Flow::Go { return; }
+            let end = deadline.min(Instant::now() + me.paced(PREFETCH_CAP));
             // Never probe a master speculatively when the foreground path
             // would select a Turkish audio child instead.
             if me.forbidden(&src.ctx) { return; }
@@ -1919,19 +1938,21 @@ impl Reads {
 
     async fn probe_now(&self, src: &Source, deadline: Instant, background: bool) -> Result<ProbeInfo, String> {
         if self.forbidden(&src.ctx) { return Err(format!("{}: erişim reddedildi (403)", host(src))); }
-        let end = deadline.min(Instant::now() + PROBE_SOFT);
         // A probe is a short read: it waits for room, it is not cut. Only a
         // candidate's own probe that waited through a real, uninterrupted
         // stall judges the playing host (never a prefetch, never a low
         // buffer alone).
         if src.ctx.is_http() {
-            if let Flow::Timeout { frozen } = self.wait_flow(src, end).await {
+            // Waiting for the player costs the caller's time only, never the
+            // source's own window below (a slow line lost every candidate so).
+            if let Flow::Timeout { frozen } = self.wait_flow(src, deadline).await {
                 if frozen && !background {
                     self.starved.store(true, Ordering::Relaxed);
                 }
                 return Err(format!("{}: ana kaynak yavaş, oynatma tamponu dolmadı", host(src)));
             }
         }
+        let end = deadline.min(Instant::now() + self.paced(PROBE_SOFT));
         let manifest = self.manifest(&src.ctx, end).await;
         if self.forbidden(&src.ctx) { return Err(format!("{}: erişim reddedildi (403)", host(src))); }
         if manifest.as_ref().is_some_and(|m| m.foreign_only) {
@@ -1983,7 +2004,7 @@ impl Reads {
     /// has not listed the streams (a silent host), else at the second; never
     /// past the caller's deadline.
     fn probe_windows(&self, deadline: Instant, now: Instant) -> (Instant, Instant) {
-        let (soft, hard) = self.probe_caps.unwrap_or((PROBE_SOFT, PROBE_HARD));
+        let (soft, hard) = self.probe_caps.unwrap_or_else(|| (self.paced(PROBE_SOFT), self.paced(PROBE_HARD)));
         (deadline.min(now + soft), deadline.min(now + hard))
     }
 
@@ -2012,6 +2033,7 @@ impl Reads {
             let (soft, hard) = self.probe_windows(deadline, t);
             let out = run_probe(c, soft, hard).await;
             self.probe_ms.fetch_add(ms(t), Ordering::Relaxed);
+            if matches!(&out, Ok(Ok(o)) if o.status.success()) { self.slowest_ms.fetch_max(ms(t), Ordering::Relaxed); }
             tracing::info!(host = %host(src), ms = ms(t), lifted, preselected, playlist, done = out.is_ok(), "fusion: probe");
             let out = out.map_err(|_| {
                 // At its own cap, not the caller's deadline: the host stalled.
@@ -3318,6 +3340,23 @@ size=N/A time=00:00:30.00"), None);
         assert!((Duration::from_millis(350)..Duration::from_secs(2)).contains(&t.elapsed()), "{:?}", t.elapsed());
         assert!(rt.block_on(r.flowing(Instant::now())));
         assert_eq!(r.deferred.load(Ordering::Relaxed), 5);
+    }
+
+    /// The fixed limits hold on an ordinary line and grow, at most twofold,
+    /// with what this one needed.
+    #[test]
+    fn limits_follow_the_line() {
+        for (slowest, held) in [(0, 0), (6000, 0), (0, 4000), (900, 3500)] {
+            assert_eq!(pace(slowest, held), 1.0, "{slowest} {held}");
+        }
+        assert!((pace(9000, 0) - 1.5).abs() < 1e-9);
+        assert!((pace(0, 12_000) - 1.5).abs() < 1e-9);
+        assert_eq!(pace(60_000, 0), 2.0);
+        assert_eq!(pace(0, 600_000), 2.0);
+        let r = Reads::default();
+        assert_eq!(r.paced(PROBE_SOFT), PROBE_SOFT);
+        r.slowest_ms.store(9000, Ordering::Relaxed);
+        assert_eq!(r.paced(PROBE_SOFT), PROBE_SOFT.mul_f64(1.5));
     }
 
     /// A background prefetch never marks the playing host starved, even

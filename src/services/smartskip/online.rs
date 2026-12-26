@@ -769,13 +769,34 @@ pub async fn resolve_title(title: &str, year: Option<i32>, series: bool) -> (Opt
     let (names, year) = title_variants(title, year);
     let mut failed = false;
     let mut notes: Vec<String> = Vec::new();
-    let mut found = None;
-    for name in &names {
-        found = resolve_name(name, year, series, &mut notes, &mut failed).await;
-        if found.is_some() {
-            break;
+    // One answer with the id (exact name and year) beside the services asked
+    // in turn: a slow or limited one of those no longer holds the id up.
+    let catalogue = async {
+        crate::services::metadata::dub::lookup(title, year, series, None, None).await.ok().flatten()
+            .and_then(|t| Ids { imdb: Some(t.imdb), ..Ids::default() }.sanitized().imdb)
+    };
+    let found = {
+        let in_turn = async {
+            for name in &names {
+                let found = resolve_name(name, year, series, &mut notes, &mut failed).await;
+                if found.is_some() {
+                    return found;
+                }
+            }
+            None
+        };
+        tokio::pin!(catalogue, in_turn);
+        tokio::select! {
+            id = &mut catalogue => match id {
+                Some(id) => Some((id, "JustWatch")),
+                None => in_turn.await,
+            },
+            found = &mut in_turn => match found {
+                Some(f) => Some(f),
+                None => catalogue.await.map(|id| (id, "JustWatch")),
+            },
         }
-    }
+    };
     match found {
         Some((id, src)) => {
             super::store::put_id(&key, Some(id.clone()), src);
@@ -888,7 +909,7 @@ fn imdb_failed() -> bool {
 }
 
 /// Minimal `join_all` for a handful of futures (no `futures` crate on Windows).
-async fn join_all<F: std::future::Future>(futs: Vec<F>) -> Vec<F::Output> {
+pub(crate) async fn join_all<F: std::future::Future>(futs: Vec<F>) -> Vec<F::Output> {
     let mut futs: Vec<_> = futs.into_iter().map(Box::pin).collect();
     let mut out: Vec<Option<F::Output>> = futs.iter().map(|_| None).collect();
     std::future::poll_fn(|cx| {

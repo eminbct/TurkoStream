@@ -1731,10 +1731,16 @@ fn dump_text_args(path: &str, fmt: &str, sub_ordinal: usize) -> Vec<String> {
 /// container duration it is unaffected by trailing video and long cues.
 fn audio_preroll(crc: &[u8], start: f64, len: f64) -> Option<f64> {
     let lines = std::str::from_utf8(crc).ok()?;
-    let tb = lines.lines().find_map(|l| l.strip_prefix("#tb 0: "))?;
-    let (n, d) = tb.split_once('/')?;
+    // A dump declares every audio track of the file and holds packets of the
+    // selected one only, which need not be the first.
+    let stream_of = |l: &str| l.split(',').next().and_then(|v| v.trim().parse::<usize>().ok());
+    let packets = || lines.lines().rev().filter(|l| !l.starts_with('#'));
+    let stream = packets().find_map(stream_of)?;
+    let head = format!("#tb {stream}: ");
+    let tb = lines.lines().find_map(|l| l.strip_prefix(head.as_str()))?;
+    let (n, d) = tb.trim().split_once('/')?;
     let unit = n.parse::<f64>().ok()? / d.parse::<f64>().ok()?;
-    let mut pts = lines.lines().rev().filter(|l| !l.starts_with('#')).filter_map(|l| {
+    let mut pts = packets().filter(|l| stream_of(l) == Some(stream)).filter_map(|l| {
         Some(l.split(',').nth(2)?.trim().parse::<f64>().ok()? * unit)
     });
     let last = pts.next()?;
@@ -1751,6 +1757,13 @@ fn op13_rebased_audio_clock() {
     assert!((audio_preroll(crc, 12.4, 18.).unwrap() - 1.4).abs() < 0.02);
     assert!(audio_preroll(crc, 0., 18.).is_none());
     assert!(audio_preroll(crc, 12.4, 25.).is_none());
+}
+
+/// Two tracks declared, packets only for the second (a dual-audio release).
+#[test]
+fn preroll_comes_from_the_audio_track_with_packets() {
+    let crc = b"#tb 0: 1/48000\n#tb 1: 1/1000\n1,19379,19379,21\n1,19400,19400,21";
+    assert!((audio_preroll(crc, 12.4, 18.).unwrap() - 1.4).abs() < 0.02);
 }
 
 /// Extract subtitle stream `0:s:{sub_ordinal}` from a remuxed mpv cache dump
@@ -1773,7 +1786,7 @@ pub(crate) async fn dump_text(
         return Some(d);
     }
     if start > 0.05 && !*cancel.borrow() {
-        let probe = ["-v", "error", "-copyts", "-i", &path, "-map", "0:a:0", "-c", "copy", "-f", "framecrc", "-"]
+        let probe = ["-v", "error", "-copyts", "-i", &path, "-map", "0:a", "-c", "copy", "-f", "framecrc", "-"]
             .map(str::to_owned);
         if let Ok((crc, _)) = run_ffmpeg_inner(&probe, &path, None, Some(cancel)).await {
             if let Some(pre) = audio_preroll(&crc, start, len) {

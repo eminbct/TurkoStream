@@ -268,6 +268,16 @@ fn continuous_envelope(raw_scores: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+/// `[speech likelihood, voiced]` per 10 ms frame: the Silero network, which
+/// tells dialogue from a loud score; the energy heuristic if it cannot run.
+fn speech_pairs(pcm: &Pcm) -> Vec<[f32; 2]> {
+    if let Some(v) = crate::services::silero::speech_frames(&pcm.mid) {
+        return v.into_iter().map(|p| [p, f32::from(u8::from(p > 0.5))]).collect();
+    }
+    let scores = speech_scores(pcm);
+    continuous_envelope(&scores).into_iter().zip(threshold_envelope(&scores)).map(|(c, b)| [c, b]).collect()
+}
+
 /// Duration (seconds) after which a long subtitle cue's tail is attenuated in
 /// the mask, because reading time extends past actual speech.
 const CUE_TAIL_START_S: f64 = 3.5;
@@ -358,7 +368,13 @@ fn audio_spectrum(audio_env: &[f32], ns: usize, max_lag_frames: usize) -> Option
     Some(Spectrum { frames: na, onsets: rising_edges(audio_env), variance: a_var, bins: fa, forward: fwd, inverse: inv })
 }
 
+#[cfg(test)]
 fn correlate_mask(audio: &Spectrum, sub_mask: &[f32], max_lag_frames: usize) -> Option<LagMatch> {
+    correlate_curve(audio, sub_mask, max_lag_frames).map(|(m, _)| m)
+}
+
+/// The best lag and the score of every lag (index `max_lag_frames` = no shift).
+fn correlate_curve(audio: &Spectrum, sub_mask: &[f32], max_lag_frames: usize) -> Option<(LagMatch, Vec<f32>)> {
     let (na, ns, nfft) = (audio.frames, sub_mask.len(), audio.bins.len());
     let mut fs = vec![Complex::new(0.0f32, 0.0); nfft];
     for (i, &v) in sub_mask.iter().enumerate() {
@@ -422,7 +438,7 @@ fn correlate_mask(audio: &Spectrum, sub_mask: &[f32], max_lag_frames: usize) -> 
     // overlap's: only the position inside the top moves.
     let pick = onset_pick(audio, sub_mask, &scores, best_idx, best_peak).unwrap_or(best_idx);
     let shift_frames = max_lag_frames as isize - pick as isize;
-    Some(LagMatch { shift_s: shift_frames as f64 * FRAME, peak: best_peak, margin })
+    Some((LagMatch { shift_s: shift_frames as f64 * FRAME, peak: best_peak, margin }, scores))
 }
 
 /// Lags within this of the best one are refined by onsets (1 s).
@@ -555,6 +571,10 @@ pub fn alass_piecewise_segments(observations: &[(f64, f64)], split_penalty_s: f6
 /// again once the budget admits it (`YIELD_WAIT` per window).
 /// `reach`: what the source lets a helper read (`Reach`), the same for the
 /// automatic and the manual run.
+/// `cached_now`: what the player's buffer holds at the moment. While the
+/// budget is shut, windows come from there instead of waiting for the network.
+/// `heard`: windows of the same audio read for an earlier candidate; they
+/// are judged first, and the ones read here are added.
 pub async fn sync_standalone_subtitle_with(
     doc: &SubDoc,
     video_source: &Source,
@@ -565,7 +585,8 @@ pub async fn sync_standalone_subtitle_with(
     alive: &(dyn Fn() -> bool + Send + Sync),
     reach: Reach,
     near: Option<f64>,
-    cached_ranges: &[(f64, f64)],
+    cached_now: &(dyn Fn() -> Vec<(f64, f64)> + Send + Sync),
+    heard: &mut Vec<(f64, Vec<f32>)>,
 ) -> SyncPlan {
     let cues = dialogue_spans(doc);
     if cues.len() < 12 || duration_s < 60.0 {
@@ -573,12 +594,12 @@ pub async fn sync_standalone_subtitle_with(
     }
 
     let win_s = if video_source.ctx.is_http() { REMOTE_WIN_S } else { WIN_S };
-    // Up to MAX_WINDOWS independent windows (30 s for remote HTTP/HLS, 45 s for local),
+    // Up to MAX_WINDOWS independent windows (45 s),
     // preferring an already-buffered range for the first window when long enough.
-    let Some(mut probe) = Probe::new_with(&cues, duration_s, avoid_ranges, reach, win_s, cached_ranges) else {
+    let Some(mut probe) = Probe::new_with(&cues, duration_s, avoid_ranges, reach, win_s, &cached_now()) else {
         return SyncPlan::unchanged(UnverifiedReason::NoReference, "Sesle karşılaştırılacak diyalog bölgesi yok");
     };
-    tracing::info!(?reach, win_s, cached = cached_ranges.len(), starts = ?probe.planned(), "sub_sync: planned windows");
+    tracing::info!(?reach, win_s, starts = ?probe.planned(), "sub_sync: planned windows");
     let dump = crate::brand::env("TURKOSTREAM_DEMO_SUB_DUMP", &["KASMAYANSTREAM_DEMO_SUB_DUMP"]).map(std::path::PathBuf::from);
     if let Some(dir) = dump.as_ref() {
         let _ = std::fs::create_dir_all(dir);
@@ -590,14 +611,28 @@ pub async fn sync_standalone_subtitle_with(
     let _active = sync::ActiveAnalysis::start();
     let mut result: Option<SyncPlan> = None;
     let mut timed_out_windows = 0usize;
-    loop {
-        let Some(t0) = probe.next() else {
-            // Planned windows used up without a verified answer: once, a
-            // couple more around the playing position (same rules and
-            // thresholds; a verified answer never gets here).
+    let starved_until = std::time::Instant::now() + STARVED_WAIT;
+    if !heard.is_empty() {
+        result = probe.hear(heard);
+        tracing::info!(heard = heard.len(), decided = result.is_some(), starts = ?probe.planned(), "sub_sync: windows already read");
+    }
+    while result.is_none() {
+        let mut next = None;
+        if video_source.ctx.is_http() && !may_continue() {
+            // The line has nothing to spare: listen to what was played.
+            while alive() && !may_continue() && std::time::Instant::now() < starved_until {
+                next = probe.next_cached(&cached_now());
+                if next.is_some() { break; }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        let from_cache = next.is_some();
+        let Some(t0) = next.or_else(|| probe.next()) else {
+            // Planned windows used up without a sure answer: a couple more
+            // at a time, first around the playing position, then spread.
             if let (true, Some(n)) = (probe.can_extend(), near) {
                 let weak = probe.solve_now();
-                if !weak.verified() && probe.extend(n, EXTRA_WINDOWS) {
+                if !probe.decided() && probe.extend(n, EXTRA_WINDOWS) {
                     tracing::info!(starts = ?probe.planned(), weak = %weak.summary(), "sub_sync: low confidence, extra windows around playback");
                     continue;
                 }
@@ -605,14 +640,24 @@ pub async fn sync_standalone_subtitle_with(
             }
             break;
         };
-        match read_window_yielding(&reads, video_source, t0, win_s, reach, may_continue, alive, dump.as_deref()).await {
+        let read = if from_cache {
+            read_window(reads, video_source, t0, win_s, reach, may_continue, alive, dump.as_deref()).await
+        } else {
+            read_window_yielding(&reads, video_source, t0, win_s, reach, may_continue, alive, dump.as_deref()).await
+        };
+        match read {
+            // Buffered, but the player stalled just now: try another.
+            Err(()) if from_cache && alive() && std::time::Instant::now() < starved_until => probe.forget_last(),
             Err(()) => {
                 let kind = if !alive() { UnverifiedReason::Cancelled } else { UnverifiedReason::InsufficientBuffer };
                 return SyncPlan::unchanged(kind, "İptal edildi veya oynatma önceliği");
             }
             Ok(outcome) => {
                 let w = match outcome {
-                    WindowRead::Voiced(at, env) => Some((at, env)),
+                    WindowRead::Voiced(at, env) => {
+                        heard.push((at, env.clone()));
+                        Some((at, env))
+                    }
                     WindowRead::Timeout => {
                         timed_out_windows += 1;
                         None
@@ -727,8 +772,13 @@ impl WindowRead {
     }
 }
 
-/// Windows added once when the planned ones leave no verified answer.
+/// Windows added per round while the ones read leave no verified answer.
 const EXTRA_WINDOWS: usize = 2;
+const EXTRA_ROUNDS: usize = 4;
+
+/// How long a run on a line without spare bandwidth follows the playback for
+/// audio the player already has.
+const STARVED_WAIT: Duration = Duration::from_secs(300);
 
 /// How long one window waits for the read budget to admit it again.
 const YIELD_WAIT: Duration = Duration::from_secs(90);
@@ -879,9 +929,9 @@ async fn read_window(
     alive: &(dyn Fn() -> bool + Send + Sync),
     dump: Option<&std::path::Path>,
 ) -> Result<WindowRead, ()> {
-    // Remote HTTP/HLS reads get a 28 s per-window limit (local stays 12 s);
+    // Remote HTTP/HLS reads get a 35 s per-window limit (local stays 12 s);
     // a from-start host must stream everything before `t0` first.
-    let base_limit = if video_source.ctx.is_http() { 28.0 } else { 12.0 };
+    let base_limit = if video_source.ctx.is_http() { 35.0 } else { 12.0 };
     let limit = if reach == Reach::FromStart { (base_limit + t0 * 0.2).min(90.0) } else { base_limit };
     let end = std::time::Instant::now() + Duration::from_secs_f64(limit);
     let t = std::time::Instant::now();
@@ -896,14 +946,11 @@ async fn read_window(
     match result {
         Ok(pcm) => {
             use crate::services::smartskip::store::analysis;
-            let key = analysis::key(video_source.ctx.media_name(), &video_source.track(), t0 + pcm.lead, "vad-cont-v1", &[&pcm.mid, &pcm.side]);
+            let key = analysis::key(video_source.ctx.media_name(), &video_source.track(), t0 + pcm.lead, "silero5-v1", &[&pcm.mid, &pcm.side]);
             let frames = pcm.mid.len().saturating_sub(256) / 80 + 1;
-            let pairs = analysis::cached(key, frames, || {
-                let scores = speech_scores(&pcm);
-                let cont = continuous_envelope(&scores);
-                let bin = threshold_envelope(&scores);
-                cont.into_iter().zip(bin).map(|(c, b)| [c, b]).collect()
-            });
+            // About 0.2 s of one core per window.
+            let audio = pcm.clone();
+            let pairs = tokio::task::spawn_blocking(move || analysis::cached(key, frames, || speech_pairs(&audio))).await.map_err(|_| ())?;
             let voiced = pairs.iter().filter(|p| p[1] > 0.5).count();
             let env: Vec<f32> = pairs.into_iter().map(|p| p[0]).collect();
             tracing::info!(t0, lead = pcm.lead, frames = env.len(), voiced, ms = t.elapsed().as_millis() as u64, "sub_sync: window read");
@@ -948,8 +995,9 @@ pub fn fixed_starts(duration_s: f64, avoid: &[(f64, f64)], reach: Reach) -> Vec<
 }
 
 pub(crate) const WIN_S: f64 = 45.0;
-/// Window length for remote HTTP/HLS sources (faster reads, higher cache hit rate).
-pub(crate) const REMOTE_WIN_S: f64 = 30.0;
+/// Window length for remote HTTP/HLS sources. At 30 s only half as many right
+/// subtitles could be proven as at 45 s (`vad_bench`).
+pub(crate) const REMOTE_WIN_S: f64 = 45.0;
 /// Margin kept inside each edge of an mpv buffered range when picking a cached window.
 const CACHE_MARGIN_S: f64 = 2.0;
 /// Search range of one window. A subtitle timed for another release of the
@@ -1155,7 +1203,8 @@ fn section_candidates(cues: &[(f64, f64)], duration_s: f64, avoid: &[(f64, f64)]
 /// one farthest from all taken first, so the windows end up spread (a drift
 /// is told from a cut only with a window between the outer two).
 fn plan_more(cues: &[(f64, f64)], duration_s: f64, avoid: &[(f64, f64)], reach: Reach, taken: &[f64], count: usize, win_s: f64) -> Vec<f64> {
-    let Some((_, scored)) = section_candidates(cues, duration_s, avoid, reach, 2 * MAX_WINDOWS, win_s) else { return Vec::new() };
+    let sections = (2 * MAX_WINDOWS).max(2 * (taken.len() + count));
+    let Some((_, scored)) = section_candidates(cues, duration_s, avoid, reach, sections, win_s) else { return Vec::new() };
     let gap = win_s + 2.0 * PLAN_SLACK_S;
     let floor = scored.iter().filter_map(|c| c.first()).map(|c| c.1).fold(0.0, f64::max) * 0.5;
     let mut pool: Vec<f64> = scored.iter().filter_map(|c| c.first()).filter(|c| c.1 >= floor).map(|c| c.0).collect();
@@ -1237,8 +1286,16 @@ impl<'a> Evidence<'a> {
         if self.windows.len() < 2 || self.windows.len() >= self.planned {
             return None;
         }
+        self.decided()
+    }
+
+    /// The answer, if more windows would not change it.
+    fn decided(&self) -> Option<SyncPlan> {
         let plan = self.solve_now();
-        early_exit(&plan, &self.windows).then_some(plan)
+        let led = self.windows.len() < 3
+            || matches!(plan, SyncPlan::Piecewise { .. })
+            || joint(&self.windows, self.duration_s).is_some_and(|j| j.gap >= JOINT_GAP);
+        (led && early_exit(&plan, &self.windows)).then_some(plan)
     }
 
     /// Windows with enough voice to count.
@@ -1246,7 +1303,36 @@ impl<'a> Evidence<'a> {
         self.windows.len()
     }
 
+    /// Window by window first (it also sees cuts), then all windows together:
+    /// dense or noisy dialogue rarely gives one window a clear peak, but the
+    /// right lag is the one all of them share.
     fn solve_now(&self) -> SyncPlan {
+        let plan = self.solve_each();
+        if self.windows.len() < 3 || matches!(plan, SyncPlan::Piecewise { .. }) {
+            return plan;
+        }
+        let Some(j) = joint(&self.windows, self.duration_s) else { return plan };
+        if plan.verified() {
+            let agrees = self.windows.iter().all(|w| {
+                let t = (w.at - j.shift_s) / j.rate;
+                (mapped(&plan, t) - w.at).abs() <= SAME_ANSWER_S
+            });
+            // Many windows, and still two answers alike: the few that agreed did so by chance.
+            let backed = self.windows.len() < 6 || j.gap >= JOINT_GAP_LAST;
+            return if agrees && backed { plan } else { SyncPlan::unchanged(UnverifiedReason::LowConfidence, "Pencereler birlikte başka bir farkı gösteriyor") };
+        }
+        tracing::info!(?j, "sub_sync: joint answer");
+        if !j.clear(&self.windows, JOINT_GAP_LAST) {
+            return plan;
+        }
+        if j.rate == 1.0 {
+            SyncPlan::Offset { offset_s: j.shift_s, matched: j.windows, max_error_s: AFFINE_TOLERANCE_S }
+        } else {
+            SyncPlan::Affine { rate: j.rate, offset_s: j.shift_s, matched: j.windows, max_error_s: AFFINE_TOLERANCE_S }
+        }
+    }
+
+    fn solve_each(&self) -> SyncPlan {
         if self.windows.len() < 2 {
             if self.failed > 0 {
                 return SyncPlan::unchanged(UnverifiedReason::ReadFailed, "Ses kaynağı okunamadı");
@@ -1284,7 +1370,7 @@ pub struct Probe<'a> {
     replanned: Option<f64>,
     /// `(rate, shift)` the first clear window showed, for planning on the video timeline.
     map: Option<(f64, f64)>,
-    extended: bool,
+    rounds: usize,
 }
 
 impl<'a> Probe<'a> {
@@ -1314,7 +1400,7 @@ impl<'a> Probe<'a> {
             tried: Vec::new(),
             replanned: None,
             map: None,
-            extended: false,
+            rounds: 0,
         })
     }
 
@@ -1336,6 +1422,25 @@ impl<'a> Probe<'a> {
         let t = self.queue.pop_front()?;
         self.tried.push(t);
         Some(t)
+    }
+
+    /// A window with dialogue the player holds now, apart from those tried.
+    pub fn next_cached(&mut self, ranges: &[(f64, f64)]) -> Option<f64> {
+        if self.tried.len() >= MAX_WINDOWS + EXTRA_ROUNDS * EXTRA_WINDOWS {
+            return None;
+        }
+        let mut taken = self.avoid.clone();
+        taken.extend(self.tried.iter().map(|&t| (t - 1.0, t + self.win_s + 1.0)));
+        let t = pick_cached_first(&self.moved(), self.duration_s, &taken, self.win_s, ranges)?;
+        self.queue.retain(|&q| (q - t).abs() >= self.win_s + 1.0);
+        self.tried.push(t);
+        self.evidence.planned = self.tried.len() + self.queue.len();
+        Some(t)
+    }
+
+    /// The window last given was not read after all.
+    pub fn forget_last(&mut self) {
+        self.tried.pop();
     }
 
     /// The window last given by `next`, read (`Some((start, envelope))`) or
@@ -1360,8 +1465,43 @@ impl<'a> Probe<'a> {
         decision
     }
 
+    /// The cues where the audio put them so far.
+    fn moved(&self) -> Vec<(f64, f64)> {
+        match self.map {
+            Some((r, d)) => self.cues.iter().map(|&(a, b)| (r * a + d, r * b + d)).collect(),
+            None => self.cues.to_vec(),
+        }
+    }
+
+    /// Windows read before for another subtitle of the same audio: judged
+    /// first. They count as reads, only the rest is planned.
+    pub fn hear(&mut self, heard: &[(f64, Vec<f32>)]) -> Option<SyncPlan> {
+        self.evidence.expect_more(heard.len());
+        for (at, env) in heard {
+            self.tried.push(*at);
+            if let Some(plan) = self.feed(Some((*at, env.clone()))) {
+                return Some(plan);
+            }
+        }
+        let left = MAX_WINDOWS.saturating_sub(heard.len());
+        self.rounds = heard.len().saturating_sub(MAX_WINDOWS).div_ceil(EXTRA_WINDOWS).min(EXTRA_ROUNDS);
+        self.queue = if left == 0 { Default::default() } else {
+            plan_more(&self.moved(), self.duration_s, &self.avoid, self.reach, &self.tried, left, self.win_s).into()
+        };
+        self.evidence.planned = heard.len() + self.queue.len();
+        None
+    }
+
     pub fn can_extend(&self) -> bool {
-        !self.extended && self.evidence.voiced() > 0
+        self.rounds < EXTRA_ROUNDS && self.evidence.voiced() > 0
+    }
+
+    /// Nothing more to gain from another window.
+    pub fn decided(&self) -> bool {
+        match self.solve_now() {
+            plan @ SyncPlan::Piecewise { .. } => plan.verified(),
+            plan => plan.verified() && (self.evidence.voiced() < 3 || joint(&self.evidence.windows, self.duration_s).is_some_and(|j| j.gap >= JOINT_GAP)),
+        }
     }
 
     /// The answer the windows read so far give.
@@ -1369,21 +1509,24 @@ impl<'a> Probe<'a> {
         self.evidence.solve_now()
     }
 
-    /// Low-confidence rescue, once: up to `count` more windows around `near`
+    /// Low-confidence rescue, `EXTRA_ROUNDS` times: up to `count` more windows around `near`
     /// (the playing position: dialogue the viewer is on, and on a from-start
     /// host a cheaper read than a far one), independent of those already read.
-    /// `false`: already used, no voiced evidence yet (a source that read
+    /// `false`: used up, no voiced evidence yet (a source that read
     /// nothing is not asked again), or no candidate left.
     pub fn extend(&mut self, near: f64, count: usize) -> bool {
-        if self.extended || self.evidence.voiced() == 0 {
+        if !self.can_extend() {
             return false;
         }
-        self.extended = true;
-        let moved: Vec<(f64, f64)> = match self.map {
-            Some((r, d)) => self.cues.iter().map(|&(a, b)| (r * a + d, r * b + d)).collect(),
-            None => self.cues.to_vec(),
+        self.rounds += 1;
+        let moved = self.moved();
+        // First around the viewer, then spread out: distance is what tells
+        // a frame rate from a shift.
+        let next = if self.rounds == 1 {
+            plan_near(&moved, self.duration_s, &self.avoid, self.reach, &self.tried, near, count, self.win_s)
+        } else {
+            plan_more(&moved, self.duration_s, &self.avoid, self.reach, &self.tried, count, self.win_s)
         };
-        let next = plan_near(&moved, self.duration_s, &self.avoid, self.reach, &self.tried, near, count, self.win_s);
         if next.is_empty() {
             return false;
         }
@@ -1562,11 +1705,29 @@ pub fn sync_to_reference(cues: &[(f64, f64)], reference: &[(f64, f64)], duration
     if windows.len() < 2 {
         return SyncPlan::unchanged(UnverifiedReason::NoReference, "Gömülü referans yetersiz");
     }
-    match solve_from_envelopes(cues, &windows, MAX_LAG_S, duration_s) {
+    let mut plan = solve_from_envelopes(cues, &windows, MAX_LAG_S, duration_s);
+    if !plan.verified() {
+        // The whole film is known, so a doubt costs only arithmetic.
+        let step = (duration_s / DENSE_WINDOWS as f64).max(WIN_S);
+        let all: Vec<f64> = (0..DENSE_WINDOWS).map(|i| i as f64 * step).filter(|t| t + WIN_S <= duration_s).collect();
+        let dense: Vec<(f64, Vec<f32>)> = all
+            .into_iter()
+            .filter(|t| !avoid_ranges.iter().any(|&(a, b)| *t < b && t + WIN_S > a))
+            .map(|t0| (t0, rasterize_sub_mask(reference, 1.0, t0, frames)))
+            .filter(|(_, m)| m.iter().filter(|&&v| v > 0.5).count() >= 150)
+            .collect();
+        if dense.len() > windows.len() {
+            plan = solve_from_envelopes(cues, &dense, MAX_LAG_S, duration_s);
+        }
+    }
+    match plan {
         SyncPlan::Piecewise { segments } => SyncPlan::Piecewise { segments: refine_cuts(cues, reference, &segments) },
         plan => plan,
     }
 }
+
+/// Windows of the second look at a whole reference.
+const DENSE_WINDOWS: usize = 32;
 
 /// The 8 spread windows a subtitle reference is compared in.
 pub fn reference_starts(duration_s: f64, avoid_ranges: &[(f64, f64)]) -> Vec<f64> {
@@ -1674,8 +1835,12 @@ pub fn solve_from_envelopes(
     max_lag_s: f64,
     duration_s: f64,
 ) -> SyncPlan {
-    let measured: Vec<_> = windows.iter().map(|(at, env)| measure(cues, *at, env, max_lag_s)).collect();
-    solve_measured(&measured, duration_s)
+    let windows: Vec<_> = windows.iter().map(|(at, env)| measure(cues, *at, env, max_lag_s)).collect();
+    let plan = solve_measured(&windows, duration_s);
+    if plan.verified() {
+        return plan;
+    }
+    Evidence { cues, duration_s, planned: windows.len(), windows, failed: 0 }.solve_now()
 }
 
 // One immutable result per window and rate, shared by planning, the
@@ -1684,22 +1849,149 @@ struct Measured {
     at: f64,
     frames: usize,
     hits: [Option<LagMatch>; FPS_RATES.len()],
+    /// Score of every lag at every rate, for the joint answer.
+    curves: [Vec<f32>; FPS_RATES.len()],
+}
+
+/// The one map all windows support best together.
+#[derive(Clone, Copy, Debug)]
+struct Joint {
+    rate: f64,
+    shift_s: f64,
+    /// Height of the summed peak in standard deviations of the summed curve.
+    z: f32,
+    /// Lead over the best lag elsewhere (any rate), same unit.
+    gap: f32,
+    /// Answers that stay when one window is left out.
+    stable: usize,
+    windows: usize,
+}
+
+/// Two maps this close are one answer (the peak is about this wide).
+const SAME_ANSWER_S: f64 = 1.5;
+/// Gates of the joint answer, measured on six films against 156 wrong
+/// subtitles per setting (`vad_bench`).
+/// Wrong subtitles reached 4.9; right ones mostly lie above 5.3.
+const JOINT_Z: f32 = 5.3;
+/// Lead that ends the reading early, and the one accepted once every window
+/// was read: a rhythm repeated a few seconds off loses it with more audio.
+const JOINT_GAP: f32 = 1.0;
+const JOINT_GAP_LAST: f32 = 0.5;
+
+impl Joint {
+    fn clear(&self, windows: &[Measured], gap: f32) -> bool {
+        // One clear window elsewhere is chance; two that agree are a cut.
+        let elsewhere: Vec<f64> = windows
+            .iter()
+            .filter_map(|w| {
+                let (r, d) = strong_map(w)?;
+                let t = (w.at - self.shift_s) / self.rate;
+                Some(r * t + d - w.at).filter(|e| e.abs() > SAME_ANSWER_S)
+            })
+            .collect();
+        let contradicted = elsewhere.iter().enumerate().any(|(i, a)| elsewhere[i + 1..].iter().any(|b| (a - b).abs() <= SAME_ANSWER_S));
+        self.windows >= 4 && self.z >= JOINT_Z && self.gap >= gap && self.stable == self.windows && !contradicted
+    }
+}
+
+fn joint(windows: &[Measured], duration_s: f64) -> Option<Joint> {
+    // A window without any change in it has no curve.
+    let windows: Vec<&Measured> = windows.iter().filter(|w| w.curves.iter().all(|c| !c.is_empty())).collect();
+    let n = windows.iter().map(|w| w.curves[0].len()).min().filter(|&n| n > 1000)?;
+    let lag = (n - 1) as f64 / 2.0;
+    let mut sums: Vec<Vec<f32>> = (0..FPS_RATES.len())
+        .map(|r| {
+            let mut sum = vec![0.0f32; n];
+            for w in &windows {
+                sum.iter_mut().zip(&w.curves[r]).for_each(|(s, c)| *s += c);
+            }
+            sum
+        })
+        .collect();
+    let map = |r: usize, l: usize, t: f64| FPS_RATES[r] * t + (lag - l as f64) * FRAME;
+    // Mean and deviation of a curve, and its best point outside `skip`.
+    let top = |sums: &[Vec<f32>], skip: Option<(usize, usize)>| {
+        let mut best = (0usize, 0usize, f32::NEG_INFINITY);
+        for (r, sum) in sums.iter().enumerate() {
+            let mean = sum.iter().sum::<f32>() / n as f32;
+            let std = (sum.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n as f32).sqrt().max(1e-6);
+            // The same answer: close to it wherever a window was read. At one
+            // rate that is a range of lags.
+            let (mut lo, mut hi) = (n, 0usize);
+            if let Some((r0, l0)) = skip {
+                let (mut a, mut b) = (f64::NEG_INFINITY, f64::INFINITY);
+                for w in &windows {
+                    let t = (w.at - (lag - l0 as f64) * FRAME) / FPS_RATES[r0];
+                    let centre = lag - (map(r0, l0, t) - FPS_RATES[r] * t) / FRAME;
+                    a = a.max(centre - SAME_ANSWER_S / FRAME);
+                    b = b.min(centre + SAME_ANSWER_S / FRAME);
+                }
+                if a <= b {
+                    (lo, hi) = (a.max(0.0) as usize, b.max(0.0) as usize);
+                }
+            }
+            for (l, v) in sum.iter().enumerate() {
+                if l >= lo && l <= hi {
+                    continue;
+                }
+                let z = (v - mean) / std;
+                if z > best.2 {
+                    best = (r, l, z);
+                }
+            }
+        }
+        best
+    };
+    let (r, l, z) = top(&sums, None);
+    let gap = z - top(&sums, Some((r, l))).2;
+    let mut stable = 0;
+    if z >= JOINT_Z && gap >= JOINT_GAP_LAST {
+        for w in &windows {
+            for (sum, c) in sums.iter_mut().zip(&w.curves) {
+                sum.iter_mut().zip(c).for_each(|(s, c)| *s -= c);
+            }
+            let (r2, l2, _) = top(&sums, None);
+            for (sum, c) in sums.iter_mut().zip(&w.curves) {
+                sum.iter_mut().zip(c).for_each(|(s, c)| *s += c);
+            }
+            stable += usize::from([0.1, 0.9].iter().all(|f| (map(r, l, f * duration_s) - map(r2, l2, f * duration_s)).abs() < SAME_ANSWER_S));
+        }
+    }
+    Some(Joint { rate: FPS_RATES[r], shift_s: (lag - l as f64) * FRAME, z, gap, stable, windows: windows.len() })
+}
+
+/// Where `plan` puts subtitle time `t` (the same mapping `apply` uses).
+fn mapped(plan: &SyncPlan, t: f64) -> f64 {
+    match plan {
+        SyncPlan::Offset { offset_s, .. } if offset_s.abs() >= 0.08 => t + offset_s,
+        SyncPlan::Affine { rate, offset_s, .. } if (rate - 1.0).abs() >= 0.0003 || offset_s.abs() >= 0.08 => rate * t + offset_s,
+        SyncPlan::Piecewise { segments } if !segments.is_empty() => {
+            t + segments.iter().rev().find(|(s, _)| t >= *s).map_or(segments[0].1, |(_, o)| *o)
+        }
+        _ => t,
+    }
 }
 
 fn measure(cues: &[(f64, f64)], at: f64, env: &[f32], max_lag_s: f64) -> Measured {
     let lag = (max_lag_s / FRAME).round() as usize;
     let frames = env.len() + 2 * lag + 8;
     let audio = audio_spectrum(env, frames, lag);
+    let mut curves: [Vec<f32>; FPS_RATES.len()] = Default::default();
+    let mut index = 0;
     let hits = FPS_RATES.map(|rate| {
+        let slot = &mut curves[index];
+        index += 1;
         let audio = audio.as_ref()?;
         // Leave the pre-zero part silent. Clipping the start displaced
         // the search interval and admitted offsets outside ±max_lag_s.
         let mask = rasterize_sub_mask(cues, rate, at - lag as f64 * FRAME, frames);
-        correlate_mask(audio, &mask, lag)
+        let (hit, curve) = correlate_curve(audio, &mask, lag)?;
+        *slot = curve;
+        Some(hit)
     });
     tracing::info!(t0 = at, peak = hits[0].map(|m| m.peak), margin = hits[0].map(|m| m.margin),
         shift_s = hits[0].map(|m| m.shift_s), "sub_sync: window correlation");
-    Measured { at, frames: env.len(), hits }
+    Measured { at, frames: env.len(), hits, curves }
 }
 
 fn solve_measured(windows: &[Measured], duration_s: f64) -> SyncPlan {
@@ -1872,6 +2164,42 @@ fn solve_measured(windows: &[Measured], duration_s: f64) -> SyncPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_starved_run_follows_the_played_part() {
+        let cues: Vec<(f64, f64)> = (0..600).map(|i| (i as f64 * 5.0 + (i % 7) as f64 * 0.3, i as f64 * 5.0 + 2.5 + (i % 7) as f64 * 0.3)).collect();
+        let mut p = Probe::new_with(&cues, 3000.0, &[], Reach::Full, WIN_S, &[]).unwrap();
+        assert_eq!(p.next_cached(&[(1000.0, 1030.0)]), None, "not enough played yet");
+        let a = p.next_cached(&[(1000.0, 1060.0)]).unwrap();
+        assert!(a >= 1000.0 && a + WIN_S <= 1060.0);
+        assert_eq!(p.next_cached(&[(1000.0, 1060.0)]), None, "the same audio is no new evidence");
+        let b = p.next_cached(&[(1000.0, 1120.0)]).unwrap();
+        assert!(b >= a + WIN_S);
+        p.forget_last();
+        assert_eq!(p.next_cached(&[(1000.0, 1120.0)]), Some(b), "an unread window may be tried again");
+    }
+
+    #[test]
+    fn a_whole_reference_settles_what_eight_windows_leave_open() {
+        // Dialogue only in stretches the eight fixed windows mostly miss.
+        let d = 3000.0;
+        let mut seed = 7u64;
+        let mut r = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as f64 / (1u64 << 31) as f64 };
+        let mut reference = Vec::new();
+        let mut t = 100.0;
+        while t < d - 20.0 {
+            let len = 1.0 + 3.0 * r();
+            if ((t / 60.0) as u64) % 2 == 1 { reference.push((t, t + len)); }
+            t += len + 0.3 + 4.0 * r();
+        }
+        let moved: Vec<(f64, f64)> = reference.iter().map(|c| (c.0 + 89.0, c.1 + 89.0)).collect();
+        match sync_to_reference(&moved, &reference, d, &[]) {
+            SyncPlan::Offset { offset_s, .. } => assert!((offset_s + 89.0).abs() < 0.05, "{offset_s}"),
+            p => panic!("{p:?}"),
+        }
+        let other: Vec<(f64, f64)> = reference.iter().rev().map(|c| (d - c.1, d - c.0)).collect();
+        assert!(!sync_to_reference(&other, &reference, d, &[]).verified());
+    }
 
     /// Offline check on a dump of a live run (`toolserify.ps1 -SubShiftMs`):
     /// `KS_SUBDUMP=<run>\subdump cargo test sub_sync_dump -- --ignored --nocapture`.
@@ -2073,18 +2401,6 @@ mod tests {
         fn next(&mut self) -> f64 {
             self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (self.0 >> 11) as f64 / (1u64 << 53) as f64
-        }
-    }
-
-    /// Where `plan` puts subtitle time `t` (the same mapping `apply` uses).
-    fn mapped(plan: &SyncPlan, t: f64) -> f64 {
-        match plan {
-            SyncPlan::Offset { offset_s, .. } if offset_s.abs() >= 0.08 => t + offset_s,
-            SyncPlan::Affine { rate, offset_s, .. } if (rate - 1.0).abs() >= 0.0003 || offset_s.abs() >= 0.08 => rate * t + offset_s,
-            SyncPlan::Piecewise { segments } if !segments.is_empty() => {
-                t + segments.iter().rev().find(|(s, _)| t >= *s).map_or(segments[0].1, |(_, o)| *o)
-            }
-            _ => t,
         }
     }
 
@@ -2359,7 +2675,7 @@ mod tests {
     /// windows around the playing position; the thresholds stay: a second
     /// call, or a run that read nothing, adds none.
     #[test]
-    fn weak_evidence_extends_once_around_playback() {
+    fn weak_evidence_extends_a_bounded_number_of_rounds() {
         let (truth, other, extra) = (synthetic_dialogue(21, 900, 2600.0), synthetic_dialogue(9999, 900, 2600.0), synthetic_dialogue(22, 60, 2600.0));
         let mut rng = Rng(5);
         let frames = (WIN_S / FRAME).round() as usize;
@@ -2376,24 +2692,87 @@ mod tests {
         let more = p.planned();
         assert!((1..=EXTRA_WINDOWS).contains(&more.len()));
         assert!(more.iter().all(|m| first.iter().all(|f| (f - m).abs() >= WIN_S)), "independent of the read ones: {first:?} {more:?}");
-        assert!(!p.extend(1800.0, EXTRA_WINDOWS), "only once");
-        assert!(!p.can_extend());
-        let mut out = None;
-        while let Some(t0) = p.next() {
-            let env = noisy_env(&truth, &extra, t0, frames, &mut rng);
-            if let Some(plan) = p.feed(Some((t0, env))) {
-                out = Some(plan);
-                break;
+        let mut rounds = 1;
+        loop {
+            while let Some(t0) = p.next() {
+                let env = noisy_env(&other, &extra, t0, frames, &mut rng);
+                assert!(p.feed(Some((t0, env))).is_none(), "another film's dialogue");
             }
+            if !p.extend(1800.0, EXTRA_WINDOWS) { break; }
+            rounds += 1;
         }
-        assert!(p.tried().len() <= MAX_WINDOWS + EXTRA_WINDOWS);
-        let _ = out.unwrap_or_else(|| p.finish());
+        assert_eq!(rounds, EXTRA_ROUNDS);
+        assert!(!p.can_extend() && p.tried().len() <= MAX_WINDOWS + EXTRA_ROUNDS * EXTRA_WINDOWS);
+        assert!(!p.finish().verified());
         // Nothing voiced: a failing source is not asked again.
         let mut q = Probe::new(&subs, 2600.0, &[], Reach::Full).unwrap();
         while q.next().is_some() {
             assert!(q.feed(None).is_none());
         }
         assert!(!q.can_extend() && !q.extend(1800.0, EXTRA_WINDOWS));
+    }
+
+    /// Speech as a detector hears a noisy film: lines lost, speech the
+    /// subtitle has not, frames flipped.
+    fn poor_env(truth: &[(f64, f64)], t0: f64, frames: usize, rng: &mut Rng) -> Vec<f32> {
+        let heard: Vec<(f64, f64)> = truth.iter().filter_map(|&(a, b)| (rng.next() >= 0.35).then(|| (a + (rng.next() - 0.5) * 0.8, b + (rng.next() - 0.5) * 1.2))).collect();
+        let extra: Vec<(f64, f64)> = (0..6).map(|_| { let a = t0 + rng.next() * frames as f64 * FRAME; (a, a + 1.5) }).collect();
+        noisy_env(&heard, &extra, t0, frames, rng)
+    }
+
+    /// Windows none of which proves the shift alone prove it together; the
+    /// same windows prove nothing for another film's subtitle, and a film
+    /// cut in the middle never gets one shift for both halves.
+    #[test]
+    fn weak_windows_answer_together() {
+        let frames = (WIN_S / FRAME).round() as usize;
+        let (mut alone, mut together) = (0, 0);
+        for seed in 0..12u64 {
+            let truth = synthetic_dialogue(100 + seed, 900, 2600.0);
+            let mut rng = Rng(77 + seed);
+            let subs = subtitle_of(&truth, &mut rng, |v| Some(v + 7.0));
+            let wrong = synthetic_dialogue(5000 + seed, 900, 2600.0);
+            let cut = subtitle_of(&truth, &mut rng, |v| Some(if v < 1300.0 { v } else { v + 20.0 }));
+            let starts: Vec<f64> = (0..10).map(|i| 60.0 + 245.0 * i as f64).collect();
+            let windows: Vec<(f64, Vec<f32>)> = starts.iter().map(|&t| (t, poor_env(&truth, t, frames, &mut rng))).collect();
+            let solve = |cues: &[(f64, f64)]| {
+                let mut e = Evidence::new(cues, 2600.0, windows.len());
+                for (t, env) in &windows { e.push(*t, env.clone()); }
+                (e.solve_each().verified(), e.solve_now())
+            };
+            let (each, plan) = solve(&subs);
+            alone += usize::from(each);
+            if plan.verified() {
+                together += 1;
+                assert!((mapped(&plan, 1000.0) - 993.0).abs() < 0.5 && (mapped(&plan, 2400.0) - 2393.0).abs() < 0.5, "seed {seed}: {}", plan.summary());
+            }
+            assert!(!solve(&wrong).1.verified(), "seed {seed}: another film");
+            let halves = solve(&cut).1;
+            assert!(!halves.verified() || matches!(halves, SyncPlan::Piecewise { .. }), "seed {seed}: one shift for a cut film, {}", halves.summary());
+        }
+        println!("alone={alone} together={together}");
+        assert!(together >= 9 && together > alone, "alone={alone} together={together}");
+    }
+
+    /// The second candidate is judged on the audio read for the first.
+    #[test]
+    fn windows_already_read_judge_the_next_candidate() {
+        let frames = (WIN_S / FRAME).round() as usize;
+        let truth = synthetic_dialogue(21, 900, 2600.0);
+        let mut rng = Rng(5);
+        let heard: Vec<(f64, Vec<f32>)> = [200.0, 700.0, 1200.0, 1700.0, 2200.0].iter().map(|&t| (t, noisy_env(&truth, &[], t, frames, &mut rng))).collect();
+        let subs = subtitle_of(&truth, &mut rng, |v| Some(v + 4.0));
+        let mut p = Probe::new(&subs, 2600.0, &[], Reach::Full).unwrap();
+        let plan = p.hear(&heard).expect("decided without a read");
+        assert!((mapped(&plan, 1000.0) - 996.0).abs() < 0.3, "{}", plan.summary());
+        let wrong = synthetic_dialogue(9999, 900, 2600.0);
+        let mut p = Probe::new(&wrong, 2600.0, &[], Reach::Full).unwrap();
+        assert!(p.hear(&heard).is_none() && p.next().is_none(), "only the rescue rounds are left");
+        assert!(p.can_extend() && p.extend(1000.0, EXTRA_WINDOWS));
+        // One window heard: the plan is filled up to its size.
+        let mut p = Probe::new(&wrong, 2600.0, &[], Reach::Full).unwrap();
+        assert!(p.hear(&heard[..1]).is_none());
+        assert_eq!(p.planned().len(), MAX_WINDOWS - 1);
     }
 
     fn no_read() -> std::future::Ready<Result<Option<(f64, Vec<f32>)>, ()>> {
@@ -2840,9 +3219,9 @@ mod tests {
     fn planner_prefers_cached_range_first_with_remote_window_len() {
         let truth = synthetic_dialogue(55, 900, 2600.0);
         // Buffered range [100, 160] is 60 s >= 30 + 4 s -> first window must lie inside it.
-        let w = plan_windows_with(&truth, 2600.0, &[], Reach::Full, REMOTE_WIN_S, &[(100.0, 160.0)]);
+        let w = plan_windows_with(&truth, 2600.0, &[], Reach::Full, REMOTE_WIN_S, &[(100.0, 170.0)]);
         assert_eq!(w.len(), MAX_WINDOWS);
-        assert!(w[0] >= 102.0 && w[0] + REMOTE_WIN_S <= 158.0, "first window should be cached: {w:?}");
+        assert!(w[0] >= 102.0 && w[0] + REMOTE_WIN_S <= 168.0, "first window should be cached: {w:?}");
         // Remaining windows are independent of w[0].
         assert!(w[1..].iter().all(|&t| (t - w[0]).abs() >= REMOTE_WIN_S + 2.0 * PLAN_SLACK_S), "{w:?}");
 
@@ -2898,6 +3277,81 @@ mod tests {
         )
         .await;
         assert!(r2.is_err(), "sustained refusal must cancel");
+    }
+
+    /// Real films (KS_VADBENCH: `<name>.8k.f32`, `<name>.16k.f32`, `<name>.srt`):
+    /// how often each speech detector verifies a shifted subtitle, how far
+    /// off it lands, and how often it "verifies" another film's.
+    #[test]
+    #[ignore = "needs KS_VADBENCH"]
+    fn vad_bench() {
+        let dir = std::path::PathBuf::from(std::env::var("KS_VADBENCH").expect("KS_VADBENCH"));
+        let floats = |p: std::path::PathBuf| -> Vec<f32> { std::fs::read(p).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()?.file_name().into_string().ok()?.strip_suffix(".8k.f32").map(str::to_owned)).collect();
+        names.sort();
+        let subs: Vec<Vec<(f64, f64)>> = names.iter().map(|n| dialogue_spans(&crate::services::subtitle_extract::extract_doc_from_file(&dir.join(format!("{n}.srt")).to_string_lossy(), "", true).unwrap())).collect();
+        let rows: Vec<String> = std::thread::scope(|sc| {
+            let jobs: Vec<_> = names.iter().enumerate().map(|(i, n)| {
+                let (dir, subs, names) = (&dir, &subs, &names);
+                sc.spawn(move || {
+                    let a8 = floats(dir.join(format!("{n}.8k.f32")));
+                    let dur = a8.len() as f64 / 8000.0;
+                    // The whole film once (kept between runs); windows are cut from it.
+                    let sil = dir.join(format!("{n}.sil.f32"));
+                    if !sil.exists() {
+                        let v = crate::services::silero::speech_frames(&a8).unwrap();
+                        std::fs::write(&sil, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                    }
+                    let sil = floats(sil);
+                    let mut rows = Vec::new();
+                    for win in [WIN_S] {
+                        for mode in ["energy", "silero"] {
+                            let env = |t: f64| {
+                                let a = (t * 8000.0) as usize;
+                                let b = (a + (win * 8000.0) as usize).min(a8.len());
+                                if mode == "silero" { return sil[a / 80..(b / 80).min(sil.len())].to_vec(); }
+                                continuous_envelope(&speech_scores(&Pcm { mid: a8[a..b].to_vec(), side: vec![0.0; b - a], lead: 0.0 }))
+                            };
+                            let solve = |cues: &[(f64, f64)]| -> (SyncPlan, usize, Option<Joint>) {
+                                let Some(mut p) = Probe::new_with(cues, dur, &[], Reach::Full, win, &[]) else { return (SyncPlan::unchanged(UnverifiedReason::NoReference, ""), 0, None) };
+                                loop {
+                                    let Some(t) = p.next() else {
+                                        if p.can_extend() && !p.decided() && p.extend(dur * 0.1, EXTRA_WINDOWS) { continue; }
+                                        break;
+                                    };
+                                    if let Some(plan) = p.feed(Some((t, env(t)))) { return (plan, p.tried().len(), joint(&p.evidence.windows, dur)); }
+                                }
+                                let (n, j) = (p.tried().len(), joint(&p.evidence.windows, dur));
+                                (p.finish(), n, j)
+                            };
+                            for (rate, d) in [(1.0, 0.0), (1.0, 1.7), (1.0, -4.0), (1.0, 12.5), (1.0, -38.0), (1.0, 73.0), (25.0 / 23.976, 0.0), (23.976 / 25.0, 3.0), (1.001, 0.0)] {
+                                let moved: Vec<(f64, f64)> = subs[i].iter().map(|&(a, b)| ((a - d) / rate, (b - d) / rate)).filter(|c| c.0 >= 0.0).collect();
+                                let (plan, n, j) = solve(&moved);
+                                let worst = |f: &dyn Fn(f64) -> f64| [0.1, 0.5, 0.9].iter().map(|f| f * dur).map(|t| f((t - d) / rate) - t).fold(0.0f64, |m, e| if e.abs() > m.abs() { e } else { m });
+                                let old = if plan.verified() { format!("{:.2}", worst(&|t| mapped(&plan, t))) } else { "-".into() };
+                                let (je, j) = j.map_or((f64::NAN, "-".into()), |j| (worst(&|t| j.rate * t + j.shift_s), format!("{:.2} {:.2} {}/{}", j.z, j.gap, j.stable, j.windows)));
+                                rows.push(format!("RIGHT {n} {} {mode} {rate:.3}/{d} old={old} joint_err={je:.2} {j} reads", win as i32) + &format!("={n}"));
+                            }
+                            let mut wrong: Vec<Vec<(f64, f64)>> = vec![subs[i].iter().rev().map(|&(a, b)| (dur - b, dur - a)).filter(|c| c.0 >= 0.0).collect()];
+                            for (_, s) in subs.iter().enumerate().filter(|(j, _)| *j != i) {
+                                for d in [0.0, 21.0, -57.0, 180.0, 400.0] {
+                                    wrong.push(s.iter().map(|&(a, b)| (a + d, b + d)).filter(|c| c.0 >= 0.0).collect());
+                                }
+                            }
+                            for w in &wrong {
+                                let (plan, n, j) = solve(w);
+                                let j = j.map_or("-".into(), |j| format!("{:.2} {:.2} {}/{}", j.z, j.gap, j.stable, j.windows));
+                                rows.push(format!("WRONG {} {} {mode} - old={} joint_err=nan {j} reads={n}", names[i], win as i32, if plan.verified() { "FALSE" } else { "-" }));
+                            }
+                        }
+                    }
+                    rows
+                })
+            }).collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+        });
+        std::fs::write(dir.join("rows.txt"), rows.join("\n")).unwrap();
+        println!("rows={}", rows.len());
     }
 
     #[test]

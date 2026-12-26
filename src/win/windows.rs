@@ -1815,6 +1815,17 @@ pub fn dwm_refresh_hz() -> Option<f64> {
     (hz.is_finite() && hz > 0.0).then_some(hz)
 }
 
+/// Pixel size of the monitor hosting the main window.
+pub fn monitor_size() -> Option<(u32, u32)> {
+    let hwnd = host()?;
+    let mut mi = MONITORINFO { cbSize: core::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: `hwnd` is live while `HOST` is set; `mi` is a sized stack local.
+    let ok = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &raw mut mi) };
+    let r = mi.rcMonitor;
+    let size = (u32::try_from(r.right - r.left).ok()?, u32::try_from(r.bottom - r.top).ok()?);
+    (ok.as_bool() && size.0 > 0 && size.1 > 0).then_some(size)
+}
+
 /// Refresh rate in Hz of the monitor hosting the main window, queried via
 /// `MonitorFromWindow` -> `GetMonitorInfoW` (`MONITORINFOEXW`) ->
 /// `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)`. Returns `None` when the host

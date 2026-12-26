@@ -38,9 +38,19 @@ impl Owner {
             generation: None,
         }
     }
+    /// While `on`, the work is about the whole file and outlives seeks. After
+    /// it the owner belongs to where playback is by then.
+    pub fn whole_file(&mut self, on: bool) {
+        if on {
+            SYNCING.store(self.edit, Ordering::SeqCst);
+        } else {
+            self.epoch = crate::mpv::events::analysis_epoch();
+            let _ = SYNCING.compare_exchange(self.edit, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
     fn alive(&self) -> bool {
         self.edit == SYNC_GEN.load(Ordering::SeqCst)
-            && self.epoch == crate::mpv::events::analysis_epoch()
+            && (self.epoch == crate::mpv::events::analysis_epoch() || SYNCING.load(Ordering::SeqCst) == self.edit)
             && self.generation.is_none_or(coord_current)
             && self
                 .m
@@ -230,6 +240,10 @@ pub(super) fn visible(
 static RETRY_COUNT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static PREVIOUS_TEXT: Mutex<Option<(String, SubDoc)>> = Mutex::new(None);
 static ACCUM: Mutex<Option<(String, SubDoc)>> = Mutex::new(None);
+
+/// The playing video, its subtitle files whose timing could not be proven,
+/// and the note given for each (`Io::judged`).
+static JUDGED: Mutex<(String, Vec<(String, &'static str)>)> = Mutex::new((String::new(), Vec::new()));
 static SECONDARY_PIN: Mutex<Option<SecondaryPin>> = Mutex::new(None);
 static SECONDARY_WATCHER: Mutex<Option<tokio::task::AbortHandle>> = Mutex::new(None);
 
@@ -498,6 +512,12 @@ fn cue_key(s: &str) -> String {
 /// mpv shows `text` from `at`. `None` when the text is too short or repeated
 /// near-equally, or the shift is negligible or implausible.
 pub(super) fn calibration_offset(doc: &SubDoc, text: &str, at: f64) -> Option<f64> {
+    calibration_match(doc, text, at).filter(|off| off.abs() >= 0.08)
+}
+
+/// [`calibration_offset`] before the negligible ones are dropped: `Some(~0)`
+/// says the clock was checked and is right.
+pub(super) fn calibration_match(doc: &SubDoc, text: &str, at: f64) -> Option<f64> {
     let key = cue_key(text);
     if key.chars().filter(|c| c.is_alphanumeric()).count() < 6 || !at.is_finite() {
         return None;
@@ -517,7 +537,34 @@ pub(super) fn calibration_offset(doc: &SubDoc, text: &str, at: f64) -> Option<f6
     if hits.iter().any(|o| (o - off).abs() > 0.05 && o.abs() <= 45.) {
         return None;
     }
-    (off.abs() >= 0.08 && off.abs() <= 45.).then_some(off)
+    (off.abs() <= 45.).then_some(off)
+}
+
+/// The cue mpv shows now for embedded track `id`, with its start on mpv's own
+/// clock. `None` between cues, or while a delay shifts what mpv reports.
+pub(super) fn shown_cue(m: &MpvPlayer, id: i64) -> Option<(String, f64)> {
+    let prefix = if m.get::<i64>("sid").ok() == Some(id) {
+        "sub"
+    } else if m.get::<i64>("secondary-sid").ok() == Some(id) {
+        "secondary-sub"
+    } else {
+        return None;
+    };
+    if m.get::<f64>(&format!("{prefix}-delay")).is_ok_and(|d| d.abs() >= 1e-3) {
+        return None;
+    }
+    let text = m.get_property_string(&format!("{prefix}-text")).ok().filter(|t| !t.trim().is_empty())?;
+    let at = m.get::<f64>(&format!("{prefix}-start")).ok().filter(|v| v.is_finite())?;
+    Some((text, at))
+}
+
+/// Whether an HTTP subtitle window of this link already failed.
+pub(super) fn http_window_failed(path: &str) -> bool {
+    EXTRACT_FAILED.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(path)
+}
+
+pub(super) fn note_http_window_failed(path: &str) {
+    *EXTRACT_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_owned());
 }
 
 fn overlap_offset(prev: &SubDoc, next: &SubDoc) -> Option<f64> {
@@ -1009,6 +1056,7 @@ impl Io for Live {
         } else {
             "Türkçe · OpenSubtitles"
         };
+        if translated { self.finished.store(false, Ordering::Relaxed); }
         let ok = self
             .owner
             .clone()
@@ -1036,6 +1084,7 @@ impl Io for Live {
         }
         ok
     }
+    fn near(&self) -> Option<f64> { Some(self.position()) }
     fn read_deferred(&self) -> bool { self.deferred }
     async fn wait_for_read(&mut self) -> Option<f64> {
         if !self.need_cache_ahead {
@@ -1075,6 +1124,12 @@ impl Io for Live {
             });
             rx.await.ok()?;
         }
+        self.current().then(|| self.position())
+    }
+    /// `align_doc` waits for its own turn, beside a running Fusion search: on
+    /// a slow line that search lasts longer than this retry would wait.
+    async fn wait_for_sync(&mut self) -> Option<f64> {
+        tokio::time::sleep(Duration::from_secs(3)).await;
         self.current().then(|| self.position())
     }
     async fn window(&mut self, t: &TrackInfo) -> Option<flow::Window> {
@@ -1531,7 +1586,9 @@ impl Io for Live {
             o.post(|ui, owner| sync_active_subtitle(ui, &owner.ms, &owner.app));
             return None;
         }
-        match run_auto_sync_file(
+        self.owner.whole_file(true);
+        let o = &self.owner;
+        let result = match run_auto_sync_file(
             path,
             o.m.clone(),
             &o.path,
@@ -1545,7 +1602,34 @@ impl Io for Live {
             Ok(res) => Some(res),
             Err(e) if e == "iptal edildi" => None,
             Err(e) => Some(AutoSync::Unverified(sync_failure_note(&e))),
+        };
+        self.owner.whole_file(false);
+        let note = match &result {
+            Some(AutoSync::Unverified(note)) if [SYNC_NOTE_LOW_CONF, SYNC_NOTE_NO_REF].contains(note) => Some(*note),
+            _ => None,
+        };
+        if result.is_some() {
+            let mut judged = JUDGED.lock().unwrap_or_else(|e| e.into_inner());
+            if judged.0 != self.owner.path {
+                *judged = (self.owner.path.clone(), Vec::new());
+            }
+            let key = normalized(&path.to_string_lossy());
+            judged.1.retain(|(k, _)| *k != key);
+            judged.1.extend(note.map(|n| (key, n)));
         }
+        result
+    }
+    async fn sync_known(&mut self, path: &std::path::Path) -> Option<AutoSync> {
+        self.refs.verified.as_ref()?;
+        self.refs.verified_only = true;
+        let result = Io::sync(self, path).await;
+        self.refs.verified_only = false;
+        result
+    }
+    fn judged(&self, path: &std::path::Path) -> Option<&'static str> {
+        let judged = JUDGED.lock().unwrap_or_else(|e| e.into_inner());
+        let key = normalized(&path.to_string_lossy());
+        judged.1.iter().find(|(k, _)| judged.0 == self.owner.path && *k == key).map(|(_, n)| *n)
     }
     fn aligned_source(&mut self, original: &str, aligned: PathBuf) {
         self.aligned = Some((original.to_owned(), aligned));
@@ -1594,34 +1678,46 @@ impl Io for Live {
         } else {
             self.hint.query.clone()
         };
-        let results = os::search(hash, &query, "eng", fit).await.ok()?;
         let (mut chosen, mut fallback) = (None, None);
-        for r in results.iter().filter(|r| os::translation_source(r, fit)).take(3) {
-            if !self.current() {
-                return None;
-            }
-            let Ok(p) = os::download_result(r, &subfiles::cache_dir().join("auto_src"), fit).await else {
-                continue;
-            };
-            if !self.valid(&p) {
-                continue;
-            }
-            self.note("Çeviri kaynağı sesle eşitleniyor…");
-            match Io::sync(self, &p).await {
-                Some(AutoSync::Synced(out)) => {
-                    chosen = Some(out);
-                    break;
+        // English first; then any other language there is, one file each.
+        'search: for filter in ["eng", ""] {
+            let results = os::search(hash.clone(), &query, filter, fit).await.ok()?;
+            let mut picks: Vec<&SubResult> = Vec::new();
+            for r in results.iter().filter(|r| os::translation_source(r, fit)) {
+                if picks.len() < 3 && (!filter.is_empty() || r.lang != "eng" && picks.iter().all(|p| p.lang != r.lang)) {
+                    picks.push(r);
                 }
-                Some(AutoSync::InSync) => {
-                    chosen = Some(p);
-                    break;
+            }
+            for r in picks {
+                if !self.current() {
+                    return None;
                 }
-                _ => {
-                    if self.manual { fallback.get_or_insert(p); }
+                let Ok(p) = os::download_result(r, &subfiles::cache_dir().join("auto_src"), fit).await else {
+                    continue;
+                };
+                if !self.valid(&p) {
+                    continue;
+                }
+                self.note("Çeviri kaynağı sesle eşitleniyor…");
+                match Io::sync(self, &p).await {
+                    Some(AutoSync::Synced(out)) => {
+                        chosen = Some((out, r.lang.clone()));
+                        break 'search;
+                    }
+                    Some(AutoSync::InSync) => {
+                        chosen = Some((p, r.lang.clone()));
+                        break 'search;
+                    }
+                    _ => {
+                        if self.manual { fallback.get_or_insert((p, r.lang.clone())); }
+                    }
                 }
             }
         }
-        let file = chosen.or(fallback)?.to_string_lossy().into_owned();
+        let (file, lang) = chosen.or(fallback)?;
+        let file = file.to_string_lossy().into_owned();
+        let lang = util::lang_code(&lang).unwrap_or(lang);
+        let title = format!("{}{}", util::lang_label(&lang), flow::ONLINE_TITLE);
         if !self.current() {
             return None;
         }
@@ -1631,7 +1727,7 @@ impl Io for Live {
         }
         let o = self.owner.clone();
         let added = tokio::task::spawn_blocking(move || {
-            o.alive() && o.m.command(&["sub-add", &file, "auto", "İngilizce · OpenSubtitles", "en"]).is_ok()
+            o.alive() && o.m.command(&["sub-add", &file, "auto", &title, &lang]).is_ok()
         })
         .await
         .unwrap_or(false);

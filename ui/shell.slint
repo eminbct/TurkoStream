@@ -213,11 +213,21 @@ export global Shell {
         Shell.search(title);
     }
     in-out property <string> query;
-    in-out property <int> search-state; // 0 idle · 1 loading · 2 done · 3 no providers
+    in-out property <int> search-state; // 0 idle · 1 loading · 2 done · 3 no providers · 4 all filtered out
     in-out property <string> search-msg;
     in-out property <[MediaCard]> results;
     in-out property <[ProviderChip]> chips;
-    in-out property <int> chip: -1;
+    // Which providers the search asks and shows.
+    in-out property <bool> search-pick-open;
+    in-out property <[PickItem]> search-picks;
+    in-out property <string> search-pick-query;
+    in-out property <int> search-pick-count;
+    in-out property <int> search-pick-total;
+    callback refresh-search-picks();
+    callback toggle-search-pick(string);
+    callback search-pick-only(string);
+    callback search-pick-all(bool);
+    callback apply-search-picks();
 
     // Detail
     in-out property <int> d-revision;
@@ -389,7 +399,6 @@ export global Shell {
     callback reload-home();
     callback set-home-filter(int);
     callback search(string);
-    callback set-chip(int);
     callback pick-season(int);
     callback play-episode(int);
     callback play-main();
@@ -915,7 +924,9 @@ component CardShelf {
             y: (root.artwork-h - self.height) / 2 + 12px;
             size: 38px;
             icon: Ti.chev-left;
-            opacity: hov.has-hover ? 1 : 0;
+            // Always there while the row goes on: tying it to the row's hover
+            // hid the button from under the pointer that was about to press it.
+            opacity: hov.has-hover ? 1 : 0.8;
             animate opacity { duration: Ts.fast; }
             plated: true;
             clicked => { hov.step(-max(1px, parent.width - 120px)); }
@@ -925,7 +936,9 @@ component CardShelf {
             y: (root.artwork-h - self.height) / 2 + 12px;
             size: 38px;
             icon: Ti.chev-right;
-            opacity: hov.has-hover ? 1 : 0;
+            // Always there while the row goes on: tying it to the row's hover
+            // hid the button from under the pointer that was about to press it.
+            opacity: hov.has-hover ? 1 : 0.8;
             animate opacity { duration: Ts.fast; }
             plated: true;
             clicked => { hov.step(max(1px, parent.width - 120px)); }
@@ -1377,6 +1390,18 @@ component PickRow {
 }
 
 component ProviderPicker inherits Glass {
+    in property <string> title;
+    in property <[PickItem]> items;
+    in property <int> count;
+    in property <int> total;
+    in-out property <string> query;
+    in property <string> reset-label;
+    callback edited();
+    callback toggle(string);
+    callback only(string);
+    callback reset();
+    callback clear();
+    callback close();
     backdrop-blur: min(10px, Ts.glass-blur);
     radius: 20px;
     fill: Ts.glass-strong;
@@ -1389,17 +1414,17 @@ component ProviderPicker inherits Glass {
             VerticalLayout {
                 horizontal-stretch: 1;
                 spacing: 2px;
-                Text { text: "Ana sayfayı özelleştir"; color: Ts.text; font-size: 15px; font-weight: 800; }
-                Text { text: "\{Shell.pick-count} / \{Shell.pick-total} sağlayıcı seçili"; color: Ts.text-3; font-size: 11.5px; font-weight: 600; }
+                Text { text: root.title; color: Ts.text; font-size: 15px; font-weight: 800; }
+                Text { text: "\{root.count} / \{root.total} sağlayıcı seçili"; color: Ts.text-3; font-size: 11.5px; font-weight: 600; }
             }
-            IconBtn { size: 30px; icon-size: 15px; icon: Ti.close; color: Ts.text-2; clicked => { Shell.pick-open = false; } }
+            IconBtn { size: 30px; icon-size: 15px; icon: Ti.close; color: Ts.text-2; clicked => { root.close(); } }
         }
         Field {
             h: 36px;
             icon: Ti.search;
             placeholder: "Eklenti ara";
-            text <=> Shell.pick-query;
-            edited(t) => { Shell.pick-query-changed(t); }
+            text <=> root.query;
+            edited(_) => { root.edited(); }
         }
         pfl := Flickable {
             content-height: plist.preferred-height;
@@ -1407,19 +1432,19 @@ component ProviderPicker inherits Glass {
             plist := VerticalLayout {
                 width: pfl.width;
                 spacing: 2px;
-                for p in Shell.home-picks: PickRow {
+                for p in root.items: PickRow {
                     p: p;
-                    toggle => { Shell.toggle-pick(p.key); }
-                    only => { Shell.pick-only(p.key); Shell.pick-open = false; Shell.page = "home"; Shell.navigated("home"); }
+                    toggle => { root.toggle(p.key); }
+                    only => { root.only(p.key); }
                 }
-                if Shell.home-picks.length == 0: Text { text: "Eşleşen eklenti yok"; color: Ts.text-3; font-size: 12px; horizontal-alignment: center; }
+                if root.items.length == 0: Text { text: "Eşleşen eklenti yok"; color: Ts.text-3; font-size: 12px; horizontal-alignment: center; }
             }
         }
         HorizontalLayout {
             spacing: 8px;
             alignment: end;
-            Btn { label: "Varsayılan"; kind: "ghost"; h: 32px; font-size: 12px; clicked => { Shell.pick-reset(); } }
-            Btn { label: "Seçilileri kaldır"; kind: "secondary"; h: 32px; font-size: 12px; enabled: Shell.pick-count > 0; clicked => { Shell.pick-clear(); } }
+            Btn { label: root.reset-label; kind: "ghost"; h: 32px; font-size: 12px; clicked => { root.reset(); } }
+            Btn { label: "Seçilileri kaldır"; kind: "secondary"; h: 32px; font-size: 12px; enabled: root.count > 0; clicked => { root.clear(); } }
         }
     }
 }
@@ -1823,8 +1848,12 @@ component SearchPage inherits Rectangle {
     property <int> genre;
     property <int> mode;
     property <length> poster-w: clamp(root.width / 7.5, 132px, 178px);
-    // The chosen provider has not answered yet, though the search as a whole reads as settled.
-    property <bool> chip-waiting: Shell.search-state == 2 && Shell.chip >= 0 && Shell.chip < Shell.chips.length && Shell.chips[Shell.chip].state == 0;
+    property <bool> shown: Shell.page == "search";
+    changed shown => {
+        if root.shown { Shell.refresh-search-picks(); } else { Shell.search-pick-open = false; }
+    }
+    property <bool> picking: Shell.search-pick-open;
+    changed picking => { if !root.picking { Shell.apply-search-picks(); } }
     function refresh() {
         Shell.exploring = true;
         Shell.explore(root.tab, root.local, root.genre, root.week);
@@ -1840,7 +1869,8 @@ component SearchPage inherits Rectangle {
         Rectangle {
             height: 52px;
             pill := Rectangle {
-                width: min(parent.width, 680px);
+                x: 0;
+                width: min(parent.width - pick-btn.width - Ts.space-3, 680px);
                 border-radius: self.height / 2;
                 backdrop-blur: min(10px, Ts.glass-blur);
                 background: Ts.glass-strong;
@@ -1869,11 +1899,18 @@ component SearchPage inherits Rectangle {
                         alignment: center;
                         IconBtn { size: 40px; icon: Ti.close; clicked => { Shell.find-title(""); input.focus(); } }
                     }
-                    VerticalLayout {
+                    if root.landing: VerticalLayout {
                         alignment: center;
                         IconBtn { size: 40px; icon: Ti.tune; active: root.filters; clicked => { root.filters = !root.filters; } }
                     }
                 }
+            }
+            pick-btn := Btn {
+                x: pill.width + Ts.space-3; y: (parent.height - self.height) / 2;
+                width: self.preferred-width;
+                icon: Ti.plugins;
+                label: Shell.search-pick-count < Shell.search-pick-total ? "Sağlayıcılar · \{Shell.search-pick-count}/\{Shell.search-pick-total}" : "Sağlayıcılar";
+                clicked => { Shell.search-pick-query = ""; Shell.search-pick-open = true; Shell.refresh-search-picks(); }
             }
         }
         Rectangle {
@@ -1982,18 +2019,6 @@ component SearchPage inherits Rectangle {
                         height: 2px; background: Ts.line;
                         Rectangle { x: 0; width: parent.width * Shell.answered / max(1, Shell.chips.length); background: Ts.accent; }
                     }
-                    if root.filters && Shell.chips.length > 0: Flickable {
-                        height: 32px; content-width: chiprow.preferred-width; content-height: self.height;
-                        chiprow := HorizontalLayout {
-                            spacing: Ts.space-2;
-                            Chip { label: "Tümü"; active: Shell.chip == -1; clicked => { Shell.set-chip(-1); } }
-                            for c[i] in Shell.chips: Chip {
-                                label: c.name; badge: c.state == 0 ? "…" : c.state == 2 ? "hata" : "\{c.count}";
-                                dim: c.state != 1 || c.count == 0; active: Shell.chip == i;
-                                clicked => { Shell.set-chip(i); }
-                            }
-                        }
-                    }
                     Rectangle {
                         vertical-stretch: 1;
                         if Shell.search-state == 3: EmptyState {
@@ -2001,10 +2026,15 @@ component SearchPage inherits Rectangle {
                             body: "Arama için önce Eklentiler sayfasından bir eklenti yükleyin.";
                             action: "Eklentilere git"; act => { Shell.page = "plugins"; Shell.navigated("plugins"); }
                         }
-                        if Shell.search-state == 2 && Shell.results.length == 0 && !root.chip-waiting: EmptyState {
-                            icon: Ti.info; title: "Sonuç bulunamadı"; body: "Farklı bir yazım deneyin ya da sağlayıcı filtresini kaldırın.";
+                        if Shell.search-state == 2 && Shell.results.length == 0: EmptyState {
+                            icon: Ti.info; title: "Sonuç bulunamadı"; body: "Farklı bir yazım deneyin ya da daha fazla sağlayıcı seçin.";
                         }
-                        if (Shell.search-state == 1 || root.chip-waiting) && Shell.results.length == 0: Rectangle {
+                        if Shell.search-state == 4: EmptyState {
+                            icon: Ti.plugins; title: "Sağlayıcı seçilmedi";
+                            body: "Aramada en az bir sağlayıcı seçili olmalı.";
+                            action: "Tümünü seç"; act => { Shell.search-pick-all(true); Shell.apply-search-picks(); }
+                        }
+                        if Shell.search-state == 1 && Shell.results.length == 0: Rectangle {
                             clip: true;
                             for i in ceil(self.width / (root.poster-w + Ts.space-4)): Skeleton {
                                 x: Ts.space-2 + i * (root.poster-w + Ts.space-4);
@@ -2014,7 +2044,7 @@ component SearchPage inherits Rectangle {
                                 on-screen: Shell.page == "search";
                             }
                         }
-                        if Shell.results.length > 0 && root.mode == 0 && Shell.chip < 0: Rectangle {
+                        if Shell.results.length > 0 && root.mode == 0: Rectangle {
                             grouped-motion := ScrollActivity { position: grouped.content-y; }
                             grouped := ListView {
                                 for group in Shell.groups: CardShelf {
@@ -2023,7 +2053,7 @@ component SearchPage inherits Rectangle {
                                 }
                             }
                         }
-                        if Shell.results.length > 0 && (root.mode == 1 || Shell.chip >= 0): Rectangle {
+                        if Shell.results.length > 0 && root.mode == 1: Rectangle {
                             grid-motion := ScrollActivity { position: grid.content-y; }
                             grid := ListView {
                                 property <int> cols: max(2, floor(self.width / 172px));
@@ -2048,6 +2078,25 @@ component SearchPage inherits Rectangle {
                 }
             }
         }
+    }
+    if Shell.search-pick-open: TouchArea { clicked => { Shell.search-pick-open = false; } }
+    picker-motion := Presence { active: Shell.search-pick-open; }
+    if picker-motion.mounted: ProviderPicker {
+        transform-origin: { x: 24px, y: 0px };
+        opacity: picker-motion.progress; transform-scale: picker-motion.scale;
+        if !picker-motion.active: TouchArea {}
+        x: clamp(pill.width + Ts.space-3, 0px, max(0px, root.width - self.width));
+        y: Ts.page-inset + 60px;
+        width: min(380px, root.width); height: min(540px, root.height - self.y - 16px);
+        title: "Aramada göster"; reset-label: "Tümünü seç";
+        items: Shell.search-picks; count: Shell.search-pick-count; total: Shell.search-pick-total;
+        query <=> Shell.search-pick-query;
+        edited => { Shell.refresh-search-picks(); }
+        toggle(k) => { Shell.toggle-search-pick(k); }
+        only(k) => { Shell.search-pick-only(k); Shell.search-pick-open = false; }
+        reset => { Shell.search-pick-all(true); }
+        clear => { Shell.search-pick-all(false); }
+        close => { Shell.search-pick-open = false; }
     }
 }
 
@@ -3012,6 +3061,7 @@ export component AppShell inherits Rectangle {
     function dismiss() {
         root.profile-open = false;
         Shell.pick-open = false;
+        Shell.search-pick-open = false;
         fs.focus();
     }
 
@@ -3056,7 +3106,7 @@ export component AppShell inherits Rectangle {
             }
             if (e.text == Key.F11) { root.key(Key.F11, false, false, false); return accept; }
             if (e.text == Key.Escape) {
-                if (root.profile-open || Shell.pick-open) { root.dismiss(); return accept; }
+                if (root.profile-open || Shell.pick-open || Shell.search-pick-open) { root.dismiss(); return accept; }
                 if (Shell.page == "detail") { Shell.page = Shell.detail-from; return accept; }
                 if (Shell.page == "plugins" && Shell.plugin-repo != "") { Shell.close-repo(); return accept; }
                 if (Shell.page != "home") { root.go("home"); return accept; }
@@ -3204,7 +3254,7 @@ export component AppShell inherits Rectangle {
             compact: root.width < 1260px;
             go(p) => { root.go(p); }
         }
-        if !root.fullscreen || !Shell.chrome-open: Frost {
+        if (!root.fullscreen || !Shell.chrome-open) && Shell.page != "search": Frost {
             width: root.narrow ? 40px : min(148px, root.width / 2 - 204px - root.caption-space);
             height: 40px; y: 14px;
             x: root.width - self.width - 68px - root.caption-space;
@@ -3239,6 +3289,15 @@ export component AppShell inherits Rectangle {
             if !picker-motion.active: TouchArea {}
             x: root.width - self.width - 16px; y: 68px;
             width: 380px; height: min(540px, root.height - 84px);
+            title: "Ana sayfayı özelleştir"; reset-label: "Varsayılan";
+            items: Shell.home-picks; count: Shell.pick-count; total: Shell.pick-total;
+            query <=> Shell.pick-query;
+            edited => { Shell.pick-query-changed(Shell.pick-query); }
+            toggle(k) => { Shell.toggle-pick(k); }
+            only(k) => { Shell.pick-only(k); Shell.pick-open = false; Shell.page = "home"; Shell.navigated("home"); }
+            reset => { Shell.pick-reset(); }
+            clear => { Shell.pick-clear(); }
+            close => { Shell.pick-open = false; }
         }
         RevealWindowControls {
             x: root.width - self.width - 14px;

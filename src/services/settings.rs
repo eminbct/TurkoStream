@@ -109,6 +109,10 @@ pub struct PlayerSettings {
     /// customised (the first few providers that have a home page).
     #[serde(default)]
     pub home_providers: Option<Vec<String>>,
+    /// Providers left out of the search, by provider name. Kept as exclusions so
+    /// a newly installed provider is searched without another visit here.
+    #[serde(default)]
+    pub search_off: Vec<String>,
     /// Display profile id (see `services::video::PROFILES`); "original" = neutral.
     #[serde(default = "default_profile")]
     pub display_profile: String,
@@ -330,6 +334,7 @@ impl Default for PlayerSettings {
             language_chosen: false,
             controls_hide_secs: default_hide_secs(),
             home_providers: None,
+            search_off: Vec::new(),
             display_profile: default_profile(),
             custom_color: [0; 4],
             vision: Default::default(),

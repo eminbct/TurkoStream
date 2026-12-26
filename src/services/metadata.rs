@@ -63,6 +63,8 @@ pub struct Record {
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub original: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub imdb: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub complete_search: bool,
     pub year: i64,

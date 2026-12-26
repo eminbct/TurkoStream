@@ -168,6 +168,13 @@ pub(crate) fn analysis_epoch() -> u64 {
     ANALYSIS_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Like `ANALYSIS_EPOCH`, but a seek leaves it alone: for work on the whole
+/// file, which the playing position does not concern.
+static MEDIA_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn media_epoch() -> u64 {
+    MEDIA_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 static ENTRY: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static LAST_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -567,6 +574,7 @@ fn run_loop(mpv: &MpvPlayer, app: &AppState, sink: &EventSink) {
             MPV_EVENT_START_FILE => {
                 super::motion_trace::discontinuity("open");
                 ANALYSIS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                MEDIA_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 crate::services::fusion::sync::new_media();
                 pending_timepos = None;
                 if !evt.data.is_null() {
@@ -588,6 +596,7 @@ fn run_loop(mpv: &MpvPlayer, app: &AppState, sink: &EventSink) {
                     continue;
                 }
                 ANALYSIS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                MEDIA_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 crate::services::fusion::sync::new_media();
                 has_file = false;
                 next_sample = None;

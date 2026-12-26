@@ -241,11 +241,17 @@ pub fn merge(cands: &[Segment], duration: f64) -> Vec<Segment> {
             by.len()
         };
         let mut v: Vec<(usize, Segment)> = v.iter().map(|s| (support(s), s.clone())).collect();
+        // What a candidate is worth with its backing: two databases that agree
+        // weigh as much as one sure source, and more once it stands alone.
+        let eff = |n: usize, s: &Segment| if n > 0 { s.confidence.up() } else { s.confidence };
+        // Credits keep the plain order: a sure earlier start is no less safe.
+        let weight = |n: usize, s: &Segment| if kind.is_skip() { eff(n, s) } else { s.confidence };
         v.sort_by(|(na, a), (nb, b)| {
             (b.source == Source::User)
                 .cmp(&(a.source == Source::User))
-                .then(b.confidence.cmp(&a.confidence))
+                .then(weight(*nb, b).cmp(&weight(*na, a)))
                 .then(nb.cmp(na))
+                .then(b.confidence.cmp(&a.confidence))
                 .then(b.duration_checked.cmp(&a.duration_checked))
                 .then(b.source.priority().cmp(&a.source.priority()))
         });
@@ -256,7 +262,7 @@ pub fn merge(cands: &[Segment], duration: f64) -> Vec<Segment> {
             continue;
         }
         let supported = best_support > 0;
-        let eff = if supported { best.confidence.up() } else { best.confidence };
+        let eff = eff(best_support, &best);
         // A lone dissenter: the chosen segment has independent backing (or is
         // this file's own chapter/learned record), the dissenter has none and
         // did not check this cut.
@@ -270,13 +276,27 @@ pub fn merge(cands: &[Segment], duration: f64) -> Vec<Segment> {
         // it too, even from a weak source, unless that source is a lone one
         // against backed credits: the rule alone does not decide.
         let far = |n: usize, o: &Segment| kind == Kind::Outro && o.start > best.start + OUTRO_FAR && !(o.confidence == Confidence::Low && lone(n, o));
-        let contested = v.iter().any(|(n, o)| other(o) && ((o.confidence >= Confidence::Medium && threatens(&best, o)) || far(*n, o)));
+        // Repeated audio/picture covers only what the compared episodes share,
+        // so its end is a lower bound. Against two independent sources that
+        // agree on both bounds (and whose start it confirms) an earlier end
+        // is no evidence of story.
+        let partial = |o: &Segment| {
+            matches!(kind, Kind::Intro | Kind::Recap)
+                && matches!(o.source, Source::Learned | Source::Fingerprint | Source::VisualFingerprint)
+                && supported
+                && best.explicit_end
+                && (o.start - best.start).abs() <= 3.0
+                && o.end < best.end
+                && v.iter().any(|(_, x)| other(x) && x.source != o.source && x.explicit_end && agree(&best, x))
+        };
+        let contested = v.iter().any(|(n, o)| other(o) && !partial(o) && ((o.confidence >= Confidence::Medium && threatens(&best, o)) || far(*n, o)));
         // Intro/recap: credible ends that disagree around the same start,
         // unless the dissenter is a lone, weaker voice against backed ends.
         let ends_conflict = matches!(kind, Kind::Intro | Kind::Recap)
             && best.explicit_end
             && v.iter().any(|(n, o)| {
                 other(o)
+                    && !partial(o)
                     && o.confidence >= Confidence::Medium
                     && o.explicit_end
                     && (o.start - best.start).abs() <= 3.0
@@ -309,7 +329,55 @@ pub fn merge(cands: &[Segment], duration: f64) -> Vec<Segment> {
         }
         out.push(best);
     }
+    settle_head(&mut out);
     out
+}
+
+/// How much of the shorter-or-longer pair must be common for an intro and a
+/// recap to be two names of one stretch (overlap / union).
+const SAME_STRETCH: f64 = 0.6;
+/// A leftover shorter than this after trimming is no segment of its own.
+const MIN_LEFTOVER: f64 = 5.0;
+
+/// One name per stretch of the head. Sources are merged per kind, so a
+/// database that files the opening under "recap" would survive next to the
+/// real intro: the button says "özeti atla" over the opening, and once the
+/// intro is skipped the rest of the "recap" is offered (or skipped) again.
+///
+/// - Nearly the same stretch: only the better-evidenced name stays; at equal
+///   evidence it is the intro (most episodes have one, few have a recap).
+/// - Partly common: the surer one (then the shorter, more specific one) keeps
+///   its bounds, the other keeps only what lies outside it.
+fn settle_head(out: &mut Vec<Segment>) {
+    let (Some(i), Some(r)) = (out.iter().position(|s| s.kind == Kind::Intro), out.iter().position(|s| s.kind == Kind::Recap)) else { return };
+    let (a, b) = (&out[i], &out[r]);
+    let common = a.end.min(b.end) - a.start.max(b.start);
+    if common <= 0.0 {
+        return;
+    }
+    let rank = |s: &Segment| (s.source == Source::User, s.confidence);
+    if common / (a.end.max(b.end) - a.start.min(b.start)) >= SAME_STRETCH {
+        let drop = if rank(b) > rank(a) { i } else { r };
+        tracing::info!(kept = out[i + r - drop].kind.label(), dropped = out[drop].kind.label(), start = out[drop].start, end = out[drop].end, "smartskip: one stretch under two names");
+        out.remove(drop);
+        return;
+    }
+    let len = |s: &Segment| s.end - s.start;
+    let recap_keeps = rank(b).cmp(&rank(a)).then(len(a).total_cmp(&len(b))).is_gt();
+    let (keep, cut) = if recap_keeps { (r, i) } else { (i, r) };
+    let (ks, ke, kc) = (out[keep].start, out[keep].end, out[keep].confidence);
+    let c = &mut out[cut];
+    if ks - c.start >= c.end - ke {
+        c.end = ks;
+        c.explicit_end = true;
+    } else {
+        c.start = ke;
+    }
+    // One of its bounds is now the other segment's: no surer than that.
+    c.confidence = c.confidence.min(kc);
+    if len(c) < MIN_LEFTOVER {
+        out.remove(cut);
+    }
 }
 
 /// Whether nothing worth watching follows the outro, so advancing early loses
@@ -540,9 +608,14 @@ impl Flow {
         })
     }
 
-    /// The same part of the episode was already skipped (any refinement of it).
+    /// The same part of the episode was already skipped: any refinement of it,
+    /// or the same stretch arriving later under the other name (a database
+    /// answering "recap" after the intro was skipped).
     fn was_skipped(&self, s: &Segment) -> bool {
-        self.skipped.iter().any(|&(k, a, b)| k == s.kind && s.start < b && a < s.end)
+        self.skipped.iter().any(|&(k, a, b)| {
+            let common = s.end.min(b) - s.start.max(a);
+            common > 0.0 && (k == s.kind || common >= (s.end - s.start) * 0.5)
+        })
     }
 
     /// Why the segment playing at `t` is a button only (diagnostics), or
@@ -791,6 +864,67 @@ mod tests {
 
     fn cfg() -> FlowCfg {
         FlowCfg { auto_intro: true, auto_next: true, countdown: 5.0, outro_countdown: 4.0, first_of_season_watch: false, has_next: true }
+    }
+
+    /// Real cases (Game of Thrones): the opening came as "Özet" from one
+    /// source and as intro from the others.
+    #[test]
+    fn one_stretch_has_one_name() {
+        use Confidence::{High, Medium};
+        for (intro, recap) in [((5.56, 114.6), (0.0, 103.8)), ((6.0, 105.0), (0.0, 82.5)), ((0.0, 110.2), (17.0, 107.0)), ((4.3, 48.4), (0.079, 51.6))] {
+            for (ci, cr, want) in [(High, High, Kind::Intro), (High, Medium, Kind::Intro), (Medium, Medium, Kind::Intro), (Medium, High, Kind::Recap)] {
+                let m = merge(&[seg(Kind::Intro, intro.0, intro.1, Source::IntroDb, ci), seg(Kind::Recap, recap.0, recap.1, Source::SkipDb, cr)], 3300.0);
+                assert_eq!(m.iter().map(|s| s.kind).collect::<Vec<_>>(), [want], "{intro:?} {recap:?} {ci:?} {cr:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_recap_before_the_intro_stays_and_does_not_reach_into_it() {
+        use Confidence::{High, Medium};
+        // Separate: untouched.
+        let m = merge(&[seg(Kind::Recap, 0.0, 24.1, Source::SkipDb, High), seg(Kind::Intro, 195.8, 302.5, Source::IntroDb, High)], 3300.0);
+        assert_eq!(m.len(), 2);
+        // "Recap" that also covers the opening is cut at the intro.
+        let m = merge(&[seg(Kind::Recap, 0.0, 160.0, Source::SkipDb, High), seg(Kind::Intro, 90.0, 160.0, Source::IntroDb, High)], 3300.0);
+        assert_eq!(m.iter().map(|s| (s.kind, s.start, s.end)).collect::<Vec<_>>(), [(Kind::Intro, 90.0, 160.0), (Kind::Recap, 0.0, 90.0)]);
+        // An unsure intro never moves a sure recap, and the other way round.
+        let m = merge(&[seg(Kind::Recap, 0.0, 60.0, Source::SkipDb, High), seg(Kind::Intro, 40.0, 140.0, Source::IntroDb, Medium)], 3300.0);
+        assert_eq!(m.iter().map(|s| (s.kind, s.start, s.end, s.confidence)).collect::<Vec<_>>(), [(Kind::Intro, 60.0, 140.0, Medium), (Kind::Recap, 0.0, 60.0, High)]);
+    }
+
+    /// The other name arriving after the skip must not skip or offer again.
+    #[test]
+    fn a_late_second_name_never_skips_twice() {
+        let mut f = Flow::new(vec![seg(Kind::Intro, 5.0, 105.0, Source::IntroDb, Confidence::High)], 3300.0, cfg());
+        assert_eq!(run(&mut f, 0.0, 60.0).1 .1, Cmd::Seek(105.0));
+        f.set_segments(vec![seg(Kind::Recap, 0.0, 118.0, Source::SkipDb, Confidence::High)], 3300.0);
+        let (_, last) = run(&mut f, 105.0, 118.0);
+        assert_eq!(last, (View::Hidden, Cmd::None));
+        // A real intro after a skipped recap still works.
+        let mut f = Flow::new(vec![seg(Kind::Recap, 0.0, 60.0, Source::SkipDb, Confidence::High), seg(Kind::Intro, 60.0, 150.0, Source::SkipDb, Confidence::High)], 3300.0, cfg());
+        assert_eq!(run(&mut f, 0.0, 30.0).1 .1, Cmd::Seek(60.0));
+        assert_eq!(run(&mut f, 60.0, 90.0).1 .1, Cmd::Seek(150.0));
+    }
+
+    /// A fingerprint that caught only the first half of the opening does not
+    /// make the skip land in the middle of it when two databases agree.
+    #[test]
+    fn a_partial_fingerprint_does_not_shorten_an_agreed_intro() {
+        for src in [Source::Fingerprint, Source::Learned] {
+            let m = merge(
+                &[
+                    seg(Kind::Intro, 4.3, 48.4, src, Confidence::High),
+                    seg(Kind::Intro, 6.0, 109.0, Source::IntroDb, Confidence::Medium),
+                    seg(Kind::Intro, 5.5, 108.0, Source::TheIntroDb, Confidence::Medium),
+                ],
+                3300.0,
+            );
+            assert_eq!((m[0].start, m[0].end, m[0].confidence), (6.0, 109.0, Confidence::High), "{src:?}");
+        }
+        // One database alone proves nothing: the earlier end, as a button.
+        let m = merge(&[seg(Kind::Intro, 4.3, 48.4, Source::Fingerprint, Confidence::High), seg(Kind::Intro, 6.0, 109.0, Source::IntroDb, Confidence::Medium)], 3300.0);
+        assert_eq!(m[0].end, 48.4);
     }
 
     #[test]

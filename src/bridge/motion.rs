@@ -32,6 +32,8 @@ use crate::state::{AppState, MpvState};
 use crate::{MainWindow, MotionState};
 
 const LABEL: &str = "@kmotion";
+/// GPU downscale to the screen's size in front of `LABEL`.
+const SIZE_LABEL: &str = "@kmotionup";
 const TICK_EVERY: Duration = Duration::from_secs(2);
 /// Open-SVPFlow's first frames wait for OpenCL/Python warmup: give it three
 /// ticks before low-output readings count against it.
@@ -232,8 +234,32 @@ fn restore_seek_after_svp(mpv: &MpvPlayer) {
     }
 }
 
+/// The GPU rejected the downscale before the copy: shrink in the script instead.
+static GPU_FIT_FAILED: AtomicBool = AtomicBool::new(false);
+/// `SIZE_LABEL` is in the chain.
+static GPU_FIT_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the decoder's frames are D3D11 textures, so the downscale can run
+/// before the copy to system memory. Leaves a copy-back mode set by Motion.
+fn gpu_frames(mpv: &MpvPlayer) -> bool {
+    if GPU_FIT_FAILED.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !restore_hwdec(mpv) {
+        return mpv.get_property_string("hwdec-current").is_ok_and(|v| v == "d3d11va");
+    }
+    // The decoder restarts; its mode is unknown until the next frame.
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let cur = mpv.get_property_string("hwdec-current").unwrap_or_default();
+        if !cur.is_empty() && !cur.contains("copy") {
+            return cur == "d3d11va";
+        }
+    }
+    false
+}
+
 fn switch_hwdec_for_svp(mpv: &MpvPlayer) {
-    switch_seek_for_svp(mpv);
     let mut guard = SAVED_HWDEC.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.is_some() {
         return;
@@ -267,23 +293,30 @@ fn wait_copyback(mpv: &MpvPlayer) {
 
 fn restore_hwdec_after_svp(mpv: &MpvPlayer) {
     restore_seek_after_svp(mpv);
+    restore_hwdec(mpv);
+}
+
+/// `true` when a copy-back mode set by Motion was undone.
+fn restore_hwdec(mpv: &MpvPlayer) -> bool {
     let saved = SAVED_HWDEC.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     if let Some(orig) = saved {
         if mpv.set::<&str>("hwdec", &orig).is_ok() {
             crate::mpv::motion_trace::change("motion hwdec restore");
             tracing::info!(hwdec = %orig, "motion: hwdec restored");
+            return true;
         }
     }
+    false
 }
 
-fn write_svp_script(seq: u64, quality: Quality, rate: SvpRate, rife_fps: Option<f64>) -> Result<PathBuf, std::io::Error> {
+fn write_svp_script(seq: u64, quality: Quality, rate: SvpRate, rife_fps: Option<f64>, shrink: Option<mo::Fit>) -> Result<PathBuf, std::io::Error> {
     let dir = crate::brand::data_dir().join("motion");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("open-svpflow-{}-{seq}.vpy", std::process::id()));
     let script = if let Some(fps) = rife_fps {
         let dll = crate::mpv::ffi::rife_path().ok_or_else(|| std::io::Error::other("RIFE modeli veya DLL doğrulanamadı"))?;
-        mo::rife_script(&dll, fps, quality)
-    } else { mo::svp_script(quality, rate) };
+        mo::rife_script(&dll, fps, quality, shrink)
+    } else { mo::svp_script(quality, rate, shrink) };
     std::fs::write(&path, script)?;
     Ok(path)
 }
@@ -351,7 +384,13 @@ fn read_source(mpv: &MpvPlayer, filter_active: bool, prev_fps: f64) -> Source {
     );
     let fps = mo::pick_source_fps(container, demux, est, filter_active, prev_fps);
     let dv = super::fusion_visual::DvInfo::read(mpv);
+    #[cfg(windows)]
+    let (screen_w, screen_h) = crate::win::monitor_size().unwrap_or_default();
+    #[cfg(not(windows))]
+    let (screen_w, screen_h) = (0, 0);
     Source {
+        screen_w,
+        screen_h,
         fps,
         reported_fps: mo::pick_source_fps(container, demux, 0.0, false, 0.0),
         display_fps: super::video::refresh(mpv).map_or(0., |v| v.0),
@@ -393,7 +432,8 @@ fn read_sample(mpv: &MpvPlayer, check_recovery: bool) -> (Sample, crate::bridge:
 /// naming it, which would read as the filter failing. Also cleans up any
 /// temporary Open-SVPFlow `.vpy` file and restores `hwdec` when needed.
 fn remove_filters(mpv: &MpvPlayer, svp_script: Option<PathBuf>, restore_hwdec: bool) {
-    let removed = mpv.command(&["vf", "remove", LABEL]).is_ok();
+    let labels = if GPU_FIT_ACTIVE.swap(false, Ordering::Relaxed) { format!("{SIZE_LABEL},{LABEL}") } else { LABEL.to_owned() };
+    let removed = mpv.command(&["vf", "remove", &labels]).is_ok();
     crate::mpv::motion_trace::change(if removed { "motion vf remove" } else { "motion vf remove failed" });
     remove_svp_script(svp_script);
     if restore_hwdec {
@@ -443,7 +483,7 @@ impl Rt {
                 }
                 g => {
                     tracing::debug!(quality = q.id(), had = g.is_some(), src = self.plan.source_fps, target = self.plan.target_fps, "motion: governor (re)start");
-                    *g = Some(Governor::for_plan(q, self.plan.source_fps, self.plan.target_fps, s, self.src.h));
+                    *g = Some(Governor::for_plan(q, self.plan.source_fps, self.plan.target_fps, s));
                 }
             }
         } else {
@@ -594,7 +634,7 @@ fn apply_after_read(seq: u64, src: Source, measured: f64) {
         Done(bool),
         Write {
             remove_prev: Option<Option<PathBuf>>,
-            want: Option<(String, Quality, SvpRate)>,
+            want: Option<(String, Quality, SvpRate, Option<mo::Fit>)>,
             target_fps: f64,
         },
     }
@@ -652,13 +692,13 @@ fn apply_after_read(seq: u64, src: Source, measured: f64) {
         }
 
         let want = rt.plan.filter.as_ref().zip(rt.plan.svp_rate).map(|(f, r)| {
-            (f, rt.plan.quality.unwrap_or(Quality::Balanced), r)
+            (f, rt.plan.quality.unwrap_or(Quality::Balanced), r, rt.plan.fit)
         });
         let cur = rt.applied.as_ref().map(|a| &a.filter);
-        if want.as_ref().map(|(f, _, _)| *f) != cur {
+        if want.as_ref().map(|(f, ..)| *f) != cur {
             Step::Write {
                 remove_prev: rt.applied.as_ref().map(|a| a.svp_script.clone()),
-                want: want.map(|(f, q, r)| (f.clone(), q, r)),
+                want: want.map(|(f, q, r, fit)| (f.clone(), q, r, fit)),
                 target_fps: rt.plan.target_fps,
             }
         } else {
@@ -680,25 +720,43 @@ fn apply_after_read(seq: u64, src: Source, measured: f64) {
         }
         Step::Write { remove_prev, want, target_fps } => {
             let want_for_worker = want.clone();
-            let rife_fps = want.as_ref().filter(|(f, _, _)| f.starts_with("rife:"))
+            let rife_fps = want.as_ref().filter(|(f, ..)| f.starts_with("rife:"))
                 .map(|_| RT.with_borrow(|rt| rt.plan.source_fps));
             io::call(
                 &mpv,
                 move |m| {
                     let want_svp = want_for_worker.is_some();
+                    let fresh = remove_prev.is_none();
                     if let Some(prev_script) = remove_prev {
                         // Keep `auto-copy` hwdec if we are replacing one Open-SVPFlow config with another.
                         remove_filters(m, prev_script, !want_svp);
                     } else if !want_svp {
                         restore_hwdec_after_svp(m);
                     }
-                    let (add_ok, script_path) = if let Some((_, quality, rate)) = want_for_worker {
-                        switch_hwdec_for_svp(m);
-                        wait_copyback(m);
-                        match write_svp_script(seq, quality, rate, rife_fps) {
+                    let (add_ok, script_path) = if let Some((_, quality, rate, fit)) = want_for_worker {
+                        switch_seek_for_svp(m);
+                        // Shrink on the GPU, before the frames are copied out of it.
+                        let on_gpu = fit.filter(|_| gpu_frames(m));
+                        if on_gpu.is_none() {
+                            switch_hwdec_for_svp(m);
+                            wait_copyback(m);
+                        }
+                        match write_svp_script(seq, quality, rate, rife_fps, fit.filter(|_| on_gpu.is_none())) {
                             Ok(path) => {
                                 let vf = mo::motion_vf_string(&path.to_string_lossy(), rife_fps.is_some());
-                                let add_ok = m.command(&["vf", "add", &format!("{LABEL}:{vf}")]).is_ok();
+                                let size = on_gpu.map_or_else(String::new, |f| format!("{SIZE_LABEL}:d3d11vpp=scale={},", f.scale));
+                                let add_ok = m.command(&["vf", "add", &format!("{size}{LABEL}:{vf}")]).is_ok();
+                                GPU_FIT_ACTIVE.store(add_ok && on_gpu.is_some(), Ordering::Relaxed);
+                                if !add_ok && on_gpu.is_some() {
+                                    GPU_FIT_FAILED.store(true, Ordering::Relaxed);
+                                }
+                                // The copy-back switch restarts the decoder with an exact
+                                // refresh seek. This path keeps the decoder, so the clock
+                                // runs on while the script loads and frames arrive late.
+                                if add_ok && on_gpu.is_some() && fresh {
+                                    let _ = m.command(&["seek", "0", "relative+exact"]);
+                                }
+                                tracing::info!(size = ?fit.map(|f| (f.w, f.h)), gpu = on_gpu.is_some(), "motion: working size");
                                 crate::mpv::motion_trace::change(if add_ok {
                                     "motion svp vf add"
                                 } else {
@@ -738,7 +796,7 @@ fn apply_after_read(seq: u64, src: Source, measured: f64) {
                     (add_ok, script_path)
                 },
                 move |(add_ok, script_path)| {
-                    let applied = want.map(|(filter, _, _)| Applied { filter, svp_script: script_path });
+                    let applied = want.map(|(filter, ..)| Applied { filter, svp_script: script_path });
                     apply_after_write(seq, applied, add_ok);
                 },
             );
@@ -820,7 +878,7 @@ fn tick() {
         let g = rt.governor.as_ref()?;
         let check_recovery = !rt.paused_for_cache && rt.gate.skip == 0
             && g.recovery_candidate().is_some_and(|q| {
-                q >= Quality::for_height(rt.src.h) && !rt.cache.as_ref().is_some_and(|c| c.failed(&rt.key, q))
+                q >= Quality::AUTO && !rt.cache.as_ref().is_some_and(|c| c.failed(&rt.key, q))
             });
         let mpv = rt.ctx.as_ref()?.mpv.clone();
         if mpv.get().is_err() {
@@ -1130,20 +1188,27 @@ pub(crate) fn on_filter_error(text: &str) {
         let mpv = rt.ctx.as_ref().map(|c| c.mpv.clone());
         let applied = rt.take_applied();
         rt.governor = None;
+        // Shrinking on the GPU is an optimisation; without it Motion still
+        // works, so only the next failure stops it for this file.
+        if GPU_FIT_ACTIVE.load(Ordering::Relaxed) && !GPU_FIT_FAILED.swap(true, Ordering::Relaxed) {
+            return Some((mpv, applied, None));
+        }
         // A transient input/driver error says nothing about the next file,
         // including another file in the same resolution bucket.
         let reason = mo::StopReason::FilterError(text.chars().take(160).collect());
         crate::mpv::motion_trace::event("filter error");
         let note = reason.note();
         rt.stop = Some(reason);
-        Some((mpv, applied, note))
+        Some((mpv, applied, Some(note)))
     });
     if let Some((mpv, applied, note)) = handled {
         if let (Some(mpv), Some(a)) = (mpv, applied) {
             io::exec(&mpv, move |m| remove_filters(m, a.svp_script, true));
         }
         apply_now();
-        with_ui(|ui| ui.set_toast(note.into()));
+        if let Some(note) = note {
+            with_ui(|ui| ui.set_toast(note.into()));
+        }
     }
 }
 

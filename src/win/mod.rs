@@ -34,7 +34,7 @@ mod windows;
 pub use windows::{
     adopt_host, apply_initial_placement, attach_ui, capture_placement, dialog_needs_owner,
     dwm_refresh_hz, hide_all, host_handle, is_fullscreen, is_maximized, minimize,
-    monitor_refresh_hz, reveal,
+    monitor_refresh_hz, monitor_size, reveal,
     set_always_on_top, set_cursor_hidden, set_drop_handler, set_edge_handler, set_f11_handler, set_overlay_bypass,
     set_placement_handler, set_reduce_motion, set_theme_handler, set_wake_handler, set_window_state_handler,
     start_drag, system_dark, toggle_fullscreen, toggle_maximize, OverlayWake,

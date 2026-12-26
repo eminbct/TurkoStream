@@ -26,12 +26,14 @@ use crate::MainWindow;
 /// OpenGL underlay (`video_render`), whose render context is created lazily in
 /// the rendering notifier. Once mpv is up, requests a redraw (so the notifier
 /// fires and builds the render context); the CLI file is then opened from
-/// `video_render::install`'s `on_ready`.
+/// `video_render::install`'s `on_ready`. On Windows there is no render context to
+/// wait for: `on_ready` runs here, once mpv exists and its events are flowing.
 pub(crate) fn spawn_mpv(
     weak: slint::Weak<MainWindow>,
     mpv_state: Arc<MpvState>,
     app_state: Arc<AppState>,
     video_window: Option<i64>,
+    on_ready: impl FnOnce() + Send + 'static,
 ) {
     std::thread::spawn(move || {
         let mpv = match crate::bridge::motion::new_player(video_window, &app_state) {
@@ -100,6 +102,7 @@ pub(crate) fn spawn_mpv(
         let Ok(mpv_arc) = mpv_state.get().map(Arc::clone) else { return };
         let sink = make_sink(weak.clone(), mpv_state.clone(), app_state.clone());
         start_event_loop(mpv_arc, app_state.clone(), sink);
+        on_ready();
 
         // Kick one redraw so the rendering notifier fires now that mpv exists
         // and builds the render context (which is what makes mpv's vo usable —

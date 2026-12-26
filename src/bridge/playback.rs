@@ -26,6 +26,31 @@ pub(crate) const BACK_BUFFER_DEFAULT: &str = "50MiB";
 /// been played stays reachable (about 55 min of a 2.5 GB 3 h film, 90 s of a
 /// 4K remux). Memory, not disk: mpv's disk cache file only grows.
 const BACK_BUFFER_CACHE_ONLY: &str = "768MiB";
+/// The played part a subtitle sync listens to on a line without spare
+/// bandwidth, only while it does.
+const BACK_BUFFER_LISTEN: i64 = 160 << 20;
+
+/// Keeps more of the played part while it lives, then puts the old limit back.
+pub(crate) struct KeepPlayed(Arc<MpvPlayer>, Option<i64>);
+
+impl KeepPlayed {
+    pub(crate) fn start(mpv: &Arc<MpvPlayer>) -> Self {
+        let old = mpv.get::<i64>("demuxer-max-back-bytes").ok().filter(|n| *n < BACK_BUFFER_LISTEN);
+        if old.is_some() {
+            let _ = mpv.set("demuxer-max-back-bytes", BACK_BUFFER_LISTEN);
+        }
+        Self(mpv.clone(), old)
+    }
+}
+
+impl Drop for KeepPlayed {
+    fn drop(&mut self) {
+        let ours = self.0.get::<i64>("demuxer-max-back-bytes").is_ok_and(|n| n == BACK_BUFFER_LISTEN);
+        if let Some(old) = self.1.filter(|_| ours) {
+            let _ = self.0.set("demuxer-max-back-bytes", old);
+        }
+    }
+}
 
 pub(crate) fn seek_cap() -> Seek {
     match SEEK_CAP.load(Ordering::Relaxed) {
@@ -459,6 +484,8 @@ pub(crate) struct NetBudget {
 const DRAINING: f64 = -0.5;
 /// Buffered seconds the seek-bar preview needs (no slope or hysteresis rule).
 const THUMB_MIN_BUFFER_S: f64 = 6.0;
+/// Buffered seconds a small subtitle text read needs.
+const TEXT_MIN_BUFFER_S: f64 = 3.0;
 /// Arriving at less than this many times the media's own rate is no spare
 /// capacity for background work.
 const SPARE: f64 = 1.25;
@@ -559,6 +586,16 @@ pub(crate) fn may_read(mpv: &MpvPlayer, who: Helper) -> bool {
     let mut budget = BUDGET.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if epoch != crate::mpv::events::analysis_epoch() { return false; }
     budget.admit_epoch(epoch, &s, who)
+}
+
+/// Whether a few small text files (a stream's own subtitle segments) may be
+/// read: from the first buffered seconds on, not while playback stalls.
+pub(crate) fn may_read_text(mpv: &MpvPlayer) -> bool {
+    text_allowed(&sample(mpv, None))
+}
+
+fn text_allowed(s: &NetSample) -> bool {
+    !s.network || !s.paused_for_cache && (s.idle || s.cache_s >= TEXT_MIN_BUFFER_S)
 }
 
 /// Whether remote helper reads in flight must stop (`NetBudget::must_stop`).
@@ -992,6 +1029,16 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
 #[cfg(test)]
 mod resume_tests {
     use super::*;
+
+    #[test]
+    fn subtitle_text_reads_start_early_but_never_in_a_stall() {
+        assert!(!text_allowed(&net(1.0, 0.0)));
+        assert!(text_allowed(&net(3.0, 0.0)));
+        assert!(!NetBudget::default().admit(&net(3.0, 0.0), Helper::Fusion));
+        assert!(!text_allowed(&NetSample { paused_for_cache: true, ..net(30.0, 0.0) }));
+        assert!(text_allowed(&NetSample { idle: true, ..net(0.0, 0.0) }));
+        assert!(text_allowed(&NetSample::default()));
+    }
 
     fn net(cache_s: f64, t: f64) -> NetSample {
         // 4 MB/s arriving for a 1 MB/s stream: spare capacity.

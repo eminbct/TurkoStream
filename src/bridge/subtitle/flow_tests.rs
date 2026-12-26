@@ -55,6 +55,9 @@ struct Fake {
     reference_at: Option<usize>,
     /// Paths whose timing `sync` cannot prove.
     unsynced: Vec<&'static str>,
+    /// Paths a proven subtitle of another language settles.
+    known: Vec<&'static str>,
+    judged: Vec<&'static str>,
 }
 impl Fake {
     async fn drive(&mut self, s: &PlayerSettings, tracks: &[TrackInfo]) {
@@ -203,6 +206,12 @@ impl Io for Fake {
             AutoSync::InSync
         })
     }
+    async fn sync_known(&mut self, p: &Path) -> Option<AutoSync> {
+        self.known.iter().any(|k| Path::new(k) == p).then(|| AutoSync::Synced(p.with_extension("fixed.srt")))
+    }
+    fn judged(&self, p: &Path) -> Option<&'static str> {
+        self.judged.iter().any(|j| Path::new(j) == p).then_some(UNVERIFIED)
+    }
     fn aligned_source(&mut self, original: &str, aligned: PathBuf) {
         self.calls.push(format!("aligned {original}"));
         self.aligned = Some((original.into(), aligned));
@@ -331,10 +340,23 @@ async fn unverified_external_tr_tries_the_next_external() {
     assert_eq!(f.note.get(), "Türkçe iz seçildi. Eşitleme doğrulandı.");
     assert_eq!(f.reference_at, Some(0));
 
-    // Neither proven: back to the first, its note kept, nothing searched.
+    // Neither proven: the first is back on while the embedded text is translated.
     let mut f = Fake { unsynced: vec!["3376896c42293d88.srt", "72d77e40b35d78a2.vtt"], candidates: vec!["first"], ..Default::default() };
     f.drive(&s, &tracks).await;
-    assert_eq!(f.calls, ["show native20", "sync", "show native21", "sync", "show native20"]);
+    assert_eq!(f.calls[..6], ["show native20", "sync", "show native21", "sync", "show native20", "window 14"]);
+    assert_eq!(f.shown.last().map(String::as_str), Some("translation"));
+    assert!(!f.calls.iter().any(|c| c == "search"));
+
+    // The next window of that translation: neither shown nor measured again.
+    let mut f = Fake { judged: vec!["3376896c42293d88.srt", "72d77e40b35d78a2.vtt"], ..Default::default() };
+    f.drive(&s, &tracks).await;
+    assert_eq!(f.calls[0], "window 14");
+
+    // Nothing else works either: the first stays on with its own note.
+    let mut f = Fake { unsynced: vec!["3376896c42293d88.srt", "72d77e40b35d78a2.vtt", "first"], candidates: vec!["first"], fail_window: true, ..Default::default() };
+    f.drive(&s, &tracks).await;
+    assert_eq!(f.shown.last().map(String::as_str), Some("native20"));
+    assert_eq!(f.calls.last().map(String::as_str), Some("online"));
     assert_eq!(f.note.get(), UNVERIFIED);
 
     // The first in sync: the second is never touched.
@@ -347,6 +369,52 @@ async fn unverified_external_tr_tries_the_next_external() {
     f.drive(&s, &[en(), track(5, "tr", "subrip", ""), ext_tr(20, "subrip", "a.srt")]).await;
     assert_eq!(f.calls, ["show native5"]);
     assert_eq!(f.reference_at, None);
+}
+
+/// Unproven Turkish files are placed by a proven subtitle of another
+/// language before that one is machine translated.
+#[tokio::test]
+async fn proven_other_language_rescues_turkish_before_translating() {
+    let s = settings();
+    let mut f = Fake { unsynced: vec!["first"], known: vec!["first"], candidates: vec!["first"], online: Some(online_en()), ..Default::default() };
+    f.drive(&s, &[]).await;
+    assert_eq!(f.calls, ["search", "get first", "sync", "online", "show first.fixed.srt"]);
+
+    // A plugin's own English file does the same for the plugin's Turkish one.
+    let mut side = online_en();
+    side.external_filename = "en.srt".into();
+    let mut f = Fake { unsynced: vec!["tr.srt"], known: vec!["tr.srt"], ..Default::default() };
+    f.drive(&s, &[side.clone(), ext_tr(20, "subrip", "tr.srt")]).await;
+    assert_eq!(f.calls, ["show native20", "sync", "sync", "show tr.fixed.srt"]);
+
+    // It settles nothing: the proven English is translated.
+    let mut f = Fake { unsynced: vec!["tr.srt"], ..Default::default() };
+    f.drive(&s, &[side, ext_tr(20, "subrip", "tr.srt")]).await;
+    assert_eq!(f.shown.last().map(String::as_str), Some("translation"));
+}
+
+/// An external source out of time is not translated while something proven
+/// may exist; with nothing else at all it is.
+#[tokio::test]
+async fn unproven_source_is_translated_last() {
+    let s = settings();
+    let mut side = online_en();
+    side.external_filename = "en.srt".into();
+    let mut f = Fake { unsynced: vec!["en.srt"], candidates: vec!["good"], ..Default::default() };
+    // The fake wants a download before the first sync; the source is one.
+    f.calls.push("get ".into());
+    f.drive(&s, &[side.clone()]).await;
+    assert_eq!(f.shown, ["good"]);
+    let mut f = Fake { unsynced: vec!["en.srt"], ..Default::default() };
+    f.calls.push("get ".into());
+    f.drive(&s, &[side.clone()]).await;
+    assert_eq!(f.calls[1..5], ["sync", "search", "online", "window 30"]);
+    assert_eq!(f.shown.last().map(String::as_str), Some("translation"));
+    // Embedded text that cannot be read: the external file is next.
+    let mut f = Fake { fail_embedded: true, ..Default::default() };
+    f.calls.push("get ".into());
+    f.drive(&s, &[en(), side]).await;
+    assert_eq!(f.calls[1..3], ["sync", "window 30"]);
 }
 
 #[tokio::test]

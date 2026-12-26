@@ -771,10 +771,9 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     alignment: center;
                     CrystalGroup {
-                        width: 150px; height: 40px;
+                        width: 116px; height: 40px;
                         HorizontalLayout {
                         padding: 4px; spacing: 2px; alignment: center;
-                        IconBtn { size: 32px; icon-size: 17px; round: false; icon: Ti.list; color: root.p-fg2; clicked => { root.request-context-menu(root.width - 260px, 48px); } }
                         IconBtn { size: 32px; icon-size: 16px; round: false; icon: Ti.win-min; color: root.p-fg2; clicked => { root.win-minimize(); } }
                         IconBtn {
                             size: 32px; icon-size: 15px; round: false;
@@ -867,7 +866,7 @@ export component MainWindow inherits Window {
                     horizontal-stretch: 1;
                     // GL lens up: it draws the track and fill itself (refracted), so
                     // ours steps aside instead of showing a second, offset copy.
-                    property <bool> lens: GlassState.gl-ready && !Ts.low-effects && (seek.pressed || GlassState.slider-press > 0.02);
+                    property <bool> lens: GlassState.gl-ready && !Ts.low-effects && (seek.pressed || (GlassState.slider-is-seek && GlassState.slider-press > 0.02));
                     // Played part follows the pointer while dragging, not the last seek.
                     property <float> played: seek.pressed && seek.width > 0 ? clamp(seek.mouse-x / seek.width, 0, 1) : (root.duration > 0 ? clamp(root.current-time / root.duration, 0, 1) : 0);
                     seek := TouchArea {
@@ -882,6 +881,7 @@ export component MainWindow inherits Window {
                         }
                         changed pressed => {
                             root.seeking = self.pressed;
+                            if self.pressed { GlassState.slider-is-seek = true; }
                             if (GlassState.gl-ready && !Ts.low-effects) {
                                 GlassState.slider-input(
                                     root.duration > 0 ? clamp(self.mouse-x / max(self.width, 1px), 0, 1) : 0,
@@ -905,7 +905,7 @@ export component MainWindow inherits Window {
                                 if (GlassState.gl-ready && !Ts.low-effects) {
                                     GlassState.slider-input(clamp(self.mouse-x / max(self.width, 1px), 0, 1), true, self.width / 1px);
                                 }
-                            } else if (e.kind == PointerEventKind.up) {
+                            } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
                                 root.seek-to(clamp(self.mouse-x / self.width, 0, 1), true);
                                 if (GlassState.gl-ready && !Ts.low-effects) {
                                     GlassState.slider-input(clamp(self.mouse-x / max(self.width, 1px), 0, 1), false, self.width / 1px);
@@ -1085,9 +1085,6 @@ export component MainWindow inherits Window {
                         }
                         if !Shell.p-catalog: VerticalLayout { alignment: center;
                             IconBtn { size: controls.unit; icon-size: 20px; icon: Ti.list; color: root.p-fg; active: root.active-panel == "playlist"; clicked => { root.toggle-panel("playlist"); } }
-                        }
-                        VerticalLayout { alignment: center;
-                            IconBtn { size: controls.unit; icon-size: 20px; icon: Ti.tune; color: root.p-fg; active: root.active-panel == "settings"; clicked => { root.toggle-panel("settings"); } }
                         }
                         VerticalLayout { alignment: center;
                             IconBtn { size: controls.unit; icon-size: 20px; icon: root.fullscreen ? Ti.exit-fullscreen : Ti.fullscreen; color: root.p-fg; clicked => { root.toggle-fullscreen(); } }
@@ -1825,11 +1822,12 @@ export component MainWindow inherits Window {
         }
     }
 
-    // --- Context menu (right-click / hamburger) ---
+    // --- Context menu (right-click) ---
     ctx-motion := Presence { active: root.ctx-show; }
     if ctx-motion.mounted: ContextMenu {
         pop: ctx-motion.progress;
         open-info => { root.open-info(); }
+        open-settings => { root.active-panel = "settings"; root.panel-opened("settings"); }
         set-display-profile(id) => { root.set-display-profile(id); }
         seek-chapter(i) => { root.seek-chapter(i); }
         set-aspect(v) => { root.set-aspect(v); }

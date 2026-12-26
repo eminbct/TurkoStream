@@ -164,10 +164,87 @@ fn name_of(url: &str) -> String {
 /// a cross-origin redirect or HLS segment gets none, and HTTPS never
 /// downgrades to HTTP. The body is read with a hard size cap.
 pub(crate) async fn get_bytes(url: &str, headers: &[(String, String)], header_origin: &str) -> Result<Vec<u8>, String> {
+    let resp = send(url, headers, header_origin, None).await?;
+    if resp.content_length().is_some_and(|n| n as usize > MAX_BYTES) {
+        return Err("altyazı çok büyük".into());
+    }
+    let bytes = body(resp, MAX_BYTES).await?;
+    if bytes.len() > MAX_BYTES {
+        return Err("altyazı çok büyük".into());
+    }
+    Ok(bytes)
+}
+
+/// Up to `len` bytes of a remote file from `at`, by the same rules. A server
+/// that ignores the range is refused before its body is read.
+pub(crate) async fn get_range(url: &str, headers: &[(String, String)], at: u64, len: usize) -> Result<Vec<u8>, String> {
+    let resp = send(url, headers, url, Some(format!("bytes={at}-{}", at.saturating_add(len as u64).saturating_sub(1)))).await?;
+    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err("sunucu aralık okutmuyor".into());
+    }
+    let from = resp.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok());
+    if !from.is_some_and(|r| r.starts_with(&format!("bytes {at}-"))) {
+        return Err("sunucu başka aralık verdi".into());
+    }
+    let mut bytes = body(resp, len).await?;
+    bytes.truncate(len);
+    Ok(bytes)
+}
+
+/// Several byte runs of a remote file in one request, joined. `Err`: the
+/// server does not answer them all at once (nothing much is read then).
+pub(crate) async fn get_ranges(url: &str, headers: &[(String, String)], runs: &[(u64, usize)]) -> Result<Vec<u8>, String> {
+    let list: Vec<String> = runs.iter().map(|&(at, len)| format!("{at}-{}", at.saturating_add(len as u64).saturating_sub(1))).collect();
+    let resp = send(url, headers, url, Some(format!("bytes={}", list.join(",")))).await?;
+    let boundary = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).and_then(boundary_of);
+    let (reqwest::StatusCode::PARTIAL_CONTENT, Some(boundary)) = (resp.status(), boundary) else {
+        return Err("sunucu çoklu aralık okutmuyor".into());
+    };
+    let max = runs.iter().map(|r| r.1 + 512).sum::<usize>() + 512;
+    join_parts(&body(resp, max).await?, &boundary, runs).ok_or_else(|| "sunucu başka aralıklar verdi".into())
+}
+
+fn boundary_of(content_type: &str) -> Option<String> {
+    let (kind, rest) = content_type.split_once(';')?;
+    if !kind.trim().eq_ignore_ascii_case("multipart/byteranges") { return None; }
+    let b = rest.split(';').find_map(|p| p.trim().split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case("boundary")))?.1.trim_matches('"');
+    (!b.is_empty()).then(|| b.to_owned())
+}
+
+/// The parts' bytes, only if they are exactly `runs` in order.
+fn join_parts(mut b: &[u8], boundary: &str, runs: &[(u64, usize)]) -> Option<Vec<u8>> {
+    let find = |b: &[u8], what: &[u8]| b.windows(what.len()).position(|w| w == what);
+    let mark = format!("--{boundary}");
+    let mut out = Vec::new();
+    for &(at, len) in runs {
+        b = &b[find(b, mark.as_bytes())? + mark.len()..];
+        let head = find(b, b"\r\n\r\n")?;
+        let text = String::from_utf8_lossy(&b[..head]).to_ascii_lowercase();
+        let want = format!("bytes {at}-{}/", at + len as u64 - 1);
+        text.lines().find_map(|l| l.strip_prefix("content-range:")).filter(|v| v.trim().starts_with(&want))?;
+        out.extend_from_slice(b.get(head + 4..head + 4 + len)?);
+        b = &b[head + 4 + len..];
+    }
+    Some(out)
+}
+
+/// The body, read until it ends or exceeds `max`.
+async fn body(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    while let Some(c) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+        bytes.extend_from_slice(&c);
+        if bytes.len() > max {
+            break;
+        }
+    }
+    Ok(bytes)
+}
+
+async fn send(url: &str, headers: &[(String, String)], header_origin: &str, range: Option<String>) -> Result<reqwest::Response, String> {
     let owner = reqwest::Url::parse(header_origin).ok().map(|u| origin(&u));
     let mut at = reqwest::Url::parse(url).map_err(|_| "geçersiz altyazı adresi".to_string())?;
     let mut hops = 0;
-    let mut resp = loop {
+    let resp = loop {
         if !matches!(at.scheme(), "https" | "http") {
             return Err("desteklenmeyen altyazı adresi".into());
         }
@@ -178,8 +255,13 @@ pub(crate) async fn get_bytes(url: &str, headers: &[(String, String)], header_or
         }
         if own {
             for (k, v) in headers {
-                req = req.header(k.as_str(), v.as_str());
+                if range.is_none() || !k.eq_ignore_ascii_case("range") {
+                    req = req.header(k.as_str(), v.as_str());
+                }
             }
+        }
+        if let Some(range) = &range {
+            req = req.header(reqwest::header::RANGE, range);
         }
         let r = req.send().await.map_err(|e| e.without_url().to_string())?;
         if !r.status().is_redirection() {
@@ -197,18 +279,7 @@ pub(crate) async fn get_bytes(url: &str, headers: &[(String, String)], header_or
         }
         at = next;
     };
-    resp = resp.error_for_status().map_err(|e| e.without_url().to_string())?;
-    if resp.content_length().is_some_and(|n| n as usize > MAX_BYTES) {
-        return Err("altyazı çok büyük".into());
-    }
-    let mut bytes = Vec::new();
-    while let Some(c) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
-        if bytes.len() + c.len() > MAX_BYTES {
-            return Err("altyazı çok büyük".into());
-        }
-        bytes.extend_from_slice(&c);
-    }
-    Ok(bytes)
+    resp.error_for_status().map_err(|e| e.without_url().to_string())
 }
 
 /// Download one subtitle into `dir`, using only that subtitle's own headers.
@@ -275,6 +346,17 @@ pub async fn fetch(item: &SubItem, dir: &Path) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn several_ranges_are_joined_only_when_all_came_in_order() {
+        assert_eq!(boundary_of("multipart/byteranges; boundary=\"ab\"").as_deref(), Some("ab"));
+        assert!(boundary_of("video/mp4").is_none());
+        let b = b"\r\n--ab\r\nContent-Type: x\r\nContent-Range: bytes 5-7/99\r\n\r\n--a\r\n--ab\r\ncontent-range: bytes 20-21/99\r\n\r\nxy\r\n--ab--\r\n";
+        assert_eq!(join_parts(b, "ab", &[(5, 3), (20, 2)]).as_deref(), Some(&b"--axy"[..]));
+        assert!(join_parts(b, "ab", &[(20, 2), (5, 3)]).is_none());
+        assert!(join_parts(b, "ab", &[(5, 3)]).is_some());
+        assert!(join_parts(&b[..60], "ab", &[(5, 3), (20, 2)]).is_none());
+    }
 
     #[test]
     fn parse_keeps_language_and_own_headers_and_drops_junk() {

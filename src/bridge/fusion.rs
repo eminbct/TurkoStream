@@ -779,7 +779,14 @@ impl LocalWindow {
 }
 
 /// One search's whole time (all candidates, cross-plugin discovery included).
-const SESSION: Duration = Duration::from_secs(100);
+/// It ends sooner when the candidates run out; the length is for slow lines,
+/// where discovery alone took most of the former 100 s.
+const SESSION: Duration = Duration::from_secs(180);
+/// Provider searches (small pages) wait this long for the player's first
+/// buffer, then start beside it; media reads still wait for it.
+const SEARCH_HEAD: Duration = Duration::from_secs(4);
+/// Sources lost to a time limit that are asked once more at the end.
+const SECOND_TRIES: usize = 2;
 /// One candidate: probe, PCM reads and correlation, both modes.
 const PER_CAND: Duration = Duration::from_secs(30);
 /// One candidate's hard end, every stage included (a reference read still
@@ -1048,7 +1055,8 @@ fn run_episode(ui: &MainWindow, mpv_state: &Arc<MpvState>, main: HttpCtx, durati
         let local = run_local(&job, jobs);
         let alternative = async {
             let Some(q) = cross else { return Some(false) };
-            if !discovery_allowed(&job.reads, job.end).await || CUR_GEN.load(Ordering::SeqCst) != gen { return None; }
+            job.reads.flowing(job.end.min(Instant::now() + SEARCH_HEAD)).await;
+            if CUR_GEN.load(Ordering::SeqCst) != gen { return None; }
             Some(cross_search(&job, q, preparing, &cross_slots).await)
         };
         let discovery = prepared_or_search(prepared, alternative, &alternatives);
@@ -1110,8 +1118,11 @@ fn run_episode(ui: &MainWindow, mpv_state: &Arc<MpvState>, main: HttpCtx, durati
 }
 
 /// The episode's own candidates one by one, while the session lasts.
+/// One that only ran out of time is asked again after the others.
 async fn run_local(job: &Job, jobs: Vec<(usize, Candidate)>) -> Option<bool> {
-    for (row, cand) in jobs {
+    let mut queue: std::collections::VecDeque<_> = jobs.into_iter().map(|(r, c)| (r, c, false)).collect();
+    let mut again = 0;
+    while let Some((row, cand, second)) = queue.pop_front() {
         if Instant::now() >= job.end || job.reads.starved.load(Ordering::Relaxed) { break; }
         let left = job.end.saturating_duration_since(Instant::now()).as_secs_f64();
         let live_span = job.live_capture.lock().ok()
@@ -1119,7 +1130,14 @@ async fn run_local(job: &Job, jobs: Vec<(usize, Candidate)>) -> Option<bool> {
             .and_then(|s| s.cap.lock().ok().and_then(|c| c.span()).map(|(a, b)| b - a))
             .unwrap_or(0.0);
         if left + live_span < VIS_FIRST && !map_held(&job.main.ctx, &cand.ctx, job.duration) { continue; }
-        if check(job, row, cand, "", "Ses eşleştiriliyor".into(), None).await { return Some(true); }
+        let retry = cand.clone();
+        let status = if second { "Yavaş kaynak yeniden deneniyor" } else { "Ses eşleştiriliyor" };
+        let checked = check_opened(job, row, cand, "", status.into(), None).await;
+        if checked.done { return Some(true); }
+        if checked.late && !second && again < SECOND_TRIES {
+            again += 1;
+            queue.push_back((row, retry, true));
+        }
     }
     Some(false)
 }
@@ -1151,6 +1169,8 @@ struct Checked {
     /// A probe timeout, an open error or no audio at all says nothing of the
     /// dub and costs no analysis quota.
     opened: bool,
+    /// Not opened because a time limit came first: worth one more try.
+    late: bool,
 }
 
 async fn check_opened(job: &Job, row: usize, mut cand: Candidate, dub_provider: &str, status: String, reuse: Option<episode::Reuse>) -> Checked {
@@ -1164,7 +1184,7 @@ async fn check_opened(job: &Job, row: usize, mut cand: Candidate, dub_provider: 
         Stages::mark(&job.stages.second_cross, job.t0);
     }
     let t = Instant::now();
-    let deadline = (t + PER_CAND).min(job.end);
+    let deadline = (t + job.reads.paced(PER_CAND)).min(job.end);
     if reuse.is_none() { read_interior_ahead(job); }
     let light = if reuse.as_ref().is_some_and(|r| r.probed) { None } else { job.reads.light_src_with_video(&cand.ctx, deadline).await };
     tracing::info!(row, at_ms = job.t0.elapsed().as_millis() as u64, manifest_ms = t.elapsed().as_millis() as u64,
@@ -1220,7 +1240,7 @@ async fn check_opened(job: &Job, row: usize, mut cand: Candidate, dub_provider: 
                 refresh_rows(ui);
             });
         };
-        let vis = VisualJob { prefix: job.prefix.then(|| job.main.ctx.clone()), proof, file: job.file, seekable: job.seekable, video: job.video, w: job.w.clone(), gen: job.gen, mpv_state: job.mpv_state.clone(), row, end: job.end, cand_end: (t + CAND_MAX).min(job.end), live: job.live_capture.clone(), main: job.prefill.then(|| job.main.ctx.clone()), visual_ctx, stages: job.stages.clone(), t0: job.t0, offset_key: offset_key(job.series.as_deref(), dub_provider), can_widen: cand.seek_ok != Some(false) };
+        let vis = VisualJob { prefix: job.prefix.then(|| job.main.ctx.clone()), proof, file: job.file, seekable: job.seekable, video: job.video, w: job.w.clone(), gen: job.gen, mpv_state: job.mpv_state.clone(), row, end: job.end, since: t, reads: job.reads.clone(), live: job.live_capture.clone(), main: job.prefill.then(|| job.main.ctx.clone()), visual_ctx, stages: job.stages.clone(), t0: job.t0, offset_key: offset_key(job.series.as_deref(), dub_provider), can_widen: cand.seek_ok != Some(false) };
         // The picture decided with every gate passed: play now, the audio
         // goes on in the background (see `examine`).
         let (w, gen, ms) = (job.w.clone(), job.gen, job.mpv_state.clone());
@@ -1254,6 +1274,10 @@ async fn check_opened(job: &Job, row: usize, mut cand: Candidate, dub_provider: 
     };
     let early = early_fired.load(Ordering::SeqCst);
     let opened = out.pick.is_some();
+    let late = !opened && (out.note.contains("süresi doldu") || out.note.contains("tamponu dolmadı"));
+    if late {
+        if let Ok(mut seen) = job.examined.lock() { seen.remove(&key); }
+    }
     tracing::info!(host = %host_of(&cand.ctx), verdict = ?out.verdict, auto = out.auto, streams = out.n_audio, early, "fusion: candidate");
     // Only a definite contradiction takes a playing dub back.
     let contradicted = early && contradiction(&out.verdict);
@@ -1358,7 +1382,7 @@ async fn check_opened(job: &Job, row: usize, mut cand: Candidate, dub_provider: 
     if failed {
         tracing::info!(host = %host_of(&cand.ctx), early, "fusion: switch did not take, search goes on");
     }
-    Checked { done, opened }
+    Checked { done, opened, late }
 }
 
 /// Evidence that rules a played dub out (not merely unconfirmed).
@@ -1680,19 +1704,20 @@ async fn cross_search(job: &Job, q: crate::bridge::catalog::DubQuery, preparing:
     });
     let _relay = StopDiscovery(relay.abort_handle());
     let budget = CrossBudget::default();
+    let late = Mutex::new(Vec::new());
     let progress_at_start = AtomicU64::new(0);
     let current_progress = || {
         job.stages.progress_seq.load(Ordering::Relaxed)
             + job.reads.anchors_found.load(Ordering::Relaxed)
     };
-    consume_discovered(rx, search_abort, job.end, &job.discovery_ms, DISCOVERY_GRACE, |d| {
+    let won = consume_discovered(rx, search_abort, job.end, &job.discovery_ms, DISCOVERY_GRACE, |d| {
         (d.tier(), sync::stalled(&d.ctx), crate::bridge::catalog::dub_provider_rank(&d.provider))
     }, |a, b, elapsed| {
         let progressed = current_progress() > progress_at_start.load(Ordering::Relaxed);
         can_race(&a.provider, &a.ctx.url, &b.provider, &b.ctx.url, elapsed, progressed)
     }, |d| {
         progress_at_start.store(current_progress(), Ordering::Relaxed);
-        let budget = &budget;
+        let (budget, late) = (&budget, &late);
         async move {
             let Ok(_slot) = slots.acquire().await else { return None };
             if budget.exhausted() || !discovery_allowed(&job.reads, job.end).await
@@ -1731,7 +1756,11 @@ async fn cross_search(job: &Job, q: crate::bridge::catalog::DubQuery, preparing:
                 return Some(false);
             }
             if job.reads.starved.load(Ordering::Relaxed) || !budget.reserve() { return None; }
+            let again = cand.clone();
             let checked = check_opened(job, row, cand, &provider, "Ses eşleştiriliyor".into(), None).await;
+            if checked.late {
+                if let Ok(mut l) = late.lock() { l.push((row, again, provider.clone())); }
+            }
             if checked.done {
                 tracing::info!("fusion: dub playing, stopping remaining discovery");
                 return Some(true);
@@ -1748,7 +1777,16 @@ async fn cross_search(job: &Job, q: crate::bridge::catalog::DubQuery, preparing:
             if !more || starved { None } else { Some(false) }
         }
     })
-    .await
+    .await;
+    if won { return true; }
+    // Nothing found, but some sources only ran out of time: by now the player
+    // holds more and the limits know the line (`Reads::paced`).
+    for (row, cand, provider) in late.into_inner().unwrap_or_default().into_iter().take(SECOND_TRIES) {
+        if Instant::now() + PER_CAND >= job.end || !discovery_allowed(&job.reads, job.end).await || CUR_GEN.load(Ordering::SeqCst) != job.gen { break; }
+        tracing::info!(provider = %provider, "fusion: timed-out source tried again");
+        if check_opened(job, row, cand, &provider, "Yavaş kaynak yeniden deneniyor".into(), None).await.done { return true; }
+    }
+    false
 }
 
 /// The video's own audio stream to compare against (ffmpeg index): the one
@@ -1967,9 +2005,9 @@ impl StageNote<'_> {
 
 /// After a candidate's probe succeeds, grant a full `PER_CAND` window for
 /// visual + audio matching without exceeding the candidate's hard `cand_end`.
-fn post_probe_deadline(now: Instant, deadline: Instant, cand_end: Option<Instant>) -> Instant {
+fn post_probe_deadline(now: Instant, deadline: Instant, window: Duration, cand_end: Option<Instant>) -> Instant {
     match cand_end {
-        Some(end) => deadline.max((now + PER_CAND).min(end)),
+        Some(end) => deadline.max((now + window).min(end)),
         None => deadline,
     }
 }
@@ -1986,7 +2024,7 @@ async fn examine(main: &Source, main_lang: Option<&str>, cand: &Candidate, durat
             return o;
         }
     };
-    let deadline = post_probe_deadline(Instant::now(), deadline, vis.map(|v| v.cand_end));
+    let deadline = post_probe_deadline(Instant::now(), deadline, reads.paced(PER_CAND), vis.map(VisualJob::cand_end));
     o.n_audio = info.audio.len();
     o.audio_only = !info.video;
     // A tag outranks the provider's name.
@@ -2075,7 +2113,7 @@ async fn examine(main: &Source, main_lang: Option<&str>, cand: &Candidate, durat
         if let Some(vctx) = visual_src {
             let audio_start = o.pick.as_ref().and_then(|s| info.starts.get(&s.index).copied()).or(info.start_time);
             let video_start = if audio_start.is_some() {
-                reads.video_start_pts(vctx, deadline.min(Instant::now() + Duration::from_secs(6))).await
+                reads.video_start_pts(vctx, deadline.min(Instant::now() + reads.paced(Duration::from_secs(6)))).await
             } else {
                 None
             };
@@ -2156,7 +2194,7 @@ async fn examine(main: &Source, main_lang: Option<&str>, cand: &Candidate, durat
         let mut best: Option<(sync::AudioInfo, sync::Analysis, Verdict, bool)> = None;
         // Buffered windows within the candidate's time; the spread ones get
         // `FAR_AUDIO` more, never past the session.
-        let dl = sync::Deadline { near: deadline, end: vis.map_or(deadline, |v| (deadline + FAR_AUDIO).min(v.cand_end).max(deadline)) };
+        let dl = sync::Deadline { near: deadline, end: vis.map_or(deadline, |v| (deadline + reads.paced(FAR_AUDIO)).min(v.cand_end()).max(deadline)) };
         phase.set(StageNote::AUDIO, true);
         // Prefer the shared original when its packet clock agrees with the selected TR.
         // Still require the independent dub evidence below (Verdict::same_file).
@@ -2332,7 +2370,7 @@ async fn examine(main: &Source, main_lang: Option<&str>, cand: &Candidate, durat
             if let visual::Outcome::Lock { offset, .. } = rep.outcome {
                 // A lock on the last vote after SmartSkip can otherwise
                 // have zero time left for independent verification.
-                let far_end = deadline.max(Instant::now() + Duration::from_secs(12)).min(vj.cand_end);
+                let far_end = deadline.max(Instant::now() + reads.paced(Duration::from_secs(12))).min(vj.cand_end());
                 if reads.flowing(far_end).await {
                     if let Some(raw @ visual::Outcome::Lock { offset: raw_offset, .. }) = rep.refs.original_clock.take() {
                         let far = remote_picture(vj, &main.ctx, vctx, rep.p0, rep.live_s, duration, raw_offset, None, far_end).await;
@@ -2511,9 +2549,9 @@ struct VisualJob {
     row: usize,
     /// The session's end (shared prefill/prefix reads).
     end: Instant,
-    /// This candidate's hard end (`CAND_MAX`): a reference read still
-    /// bringing frames, the far audio and the remote picture stop there.
-    cand_end: Instant,
+    /// When this candidate's check began (`cand_end`).
+    since: Instant,
+    reads: Arc<sync::Reads>,
     /// Live capture shared across discovery and candidates in this search.
     live: Arc<Mutex<Option<Arc<fv::Shared>>>>,
     /// The main source, when its prefill fits the budget (`prefill_budget`).
@@ -2527,6 +2565,14 @@ struct VisualJob {
     /// This candidate's series/provider pair (`DubOffsetCache`).
     offset_key: Option<u64>,
     can_widen: bool,
+}
+
+impl VisualJob {
+    /// This candidate's hard end (`CAND_MAX`): a reference read still
+    /// bringing frames, the far audio and the remote picture stop there.
+    fn cand_end(&self) -> Instant {
+        (self.since + self.reads.paced(CAND_MAX)).min(self.end)
+    }
 }
 
 /// Ensures the session's live visual capture is always removed when `run()`
@@ -3049,7 +3095,7 @@ async fn visual_match_once(vj: &VisualJob, ctx: &HttpCtx, kbps: Option<f64>, dea
     // starts only at `VIS_WIDEN` live seconds), up to the candidate's hard end
     // (`CAND_MAX`), never the whole session: an unmatched candidate must give
     // its analysis slot back. The loop below cuts a read that stalls.
-    let hard_end = vj.cand_end.max(deadline);
+    let hard_end = vj.cand_end().max(deadline);
     let read = |ranges: Vec<(f64, f64)>| {
         let ms = vj.mpv_state.clone();
         let (ctx, cap, on, sc, progress) = (ctx.clone(), refcap.clone(), on.clone(), live.scalers.clone(), progress.clone());
@@ -3474,7 +3520,7 @@ async fn second_live_picture(vj: &VisualJob, ctx: &HttpCtx, rep: &VisualReport, 
         if windows >= 4 && span >= 6. && s1 <= 0.20 && margin >= 0.16) { return None; }
     let need = if strict { 12. } else { 18. };
     let live = vj.live.lock().ok()?.clone()?;
-    let deadline = vj.cand_end;
+    let deadline = vj.cand_end();
     // An accelerated interior lock leaves more of the low-evidence opening
     // in the ring. Allow two full observation windows before sampling again,
     // only if the candidate still has time to capture and read that scene.
@@ -4830,13 +4876,13 @@ mod tests {
         assert_eq!(StageNote::text(3).as_deref(), Some("Analiz ediliyor · görüntü + ses"));
         assert_eq!(StageNote::text(0), None);
         assert_eq!(row_badge(None, false, false, false, "Analiz ediliyor · ses"), ("Analiz ediliyor · ses".into(), 2));
-        assert!(PER_CAND <= Duration::from_secs(30) && CAND_MAX < SESSION && FAR_AUDIO + PER_CAND >= CAND_MAX);
+        assert!(PER_CAND <= Duration::from_secs(30) && CAND_MAX * 2 < SESSION && FAR_AUDIO + PER_CAND >= CAND_MAX);
         // Slow HLS probe (18 s) still receives a full post-probe matching budget up to CAND_MAX.
         let t0 = Instant::now();
-        let d = post_probe_deadline(t0 + Duration::from_secs(18), t0 + PER_CAND, Some(t0 + CAND_MAX));
+        let d = post_probe_deadline(t0 + Duration::from_secs(18), t0 + PER_CAND, PER_CAND, Some(t0 + CAND_MAX));
         assert_eq!(d.duration_since(t0), Duration::from_secs(48));
         // Never exceeds cand_end even if probe took 29 s.
-        let capped = post_probe_deadline(t0 + Duration::from_secs(29), t0 + PER_CAND, Some(t0 + CAND_MAX));
+        let capped = post_probe_deadline(t0 + Duration::from_secs(29), t0 + PER_CAND, PER_CAND, Some(t0 + CAND_MAX));
         assert_eq!(capped.duration_since(t0), CAND_MAX);
         assert_eq!(with_lax_hls_opt(""), "extension_picky=0");
         assert_eq!(with_lax_hls_opt("foo=1"), "foo=1,extension_picky=0");
