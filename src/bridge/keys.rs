@@ -18,6 +18,16 @@ use crate::services::video::VideoService;
 use crate::state::{AppState, MpvState};
 use crate::MainWindow;
 
+/// The search page with the cursor in its field, leaving the player first.
+pub(crate) fn open_search(ui: &MainWindow) {
+    let sh = ui.global::<crate::Shell>();
+    if ui.get_has_file() {
+        sh.invoke_player_back();
+    }
+    sh.set_page("search".into());
+    sh.set_focus_search_tick(sh.get_focus_search_tick() + 1);
+}
+
 /// Handle a key event: non-rebindable numpad pan/zoom + F11 first, then resolve
 /// against the (rebindable) keybindings and run the matching action.
 fn handle_key(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>, key: &str, ctrl: bool, shift: bool, alt: bool) {
@@ -28,11 +38,7 @@ fn handle_key(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppSta
         let custom = app_state.with(|s, _| s.keybindings.clone()).unwrap_or_default();
         match (key, keybindings::resolve(&custom, key, ctrl, shift, alt)) {
             ("F11", _) | (_, Some("fullscreen")) => toggle_fullscreen(ui),
-            (_, Some("catalog")) => {
-                let sh = ui.global::<crate::Shell>();
-                sh.set_page("search".into());
-                sh.set_focus_search_tick(sh.get_focus_search_tick() + 1);
-            }
+            (_, Some("catalog")) => open_search(ui),
             _ => {}
         }
         return;
@@ -58,13 +64,14 @@ fn handle_key(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppSta
     let custom = app_state.with(|s, _| s.keybindings.clone()).unwrap_or_default();
     let Some(action) = keybindings::resolve(&custom, key, ctrl, shift, alt) else { return };
     match action {
-        "togglePause" => PlaybackService::toggle_pause(&mpv).log_err("toggle pause"),
+        "togglePause" => crate::bridge::playback::toggle_pause(ui, &mpv),
         "seekForward" => crate::bridge::playback::seek_by(ui, &mpv, 5.0),
         "seekForwardLong" => crate::bridge::playback::seek_by(ui, &mpv, 30.0),
         "seekBack" => crate::bridge::playback::seek_by(ui, &mpv, -5.0),
         "seekBackLong" => crate::bridge::playback::seek_by(ui, &mpv, -30.0),
         "nextFile" => PlaylistService::next(&mpv).log_err("next file"),
         "prevFile" => PlaylistService::prev(&mpv).log_err("previous file"),
+        "frameNext" | "framePrev" if crate::bridge::party::alone_only(ui) => {}
         "frameNext" => PlaybackService::frame_step(&mpv).log_err("frame step"),
         "framePrev" => PlaybackService::frame_back_step(&mpv).log_err("frame back"),
         "speedUp" => set_speed(ui, mpv_state, (ui.get_speed() + 0.25).min(4.0)),
@@ -81,15 +88,7 @@ fn handle_key(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppSta
             cycle_track(mpv_state, "audio");
             crate::bridge::fusion::sync_ui(ui);
         }
-        "catalog" => {
-            use slint::ComponentHandle as _;
-            let sh = ui.global::<crate::Shell>();
-            if ui.get_has_file() {
-                sh.invoke_player_back();
-            }
-            sh.set_page("search".into());
-            sh.set_focus_search_tick(sh.get_focus_search_tick() + 1);
-        }
+        "catalog" => open_search(ui),
         "mediaInfo" => { ui.set_active_panel("info".into()); refresh_panel(ui, mpv_state, app_state, "info"); }
         _ => {}
     }

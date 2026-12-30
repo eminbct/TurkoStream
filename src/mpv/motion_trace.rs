@@ -199,7 +199,7 @@ pub fn sample(m: &MpvPlayer) {
         number(fs),
         crate::bridge::motion::active(),
         number(sync),
-        number(flag("interpolation")),
+        number(m.get_property_string("interpolation").ok()),
         number(valid_sync("vsync-ratio")),
         number(valid_sync("vsync-jitter")),
         number(av),

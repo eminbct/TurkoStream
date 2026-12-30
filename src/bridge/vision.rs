@@ -84,7 +84,9 @@ struct Rt {
     plan: Plan,
     caps: Caps,
     governor: Option<Governor>,
-    /// Smart is upscaling: the governor has something to govern.
+    /// The profile `governor` was made for.
+    governor_for: String,
+    /// The plan has something the governor can take out.
     governed: bool,
     interval: Interval,
     last: Option<PerfSample>,
@@ -175,7 +177,8 @@ fn read_frame(mpv: &MpvPlayer) -> Frame {
     // Margins can be negative under `video-zoom > 0`; subtract signed before clamping.
     let (ml, mr, mt, mb) = (i("osd-dimensions/ml"), i("osd-dimensions/mr"), i("osd-dimensions/mt"), i("osd-dimensions/mb"));
     let fps = mpv.get_num::<f64>("container-fps", 0.0);
-    // Under Motion the VO renders the planned FRC rate, not the source's.
+    // Under a Motion filter the VO renders the planned FRC rate, not the source's.
+    // GPU Motion comes after these passes and leaves them at the source's.
     let frc = crate::bridge::motion::target_fps();
     Frame {
         src_w: u("video-params/dw"),
@@ -191,6 +194,9 @@ fn read_frame(mpv: &MpvPlayer) -> Frame {
         },
         hdr: VideoService::is_hdr(mpv),
         motion: frc > 1.0,
+        subsampled: ["video-params/hw-pixelformat", "video-params/pixelformat"]
+            .iter()
+            .any(|k| mpv.get_property_string(k).is_ok_and(|v| vis::chroma_subsampled(&v))),
     }
 }
 
@@ -306,7 +312,7 @@ fn read_sample(mpv: &MpvPlayer, c: Counters) -> Option<PerfSample> {
         motion_active: crate::bridge::motion::active(),
         // Without interpolation the VO redraws only on demand (OSD, pause);
         // a stale redraw average is not a per-vsync cost.
-        redraw_ms: if mpv.get::<bool>("interpolation").unwrap_or(false) { redraw_ms } else { 0.0 },
+        redraw_ms: if mpv.get_property_string("interpolation").is_ok_and(|v| v != "no") { redraw_ms } else { 0.0 },
         display_fps: mpv.get::<f64>("display-fps").ok().filter(|hz| hz.is_finite() && *hz > 1.)?,
         source_fps: c.vf_fps,
     })
@@ -455,7 +461,9 @@ impl Rt {
         vs.set_denoise(s.denoise);
         vs.set_audio(s.audio.as_str().into());
         vs.set_active(if s.enabled { self.plan.label() } else { "Orijinal (kapalı)".into() }.into());
-        vs.set_tier(self.governor.as_ref().map_or("", |g| g.tier.label()).into());
+        // Balanced and Quality keep their name: their governor moves only the chroma step.
+        let smart = Profile::parse(&s.profile) == Profile::Smart;
+        vs.set_tier(self.governor.as_ref().filter(|_| smart).map_or("", |g| g.tier.label()).into());
         let src = if f.src_w > 0 {
             let mut t = format!("{}×{}", f.src_w, f.src_h);
             if f.hdr {
@@ -608,7 +616,7 @@ fn apply_after_read(seq: u64, s: VisionSettings, read: ReadSnapshot) {
             wp: WritePlan,
             frame: Frame,
             plan: Plan,
-            smart: bool,
+            governed: bool,
             audio_note: String,
             gpu: Option<GpuInfo>,
         },
@@ -635,12 +643,12 @@ fn apply_after_read(seq: u64, s: VisionSettings, read: ReadSnapshot) {
         tracing::debug!(?f, "vision: apply");
         let profile = Profile::parse(&s.profile);
         let smart = s.enabled && profile == Profile::Smart && f.known();
-        if !smart {
-            rt.governor = None;
-        } else if rt.governor.is_none() {
-            // Motion is not an input of the start tier (no re-seed, no
-            // second shader compile): the governor measures its real load.
-            rt.governor = Some(Governor::new(vis::smart_start(&f)));
+        // Motion is not an input of the start tier (no re-seed, no
+        // second shader compile): the governor measures its real load.
+        let fresh = vis::governor(&s, &f, rt.caps);
+        if fresh.is_none() || rt.governor.is_none() || rt.governor_for != s.profile {
+            rt.governor = fresh;
+            rt.governor_for.clone_from(&s.profile);
         }
         let tier = rt.governor.as_ref().map_or(Tier::Quality, |g| g.tier);
         let mut plan = vis::plan(&s, &f, rt.caps, tier);
@@ -693,11 +701,13 @@ fn apply_after_read(seq: u64, s: VisionSettings, read: ReadSnapshot) {
         let opts_change = if opts != rt.applied.opts { Some(opts) } else { None };
         let shaders_change = if list != rt.applied.shaders { Some(list) } else { None };
 
+        let governed = rt.governor.is_some() && !(smart && plan.is_noop());
+
         let any_write =
             request_logs || af_change.is_some() || need_comp || deband_change.is_some() || opts_change.is_some() || shaders_change.is_some();
 
         if !any_write {
-            rt.governed = smart && !plan.is_noop();
+            rt.governed = governed;
             rt.plan = plan;
             rt.sync_perf_timer(ui.get_playing());
             rt.push_status(&ui, &s, &f, &audio_note, read.gpu.as_ref());
@@ -718,7 +728,7 @@ fn apply_after_read(seq: u64, s: VisionSettings, read: ReadSnapshot) {
             },
             frame: f,
             plan,
-            smart,
+            governed,
             audio_note,
             gpu: read.gpu,
         }
@@ -731,11 +741,11 @@ fn apply_after_read(seq: u64, s: VisionSettings, read: ReadSnapshot) {
                 apply_now();
             }
         }
-        Step::Write { wp, frame, plan, smart, audio_note, gpu } => {
+        Step::Write { wp, frame, plan, governed, audio_note, gpu } => {
             io::call(
                 &mpv,
                 move |m| execute_writes(m, wp),
-                move |res| apply_after_write(seq, s, frame, plan, smart, audio_note, gpu, res),
+                move |res| apply_after_write(seq, s, frame, plan, governed, audio_note, gpu, res),
             );
         }
     }
@@ -747,7 +757,7 @@ fn apply_after_write(
     s: VisionSettings,
     frame: Frame,
     plan: Plan,
-    smart: bool,
+    governed: bool,
     mut audio_note: String,
     gpu: Option<GpuInfo>,
     res: WriteResult,
@@ -806,7 +816,7 @@ fn apply_after_write(
         }
 
         // The governor runs only when there is something to step down.
-        rt.governed = smart && !plan.is_noop();
+        rt.governed = governed;
         rt.plan = plan;
         rt.sync_perf_timer(ui.get_playing());
         rt.push_status(&ui, &s, &frame, &audio_note, gpu.as_ref());
@@ -884,7 +894,7 @@ fn governor_tick() {
                 };
                 crate::mpv::motion_trace::change("vision tier");
                 crate::mpv::motion_trace::event(t.label());
-                tracing::info!(tier = t.label(), render_ms = cur.render_ms, dropped = cur.dropped, "vision: smart tier");
+                tracing::info!(tier = t.label(), render_ms = cur.render_ms, dropped = cur.dropped, "vision: load tier");
                 Some(Step::Apply)
             });
             match step {
@@ -1046,15 +1056,17 @@ pub(crate) fn on_inputs_changed() {
     });
 }
 
-/// libplacebo disabled a shader. Downgrade what is asked of this GPU (compute
-/// first, then user shaders altogether) for the rest of the session.
+/// libplacebo disabled a shader. Downgrade what is asked of this GPU (the chroma
+/// step first, then compute, then user shaders altogether) for the rest of the session.
 pub(crate) fn on_shader_error(text: &str) {
     let handled = RT.with_borrow_mut(|rt| {
         if rt.applied.shaders.is_empty() || rt.last_error.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
             return false;
         }
         rt.last_error = Some(Instant::now());
-        if rt.plan.uses_compute() && !rt.caps.compute_broken {
+        if rt.plan.has_chroma() && !rt.caps.chroma_broken {
+            rt.caps.chroma_broken = true;
+        } else if rt.plan.uses_compute() && !rt.caps.compute_broken {
             rt.caps.compute_broken = true;
         } else {
             rt.caps.shaders_broken = true;

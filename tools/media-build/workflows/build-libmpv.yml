@@ -1,0 +1,102 @@
+name: Windows x64 libmpv
+run-name: libmpv x64 (vf_rife=${{ inputs.apply_rife_patches }}, D3D11=${{ inputs.apply_d3d11_interop }})
+on:
+  workflow_dispatch:
+    inputs:
+      apply_rife_patches:
+        description: Apply vf_rife and TurkoStream cadence patches
+        required: true
+        type: boolean
+        default: false
+      apply_d3d11_interop:
+        description: Enable D3D11 shared textures (requires vf_rife)
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  mpv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    container: ghcr.io/archlinux/archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
+    env:
+      PATCHED: ${{ inputs.apply_rife_patches }}
+      INTEROP: ${{ inputs.apply_d3d11_interop }}
+    steps:
+      - name: Validate patch selection
+        if: inputs.apply_d3d11_interop && !inputs.apply_rife_patches
+        run: echo "D3D11 interop requires apply_rife_patches=true" >&2; exit 1
+      - name: Install host tools
+        run: |
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm --needed git ninja cmake meson clang lld libc++ unzip ragel yasm nasm gperf python-cairo curl wget mimalloc ccache python-pip 7zip shaderc python-jinja python-mako python-jsonschema
+          python -m pip install --break-system-packages pefile==2024.8.26
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch pinned recipes
+        run: bash scripts/fetch.sh zhongfly_mpv_winbuild shinchiro_mpv_winbuild_cmake rife_cpp
+      - uses: actions/cache/restore@v6
+        id: sdk
+        with:
+          path: shinchiro_mpv_winbuild_cmake/clang_root
+          key: sdk-v1-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}
+      - uses: actions/cache/restore@v6
+        if: steps.sdk.outputs.cache-matched-key == ''
+        with:
+          path: |
+            shinchiro_mpv_winbuild_cmake/clang_root
+            shinchiro_mpv_winbuild_cmake/build64
+            shinchiro_mpv_winbuild_cmake/src_packages
+          key: progress-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}-${{ github.run_id }}
+          restore-keys: progress-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}-
+      - name: Build and audit
+        run: bash scripts/build.sh
+      - name: Check pairwise cadence and metadata
+        if: inputs.apply_rife_patches
+        run: python scripts/test-cadence.py shinchiro_mpv_winbuild_cmake/src_packages/mpv/video/filter/vf_rife.c
+      - uses: actions/cache/save@v6
+        if: always() && steps.sdk.outputs.cache-hit != 'true' && hashFiles('shinchiro_mpv_winbuild_cmake/clang_root/.ready') != ''
+        with:
+          path: shinchiro_mpv_winbuild_cmake/clang_root
+          key: ${{ steps.sdk.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v6
+        if: failure() && hashFiles('shinchiro_mpv_winbuild_cmake/clang_root/.ready') == ''
+        with:
+          path: |
+            shinchiro_mpv_winbuild_cmake/clang_root
+            shinchiro_mpv_winbuild_cmake/build64
+            shinchiro_mpv_winbuild_cmake/src_packages
+          key: progress-${{ hashFiles('sources.lock.json', 'scripts/recipe.py', 'scripts/build.sh') }}-${{ github.run_id }}
+      - name: Summarize failed build
+        if: failure()
+        run: |
+          test -d shinchiro_mpv_winbuild_cmake/build64 || exit 0
+          grep -E 'avcodec_configuration|avcodec_send_packet|mpv_rife_drop|vf_rife|dovi_parse_unspec62' shinchiro_mpv_winbuild_cmake/build64/packages/mpv-prefix/src/mpv-build/mpv-link.map | tail -15 || true
+          find shinchiro_mpv_winbuild_cmake/build64 -path '*-stamp/*.log' -size +0 -print0 | xargs -0 -r grep -iE 'fatal|error:|FAILED:|undefined symbol' | tail -35 || true
+          find shinchiro_mpv_winbuild_cmake/build64 -name '*.log' -size +0 -printf '%T@ %p\n' | sort -nr | sed -n '1,10p' | cut -d' ' -f2- | xargs -r tail -n 18
+      - uses: actions/upload-artifact@v7
+        with:
+          name: libmpv-windows-x64-${{ inputs.apply_d3d11_interop && 'rife-d3d11' || inputs.apply_rife_patches && 'rife' || 'baseline' }}
+          path: dist/
+          if-no-files-found: error
+  options:
+    if: inputs.apply_d3d11_interop
+    needs: mpv
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: libmpv-windows-x64-rife-d3d11
+          path: dist
+      - name: Parse the native filter contract without playback
+        run: python scripts/test-options.py dist/libmpv-2.dll

@@ -14,6 +14,8 @@ use std::{
 };
 
 pub(crate) mod dub;
+pub(crate) mod kids;
+pub(crate) mod showcase;
 
 const CINE: &str = "https://v3-cinemeta.strem.io";
 const TMDB: &str = "https://api.themoviedb.org/3";
@@ -578,7 +580,14 @@ pub async fn explore(
     week: bool,
 ) -> (Vec<Record>, Vec<Record>) {
     let &(name, movie, tv) = GENRES.get(genre).unwrap_or(&GENRES[0]);
-    let (rank, pop) = if kind == "anime" {
+    let (rank, pop) = if kids::on() {
+        if kind == "anime" {
+            tokio::join!(kids::anime(genre, false), kids::anime(genre, true))
+        } else {
+            let series = kind == "series";
+            tokio::join!(kids::list(series, local, genre, false), kids::list(series, local, genre, true))
+        }
+    } else if kind == "anime" {
         tokio::join!(anime_list(false, name), anime_list(true, name))
     } else {
         let series = kind == "series";
@@ -614,6 +623,8 @@ pub async fn cached_tm_logo(series: bool, id: &str) -> Option<String> {
 
 pub async fn discover(kind: &str) -> Option<Vec<Record>> {
     match kind {
+        "anime" if kids::on() => kids::anime(0, false).await,
+        "series" | "movie" if kids::on() => kids::list(kind == "series", false, 0, false).await,
         "anime" => anime_list(false, "").await,
         "series" | "movie" => cine_list(kind, false, "").await,
         _ => None,

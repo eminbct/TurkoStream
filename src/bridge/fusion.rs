@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 
+pub(crate) mod headless;
 mod prefix;
 mod watch;
 pub(crate) mod episode;
@@ -78,11 +79,13 @@ struct Row {
     note: String,
     /// Its verdict is provisional and a check still runs for it.
     pending: bool,
+    /// See `Outcome::speed_ready`.
+    speed_ready: bool,
 }
 
 impl Row {
     fn new(cand: Candidate, note: impl Into<String>) -> Self {
-        Self { cand, tempo: None, cache_key: None, pick: None, n_audio: 0, auto: false, verdict: None, note: note.into(), pending: false }
+        Self { cand, tempo: None, cache_key: None, pick: None, n_audio: 0, auto: false, verdict: None, note: note.into(), pending: false, speed_ready: false }
     }
 
     /// The user may play it: the probe found the stream, its context may be
@@ -103,6 +106,19 @@ impl Row {
             _ => None,
         }
     }
+
+    /// May play by itself at a corrected speed when no same-speed dub does.
+    fn speed_fallback(&self) -> bool {
+        self.speed_ready && self.can_apply()
+            && matches!(self.verdict, Some(Verdict::Tempo { rate, offset: Some(_) }) if fu::standard_speed(rate) && self.tempo == Some(rate))
+    }
+}
+
+/// The row to play speed-corrected once the search is over: the first ready
+/// one not tried yet. Never beside a dub that plays (`playing`).
+fn speed_fallback(rows: &[Row], playing: bool, tried: &[usize]) -> Option<usize> {
+    if playing { return None; }
+    rows.iter().enumerate().position(|(i, r)| r.speed_fallback() && !tried.contains(&i))
 }
 
 /// The dub mpv is playing (or holds, after a return to the original).
@@ -174,6 +190,8 @@ fn playing_status(ui: &MainWindow) {
         show(ui, MANUAL, format!("İz elle seçildi · senkron doğrulandı · ofset {offset:+.3} s"));
     } else if matches!(verdict, Some(Verdict::Weak { .. })) {
         show(ui, MANUAL, format!("Elle uygulandı · zayıf eşleşme · ofset {offset:+.3} s"));
+    } else if let Some(Verdict::Tempo { rate, .. }) = verdict {
+        show(ui, MANUAL, format!("Türkçe dublaj etkin · ses hızı uyarlandı (×{rate:.3}) · ofset {offset:+.3} s"));
     } else if let Some(v) = verdict {
         let pending = if !v.verified() && S.with(|s| s.borrow().task.is_some()) { " · ses analizi arka planda sürüyor" } else { "" };
         show(ui, if v.verified() { VERIFIED } else { MANUAL }, format!("Türkçe dublaj etkin · {}{pending}", v.text()));
@@ -201,7 +219,7 @@ static CUR_GEN: AtomicU64 = AtomicU64::new(0);
 /// own and send this context only, so a candidate with a context of its own
 /// is read directly with it; only the playing mpv's `audio-add`, which sends
 /// the video's one header set, goes through the loopback bridge (`play_ctx`).
-fn checked(main: &HttpCtx, ctx: HttpCtx) -> (HttpCtx, Result<(), fu::Refusal>) {
+pub(in crate::bridge) fn checked(main: &HttpCtx, ctx: HttpCtx) -> (HttpCtx, Result<(), fu::Refusal>) {
     // Its own Referer/UA/Origin/Cookie, or credentials the video's set must
     // not carry elsewhere: the bridge's own upstream set (the video's
     // credentials only to its own origin), sent by the reader itself.
@@ -224,7 +242,7 @@ fn checked(main: &HttpCtx, ctx: HttpCtx) -> (HttpCtx, Result<(), fu::Refusal>) {
 /// What the playing mpv opens for `audio-add`: a candidate with a context
 /// of its own through the loopback bridge (mpv sends the video's headers with
 /// every request), any other as read. `None`: the bridge is unavailable.
-fn play_ctx(main: &HttpCtx, ctx: HttpCtx) -> Option<HttpCtx> {
+pub(in crate::bridge) fn play_ctx(main: &HttpCtx, ctx: HttpCtx) -> Option<HttpCtx> {
     if !fu::loopback::wanted(main, &ctx) {
         return Some(ctx);
     }
@@ -519,6 +537,11 @@ fn row_badge(verdict: Option<&Verdict>, auto: bool, pending: bool, refused: bool
                 ("Farklı kurgu".into(), 3)
             }
         }
+        // Speed and offset measured, a standard film/TV conversion: green when
+        // it may play by itself, yellow when the user decides.
+        Some(Verdict::Tempo { rate, offset: Some(_) }) if fu::standard_speed(*rate) => {
+            (format!("Hız uyarlandı (×{rate:.3})"), if auto { 1 } else { 2 })
+        }
         Some(Verdict::Tempo { rate, .. }) => (format!("Hız farkı (×{rate:.3})"), 3),
         Some(Verdict::SameAudio) => ("Aynı ses olabilir · elle dene".into(), 2),
         Some(Verdict::Inconclusive) => (failure_reason(note).unwrap_or("Yetersiz kanıt").to_owned(), 3),
@@ -552,8 +575,12 @@ fn refresh_rows(ui: &MainWindow) {
             .map(|(i, r)| {
                 let src = origin_text(&r.cand);
                 let lang = r.cand.lang.label();
-                let verdict = verdict_text(r.verdict.as_ref(), &r.note);
-                let (badge, tone) = row_badge(r.verdict.as_ref(), r.auto, r.pending, r.cand.isolation.is_err(), &r.note);
+                let verdict = match r.verdict {
+                    Some(Verdict::Tempo { rate, offset: Some(offset) }) if r.speed_fallback() =>
+                        format!("Hız uyarlaması hazır ×{rate:.4} · ofset {offset:+.3} s · aynı hızda dublaj yoksa kendiliğinden çalar"),
+                    _ => verdict_text(r.verdict.as_ref(), &r.note),
+                };
+                let (badge, tone) = row_badge(r.verdict.as_ref(), r.auto || r.speed_fallback(), r.pending, r.cand.isolation.is_err(), &r.note);
                 let refused = r.cand.isolation.err().map(|e| e.text().to_owned()).unwrap_or_default();
                 let manual = if applied.is_some_and(|a| a.row == i && a.manual) { "Elle ayarlandı".to_owned() } else { String::new() };
                 let detail = [manual, lang, refused, r.note.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
@@ -622,9 +649,11 @@ fn find_episode(ui: &MainWindow, mpv_state: &Arc<MpvState>, flight: Option<dub_n
         let message = if mpv.get_property_string("path").is_ok_and(|p| !p.is_empty()) {
             "Kaynak bağlamı doğrulanamadı · videoyu yeniden aç"
         } else { "Önce bir video aç" };
+        tracing::info!(message, "fusion: not started");
         return show(ui, NOT_FOUND, message.into());
     };
     if ADDING.load(Ordering::SeqCst) || S.with(|s| s.borrow().task.is_some()) {
+        tracing::info!("fusion: not started, already at work");
         return;
     }
 
@@ -754,6 +783,12 @@ struct Outcome {
     /// A verified match may play by itself: the stream is tagged Turkish, or
     /// it is the only unlabelled one and the source is named a dub.
     auto: bool,
+    /// The language and track gates alone (what `auto` starts from).
+    identified: bool,
+    /// The sound and the picture both measured the same standard speed
+    /// difference and nothing contradicts it: still not `auto` (a same-speed
+    /// dub goes first), but played speed-corrected when the search finds none.
+    speed_ready: bool,
     /// The audio match's anchors: (video s, offset s).
     anchors: Vec<(f64, f64)>,
     local: Option<LocalWindow>,
@@ -851,6 +886,10 @@ struct Job {
     analyses: tokio::sync::Semaphore,
     hosts: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     applying: tokio::sync::Mutex<()>,
+    /// Told when a speed-corrected dub is ready (`SPEED_WAIT` starts).
+    speed: tokio::sync::Notify,
+    /// The main video's far scenes, read once for every candidate.
+    far_main: Arc<FarMain>,
     /// Live visual capture started with this search and reused across candidates.
     live_capture: Arc<Mutex<Option<Arc<fv::Shared>>>>,
     /// The main source may be read ahead for the visual evidence floor (`prefill_budget`).
@@ -1013,7 +1052,7 @@ fn run_episode(ui: &MainWindow, mpv_state: &Arc<MpvState>, main: HttpCtx, durati
     } else {
         None
     };
-    let job = Job { file, seekable, video, w: ui.as_weak(), gen, mpv_state: mpv_state.clone(), main: Source { ctx: main, stream: main_stream }, main_lang, duration, reads: Arc::new(sync::Reads::playing()), t0, started, end, discovery_ms: AtomicU64::new(0), stages: Arc::default(), examined: Mutex::default(), analyses: tokio::sync::Semaphore::new(2), hosts: Mutex::default(), applying: tokio::sync::Mutex::new(()), live_capture: Arc::new(Mutex::new(initial_live)), prefill, prefix, switch_failed: AtomicBool::new(false), series: cross.as_ref().and_then(crate::bridge::catalog::dub_series_key), work: cross.as_ref().map(crate::bridge::catalog::dub_work_key) };
+    let job = Job { file, seekable, video, w: ui.as_weak(), gen, mpv_state: mpv_state.clone(), main: Source { ctx: main, stream: main_stream }, main_lang, duration, reads: Arc::new(sync::Reads::playing()), t0, started, end, discovery_ms: AtomicU64::new(0), stages: Arc::default(), examined: Mutex::default(), analyses: tokio::sync::Semaphore::new(2), hosts: Mutex::default(), applying: tokio::sync::Mutex::new(()), speed: tokio::sync::Notify::new(), far_main: Arc::default(), live_capture: Arc::new(Mutex::new(initial_live)), prefill, prefix, switch_failed: AtomicBool::new(false), series: cross.as_ref().and_then(crate::bridge::catalog::dub_series_key), work: cross.as_ref().map(crate::bridge::catalog::dub_work_key) };
     if let Ok(m) = mpv_state.get() {
         if let Ok(path) = m.get_property_string("path") {
             let dump = buffer_dump(m.clone(), path.clone(), main_stream, move || CUR_GEN.load(Ordering::SeqCst) == gen);
@@ -1043,6 +1082,7 @@ fn run_episode(ui: &MainWindow, mpv_state: &Arc<MpvState>, main: HttpCtx, durati
         let _active = sync::ActiveAnalysis::start();
         let _engine = engine_hold;
         let _capture = SessionCapture { w: job.w.clone(), gen };
+        let _main_reads = job.reads.keep_main_reads(job.end);
         let preparing = flight.as_ref().map(|f| f.provider.clone());
         let alternatives = tokio::sync::Notify::new();
         let cross_slots = tokio::sync::Semaphore::new(2);
@@ -1060,7 +1100,10 @@ fn run_episode(ui: &MainWindow, mpv_state: &Arc<MpvState>, main: HttpCtx, durati
             Some(cross_search(&job, q, preparing, &cross_slots).await)
         };
         let discovery = prepared_or_search(prepared, alternative, &alternatives);
-        let first = race_two(local, discovery).await;
+        let first = tokio::select! {
+            r = race_two(local, discovery) => r,
+            () = speed_wait(&job) => None,
+        };
         let mut found = first == Some(true);
         // Dub labels without a Turkish signal only once the other plugins had
         // their turn and found nothing (never after a stop).
@@ -1068,6 +1111,8 @@ fn run_episode(ui: &MainWindow, mpv_state: &Arc<MpvState>, main: HttpCtx, durati
             tracing::info!(n = weak.len(), "fusion: deferred local dub-by-name candidates");
             found = run_local(&job, weak).await == Some(true);
         }
+        let speed_adapted = !found && play_speed_ready(&job).await;
+        found |= speed_adapted;
         let starved = job.reads.starved.load(Ordering::Relaxed);
         let c = job.reads.cost();
         tracing::info!(
@@ -1092,6 +1137,7 @@ fn run_episode(ui: &MainWindow, mpv_state: &Arc<MpvState>, main: HttpCtx, durati
             held_ms = c.held_ms,
             ffmpeg = c.spawns,
             found,
+            speed_adapted,
             "fusion: session timing"
         );
         let failed = job.switch_failed.load(Ordering::Relaxed);
@@ -1115,6 +1161,49 @@ fn run_episode(ui: &MainWindow, mpv_state: &Arc<MpvState>, main: HttpCtx, durati
         });
     });
     S.with(|s| s.borrow_mut().task = Some(handle.abort_handle()));
+}
+
+/// How long the search still looks for a same-speed dub once a
+/// speed-corrected one is ready to play.
+const SPEED_WAIT: Duration = Duration::from_secs(45);
+
+/// Ends [`SPEED_WAIT`] after the first speed-corrected dub became ready,
+/// never in the middle of a switch. Pending for good without one.
+async fn speed_wait(job: &Job) {
+    job.speed.notified().await;
+    tokio::time::sleep(SPEED_WAIT).await;
+    drop(job.applying.lock().await);
+    tracing::info!("fusion: no same-speed dub in time, speed-corrected one next");
+}
+
+/// No same-speed dub plays: the ready speed-corrected one, through the
+/// `atempo` bridge. A dub that plays (or the user's own choice) stays.
+async fn play_speed_ready(job: &Job) -> bool {
+    let _guard = job.applying.lock().await;
+    let mut tried = Vec::new();
+    while tried.len() < 2 && CUR_GEN.load(Ordering::SeqCst) == job.gen {
+        let (pick_tx, pick_rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (ms, before) = (job.mpv_state.clone(), tried.clone());
+        ui_do(&job.w, job.gen, move |ui| {
+            let row = S.with(|s| {
+                let s = s.borrow();
+                // A dub taken back for a contradiction no longer counts.
+                let kept = s.applied.as_ref().is_some_and(|a| a.on || a.manual
+                    || !s.rows.get(a.row).is_some_and(|r| r.verdict.as_ref().is_some_and(contradiction)));
+                speed_fallback(&s.rows, kept, &before)
+            });
+            let _ = pick_tx.send(row);
+            if let Some(row) = row { apply(ui, &ms, row, None, Some(tx)); }
+        });
+        let Ok(Some(row)) = pick_rx.await else { return false };
+        let done = rx.await == Ok(true);
+        tracing::info!(row, done, "fusion: speed-corrected dub");
+        job.switch_failed.store(!done, Ordering::Relaxed);
+        if done { return true; }
+        tried.push(row);
+    }
+    false
 }
 
 /// The episode's own candidates one by one, while the session lasts.
@@ -1240,7 +1329,7 @@ async fn check_opened(job: &Job, row: usize, mut cand: Candidate, dub_provider: 
                 refresh_rows(ui);
             });
         };
-        let vis = VisualJob { prefix: job.prefix.then(|| job.main.ctx.clone()), proof, file: job.file, seekable: job.seekable, video: job.video, w: job.w.clone(), gen: job.gen, mpv_state: job.mpv_state.clone(), row, end: job.end, since: t, reads: job.reads.clone(), live: job.live_capture.clone(), main: job.prefill.then(|| job.main.ctx.clone()), visual_ctx, stages: job.stages.clone(), t0: job.t0, offset_key: offset_key(job.series.as_deref(), dub_provider), can_widen: cand.seek_ok != Some(false) };
+        let vis = VisualJob { prefix: job.prefix.then(|| job.main.ctx.clone()), proof, file: job.file, seekable: job.seekable, video: job.video, w: job.w.clone(), gen: job.gen, mpv_state: job.mpv_state.clone(), row, end: job.end, since: t, reads: job.reads.clone(), far_main: job.far_main.clone(), live: job.live_capture.clone(), main: job.prefill.then(|| job.main.ctx.clone()), visual_ctx, stages: job.stages.clone(), t0: job.t0, offset_key: offset_key(job.series.as_deref(), dub_provider), can_widen: cand.seek_ok != Some(false) };
         // The picture decided with every gate passed: play now, the audio
         // goes on in the background (see `examine`).
         let (w, gen, ms) = (job.w.clone(), job.gen, job.mpv_state.clone());
@@ -1298,6 +1387,7 @@ async fn check_opened(job: &Job, row: usize, mut cand: Candidate, dub_provider: 
         _ => None,
     };
     if verified { Stages::mark(&job.stages.verified, job.t0); }
+    if out.speed_ready { job.speed.notify_one(); }
     // Played on one picture match: more scenes are compared while it plays.
     let thin = match out.verdict {
         Verdict::Visual { offset, .. } if out.auto && out.tempo.is_none() => Some(offset),
@@ -1413,6 +1503,7 @@ fn set_row(row: usize, out: Outcome) {
             r.pick = out.pick;
             r.n_audio = out.n_audio;
             r.auto = out.auto;
+            r.speed_ready = out.speed_ready;
             r.tempo = out.tempo;
             r.cache_key = out.cache_key;
             r.cand.lang = out.lang;
@@ -1854,6 +1945,8 @@ fn finish(ui: &MainWindow) {
         show(ui, MANUAL, "Eşleşme doğrulandı ama sesin Türkçe olduğu kanıtlanamadı · kontrol edip elle uygulayabilirsin".into());
     } else if any_weak {
         show(ui, MANUAL, "Zayıf eşleşme · kontrol edip elle uygulayabilirsin".into());
+    } else if S.with(|s| s.borrow().rows.iter().any(|r| matches!(r.verdict, Some(Verdict::Tempo { .. })) && r.can_apply())) {
+        show(ui, MANUAL, "Hız farkı ölçüldü · dublaj hızı düzeltilerek elle uygulanabilir".into());
     } else if S.with(|s| s.borrow().rows.iter().any(Row::can_apply)) {
         show(ui, MANUAL, "Eşleşme doğrulanamadı · Türkçe aday elle denenebilir (ofset 0, kaydırılabilir)".into());
     } else if any {
@@ -2013,7 +2106,7 @@ fn post_probe_deadline(now: Instant, deadline: Instant, window: Duration, cand_e
 }
 
 async fn examine(main: &Source, main_lang: Option<&str>, cand: &Candidate, duration: f64, reads: &sync::Reads, deadline: Instant, probed: &(dyn Fn(Probed) + Sync), vis: Option<&VisualJob>, early: &(dyn Fn(Outcome) -> bool + Sync)) -> Outcome {
-    let mut o = Outcome { pick: None, n_audio: 0, lang: cand.lang.clone(), audio_only: cand.audio_only, verdict: Verdict::NotFound, note: String::new(), auto: false, anchors: Vec::new(), local: None, tempo: None, cache_key: None, gates: String::new() };
+    let mut o = Outcome { pick: None, n_audio: 0, lang: cand.lang.clone(), audio_only: cand.audio_only, verdict: Verdict::NotFound, note: String::new(), auto: false, identified: false, speed_ready: false, anchors: Vec::new(), local: None, tempo: None, cache_key: None, gates: String::new() };
     // visual_match_once owns lazy installation, prefill and prefix. A
     // cached map, prepared proof or audio-only probe needs no vf change.
     let info = match reads.probe(&Source { ctx: cand.ctx.clone(), stream: None }, deadline).await {
@@ -2126,6 +2219,7 @@ async fn examine(main: &Source, main_lang: Option<&str>, cand: &Candidate, durat
     };
     let visual_auto = muxed || shared_timeline;
     o.auto = auto;
+    o.identified = auto;
     let tl_gate = if timeline {
         "Ortak zaman çizgisi ✓ aynı kapsayıcı"
     } else if shared_timeline {
@@ -2552,6 +2646,7 @@ struct VisualJob {
     /// When this candidate's check began (`cand_end`).
     since: Instant,
     reads: Arc<sync::Reads>,
+    far_main: Arc<FarMain>,
     /// Live capture shared across discovery and candidates in this search.
     live: Arc<Mutex<Option<Arc<fv::Shared>>>>,
     /// The main source, when its prefill fits the budget (`prefill_budget`).
@@ -2610,6 +2705,11 @@ fn capture_action(ended: Option<Option<&str>>) -> CaptureAction {
 const PREFILL_S: f64 = 18.0;
 /// Network budget of one prefill on an HTTP main (≈ 11 Mbit/s over `PREFILL_S`).
 const PREFILL_BYTES: f64 = 24.0 * 1024.0 * 1024.0;
+/// Seconds and bytes of the second prefill: only for a match that stayed open
+/// over the first one (a dark opening with few usable pictures), and only when
+/// the line has plenty to spare. It ends with the match.
+const PREFILL_FAR_S: f64 = 36.0;
+const PREFILL_FAR_BYTES: f64 = 96.0 * 1024.0 * 1024.0;
 
 /// Whether the main may be read ahead for the visual evidence floor: a local
 /// file always; HTTP only seekable, not stalled, with a known size whose mean
@@ -2737,7 +2837,8 @@ const REF_EARLY: f64 = 1.5;
 const HINT_SPAN: f64 = 6.0;
 
 /// Visual offsets locked in earlier episodes: (main provider, dub provider,
-/// series) → offset. Memory only, bounded LRU, numbers and hashes only. A
+/// series) → offset. A bounded LRU in memory, numbers and hashes only; the
+/// device sync carries it over (`offsets`, `learn_offsets`). A
 /// hint narrows where the first read looks; the matcher's gates still
 /// decide, and a miss widens as before.
 struct DubOffsetCache {
@@ -2745,7 +2846,7 @@ struct DubOffsetCache {
 }
 
 impl DubOffsetCache {
-    const MAX: usize = 32;
+    const MAX: usize = 256;
 
     const fn new() -> Self {
         Self { entries: VecDeque::new() }
@@ -2772,9 +2873,29 @@ static DUB_OFFSETS: Mutex<DubOffsetCache> = Mutex::new(DubOffsetCache::new());
 /// The key of a series' dub from `dub_provider` (empty: the playing
 /// provider's own links); `None` for a film or an unknown work.
 fn offset_key(series: Option<&str>, dub_provider: &str) -> Option<u64> {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (series?, dub_provider).hash(&mut h);
-    Some(h.finish())
+    use sha2::Digest as _;
+    // The same on every device and in every version, unlike the standard hasher.
+    let h = sha2::Sha256::digest(format!("{}\u{1f}{dub_provider}", series?).as_bytes());
+    h.first_chunk().map(|b| u64::from_be_bytes(*b))
+}
+
+/// What was learned so far, for the device sync: key → milliseconds.
+pub(crate) fn offsets() -> std::collections::BTreeMap<String, i64> {
+    let c = DUB_OFFSETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    c.entries.iter().map(|(k, s)| (format!("{k:016x}"), (s * 1000.0).round() as i64)).collect()
+}
+
+/// Takes in what another device learned. One learned here meanwhile stays:
+/// `before` is what [`offsets`] gave when the sync began.
+pub(crate) fn learn_offsets<'a>(new: impl Iterator<Item = (&'a String, i64)>, before: &std::collections::BTreeMap<String, i64>) {
+    let now = offsets();
+    let mut c = DUB_OFFSETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (key, ms) in new {
+        let known = now.get(key);
+        // No dub is hours away from its video.
+        if known == Some(&ms) || known != before.get(key) || ms.abs() > 3_600_000 { continue; }
+        if let Ok(k) = u64::from_str_radix(key, 16) { c.put(k, ms as f64 / 1000.0); }
+    }
 }
 
 /// The first read's window: around a remembered offset (±`HINT_SPAN`,
@@ -3392,6 +3513,7 @@ async fn visual_match_once(vj: &VisualJob, ctx: &HttpCtx, kbps: Option<f64>, dea
                     }
                 }
             }
+            if !done && !quick { live.undecided.store(true, Ordering::Relaxed); }
             outcome = o;
             if done {
                 if progressive {
@@ -3580,6 +3702,24 @@ fn live_confirmation_requires_matching_runtime() {
     assert!(!live_duration_matches(3291., 3294., 0., 1.001));
 }
 
+/// The playing video's far scenes by position (ms), decoded once per search:
+/// 16 s of a 4K remux is ~100 MB, and every candidate's far check (and each
+/// clock tried for one candidate) asks for the same ones.
+#[derive(Default)]
+struct FarMain(Mutex<HashMap<i64, Arc<tokio::sync::OnceCell<Arc<Vec<visual::Frame>>>>>>);
+
+impl FarMain {
+    /// The scene at `pos`, read by the first asker while others wait (until
+    /// `deadline`). A failed read is not kept: the next asker reads again.
+    /// Blocking (never on a runtime worker).
+    fn get(&self, pos: f64, deadline: Instant, read: impl FnOnce() -> Option<Vec<visual::Frame>>) -> Option<Arc<Vec<visual::Frame>>> {
+        let cell = self.0.lock().ok()?.entry((pos * 1000.0).round() as i64).or_default().clone();
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::time::timeout_at(deadline.into(), cell.get_or_try_init(|| async { read().map(Arc::new).ok_or(()) })).await.ok()?.ok().cloned()
+        })
+    }
+}
+
 /// One bounded independent sample, without seeking or filtering the playing
 /// decoder. Use the same matcher and the same per-source HTTP contexts.
 #[allow(clippy::too_many_arguments)]
@@ -3614,38 +3754,38 @@ async fn remote_picture(vj: &VisualJob, main: &HttpCtx, cand: &HttpCtx, p0: f64,
     let scalers = vj.live.lock().ok().and_then(|g| g.as_ref().map(|s| s.scalers.clone())).unwrap_or_default();
     let on = Arc::new(AtomicBool::new(true));
     let _off = StopReference(on.clone());
-    let ms = vj.mpv_state.clone();
+    let (ms, far_main) = (vj.mpv_state.clone(), vj.far_main.clone());
     tokio::task::spawn_blocking(move || {
         let budget = reference_budget(&ms, gen);
         let alive = || budget() && on.load(Ordering::SeqCst) && CUR_GEN.load(Ordering::SeqCst) == gen && Instant::now() < deadline;
         let read = |ctx: &HttpCtx, a, b, want: Option<u32>| far_frames(ctx, a, b, want, duration, &scalers, &alive, deadline);
         let probe = |pos: f64| -> Option<visual::Outcome> {
-            let main_fr = read(&main, pos, pos + 16.0, video)?;
+            let main_fr = far_main.get(pos, deadline, || read(&main, pos, pos + 16.0, video))?;
             let rate = tempo.unwrap_or(1.);
             let mut cand_fr = read(&cand, (pos + offset - 4.0)*rate, (pos + offset + 20.0)*rate, None)?;
             if let Some(r) = tempo {
                 if visual::film_ratio(&main_fr, &cand_fr) != Some(r) { return None; }
                 visual::on_main_clock(&mut cand_fr, r);
             }
-            Some(visual::analyse(&main_fr, &cand_fr, &visual::Params::default()).0)
+            let (outcome, votes) = visual::analyse(&main_fr, &cand_fr, &visual::Params::default());
+            tracing::info!(pos, main = main_fr.len(), cand = cand_fr.len(), votes = votes.len(), ?outcome, "fusion: far picture");
+            Some(outcome)
         };
         // A failed read (`None`: slow or cut far read, dark frames) is no
-        // answer either: the second place is tried as for an open one.
-        let first = probe(at);
-        // 88% of a TV episode often lands in dark outro/end credits; retry once
-        // at 70% (or 30% when watching late) before leaving it unconfirmed.
-        if first.as_ref().is_none_or(|f| matches!(f, visual::Outcome::Open(_))) && alive() && Instant::now() + Duration::from_secs(3) < deadline {
-            let alt = if p0 + live_s / 2.0 < duration / 2.0 { duration * 0.70 - 16.0 } else { duration * 0.30 };
+        // answer either: the next place is tried as for an open one.
+        let mut answer = probe(at);
+        // 88% of a TV episode often lands in dark outro/end credits, and one
+        // still scene decides nothing: ask at 70%, then 55% (30% and 45% when
+        // watching late) before leaving the lock unconfirmed.
+        for share in [0.70, 0.55] {
+            if answer.as_ref().is_some_and(|a| !matches!(a, visual::Outcome::Open(_)))
+                || !alive() || Instant::now() + Duration::from_secs(3) >= deadline { break; }
+            let alt = if p0 + live_s / 2.0 < duration / 2.0 { duration * share - 16.0 } else { duration * (1.0 - share) };
             let alt_gap = (alt - (p0 + live_s)).max(p0 - (alt + 16.0));
-            if alt_gap >= REMOTE.max(0.4 * duration) && alt + offset >= 4.0 {
-                if let Some(second) = probe(alt) {
-                    if first.is_none() || !matches!(second, visual::Outcome::Open(_)) {
-                        return Some(second);
-                    }
-                }
-            }
+            if alt_gap < REMOTE.max(0.4 * duration) || alt + offset < 4.0 { break; }
+            answer = probe(alt).or(answer);
         }
-        first
+        answer
     }).await.ok().flatten()
 }
 
@@ -3711,10 +3851,30 @@ fn clean_lock(rep: &VisualReport, muxed: bool) -> bool {
         && rep.remote.as_ref().is_some_and(|r| matches!(r, visual::Outcome::Lock { .. }))
 }
 
+/// How far a sound anchor may sit from the picture's speed-corrected map.
+const SPEED_AGREE: f64 = 0.150;
+
+/// Whether the picture's speed and offset may play by themselves when no
+/// same-speed dub does: a standard conversion of an identified Turkish track,
+/// no far picture elsewhere, and the sound's anchors on the same map (one
+/// stray is no repeatable contradiction, as everywhere here).
+fn speed_proven(o: &Outcome, rep: &VisualReport, rate: f64, offset: f64) -> bool {
+    let far = match &rep.remote {
+        Some(visual::Outcome::Lock { offset: v, .. }) => (v - offset).abs() <= VIS_AGREE,
+        Some(visual::Outcome::Unsupported(_)) => false,
+        _ => true,
+    };
+    let stray = o.anchors.iter().filter(|(t, delta)| ((t + delta) / rate - t - offset).abs() > SPEED_AGREE).count();
+    o.identified && far && !rep.refs.overflow && fu::standard_speed(rate)
+        && o.pick.as_ref().is_some_and(|p| (1..=8).contains(&p.channels))
+        && stray <= 1 && (stray == 0 || o.anchors.len() > 2)
+}
+
 /// The picture's lock against the audio's result. The audio speaks for the
 /// dub's own timeline; agreeing anchors away from the live window are the
 /// independent check that the candidate's picture and its Turkish audio share it.
 fn reconcile(o: &mut Outcome, rep: &VisualReport, muxed: bool, duration: f64) {
+    o.speed_ready = false;
     o.note = format!("{} · {}", rep.note(), o.note);
     let remote_offset = match &rep.remote {
         Some(visual::Outcome::Lock { offset, .. }) => Some(*offset),
@@ -3730,12 +3890,13 @@ fn reconcile(o: &mut Outcome, rep: &VisualReport, muxed: bool, duration: f64) {
     let visual::Outcome::Lock { offset, windows, span, .. } = rep.outcome else { return };
     // The audio heard another speed and the picture measured it with its
     // offset: still never automatic, but playable by hand (speed corrected).
-    if let (Verdict::Tempo { .. }, Some(rate)) = (&o.verdict, rep.refs.tempo) {
+    if let (Verdict::Tempo { rate: heard, .. }, Some(rate)) = (&o.verdict, rep.refs.tempo) {
+        o.speed_ready = (heard - rate).abs() <= fu::SPEED_TOLERANCE && speed_proven(o, rep, rate, offset);
         o.auto = false;
         o.cache_key = None;
         o.tempo = Some(rate);
         o.verdict = Verdict::Tempo { rate, offset: Some(offset) };
-        o.note.push_str(&format!(" · ses ve görüntü hız farkı buldu (×{rate:.6}) · elle uygulanabilir"));
+        o.note.push_str(&format!(" · ses ve görüntü hız farkı buldu (×{rate:.6}) · {}", if o.speed_ready { "aynı hızda dublaj yoksa kullanılır" } else { "elle uygulanabilir" }));
         return;
     }
     let off = |v: f64| (v - offset).abs() > VIS_AGREE;
@@ -3762,6 +3923,8 @@ fn reconcile(o: &mut Outcome, rep: &VisualReport, muxed: bool, duration: f64) {
         } else {
             // Rate and local offset are measured; only the far proof is
             // missing: never automatic, the user may play it speed-corrected.
+            // Audio anchors on the picture's map are the sound's own measure.
+            o.speed_ready = !o.anchors.is_empty() && speed_proven(o, rep, rate, offset);
             o.auto = false;
             o.tempo = Some(rate);
             o.verdict = Verdict::Tempo { rate, offset: Some(offset) };
@@ -3911,6 +4074,12 @@ fn with_lax_hls_opt(prev: &str) -> String {
     }
 }
 
+fn log_moved(mpv: &MpvPlayer, w: Option<LocalWindow>, when: &str) {
+    tracing::info!(when, first = w.map(|w| w.first), last = w.map(|w| w.last), age_ms = w.map(|w| w.captured.elapsed().as_millis() as u64),
+        pos = mpv.get::<f64>("time-pos").ok(), seeking = mpv.get::<bool>("seeking").ok(), aid = mpv.get::<i64>("aid").ok(),
+        "fusion: switch refused, playback is not where the match was made");
+}
+
 /// Add row `row` to mpv as an external track (off the UI thread: mpv opens it),
 /// keep exactly the stream that was analysed, switch to it with its delay,
 /// then check it is really playing.
@@ -3962,6 +4131,7 @@ fn apply(ui: &MainWindow, mpv_state: &Arc<MpvState>, row: usize, local: Option<L
         return show(ui, MANUAL, e.text().into());
     }
     if local.is_some_and(|w| !w.still_near(mpv)) {
+        log_moved(mpv, local, "before adding");
         return show(ui, MANUAL, "Konum değişti · yerel eşleşmeyi yeniden denetle".into());
     }
     if ADDING.swap(true, Ordering::SeqCst) {
@@ -4082,11 +4252,14 @@ fn apply(ui: &MainWindow, mpv_state: &Arc<MpvState>, row: usize, local: Option<L
                 return show(ui, MANUAL, text.into());
             };
             // A contradiction that arrived while the track was being added.
-            if !manual && S.with(|s| s.borrow().rows.get(row).is_some_and(|r| r.verdict.as_ref().is_some_and(contradiction))) {
+            // A speed difference is none for a track added speed-corrected.
+            if !manual && S.with(|s| s.borrow().rows.get(row).is_some_and(|r| r.verdict.as_ref().is_some_and(contradiction)
+                && !(tempo.is_some() && r.tempo == tempo && r.speed_fallback()))) {
                 let _ = mpv.command(&["audio-remove", &aid.to_string()]);
                 return show(ui, MANUAL, "Ses analizi çelişki buldu · özgün ses sürüyor".into());
             }
             if local.is_some_and(|w| !w.still_near(mpv)) || (mpv.get::<i64>("aid").ok() != orig && mpv.get::<i64>("aid").ok() != Some(aid)) {
+                log_moved(mpv, local, "after adding");
                 let _ = mpv.command(&["audio-remove", &aid.to_string()]);
                 return show(ui, MANUAL, "Konum veya ses seçimi değişti · aday elle uygulanabilir".into());
             }
@@ -4363,7 +4536,7 @@ mod tests {
         let rep = VisualReport { outcome: lock, remote: None, captured: Instant::now(), why: None, p0: 300.0, live_s: 14.0, live_lost: 0, refs: fv::RefStats::default(), net_mb: None, match_ms: 0, wall_ms: 0, held_ms: 0 };
         let audio = Verdict::of(&fu::Plan::Insufficient, (0, 1), 1, 4, d);
         assert_eq!(audio, Verdict::Inconclusive);
-        let o = |anchors: Vec<(f64, f64)>| Outcome { pick: None, n_audio: 1, lang: Lang::Unknown, audio_only: false, verdict: audio.clone(), note: String::new(), auto: true, anchors, local: None, tempo: None, cache_key: None, gates: String::new() };
+        let o = |anchors: Vec<(f64, f64)>| Outcome { pick: None, n_audio: 1, lang: Lang::Unknown, audio_only: false, verdict: audio.clone(), note: String::new(), auto: true, anchors, local: None, identified: true, speed_ready: false, tempo: None, cache_key: None, gates: String::new() };
         let mut agree = o(vec![(1500.0, 2.51)]);
         reconcile(&mut agree, &rep, true, d);
         assert!(matches!(agree.verdict, Verdict::Visual { offset, .. } if (offset - 2.5).abs() < 1e-9), "{:?}", agree.verdict);
@@ -4466,14 +4639,26 @@ mod tests {
         assert_eq!(c.get(k), Some(3.0));
         c.put(k, 4.0);
         assert_eq!(c.get(k), Some(4.0), "latest offset wins");
-        for i in 0..64u64 {
+        for i in 0..2 * DubOffsetCache::MAX as u64 {
             c.put(i + 1_000_000, 0.0);
             if i == 10 {
                 assert_eq!(c.get(k), Some(4.0), "a read keeps it recent");
             }
         }
         assert_eq!(c.get(k), None, "evicted after the bound");
-        assert!(c.entries.len() <= 32);
+        assert!(c.entries.len() <= DubOffsetCache::MAX);
+        assert_eq!(k, 0x8014_3d33_3a4e_f600, "other devices and versions make the same key");
+    }
+
+    #[test]
+    fn synced_offsets_do_not_replace_newer_ones() {
+        let (a, b, c) = ("00000000000000a1".to_owned(), "00000000000000b2".to_owned(), "00000000000000c3".to_owned());
+        let before = offsets();
+        DUB_OFFSETS.lock().unwrap().put(0xa1, 1.5);
+        // `a` was learned here after the sync began; `c` cannot be true.
+        learn_offsets([(&a, 9000), (&b, -2250), (&c, 90_000_000)].into_iter(), &before);
+        let now = offsets();
+        assert_eq!((now.get(&a), now.get(&b), now.get(&c)), (Some(&1500), Some(&-2250), None));
     }
 
     #[test]
@@ -5091,7 +5276,7 @@ mod tests {
             note: String::new(),
             auto,
             anchors: Vec::new(),
-            local: None,
+            local: None, identified: true, speed_ready: false,
             tempo: None, cache_key: None,
             gates: String::new(),
         };
@@ -5126,7 +5311,7 @@ mod tests {
                 note: String::new(),
                 auto: true,
                 anchors: Vec::new(),
-                local: None,
+                local: None, identified: true, speed_ready: false,
                 tempo: None, cache_key: None,
                 gates: String::new(),
             };
@@ -5147,7 +5332,7 @@ mod tests {
     fn outcome(verdict: Verdict, anchors: Vec<(f64, f64)>) -> Outcome {
         Outcome {
             pick: None, n_audio: 1, lang: Lang::Tagged("tr".into()), audio_only: false, verdict, note: String::new(),
-            auto: true, anchors, local: None, tempo: None, cache_key: None, gates: String::new(),
+            auto: true, anchors, local: None, identified: true, speed_ready: false, tempo: None, cache_key: None, gates: String::new(),
         }
     }
 
@@ -5233,7 +5418,7 @@ mod tests {
             note: String::new(),
             auto: true,
             anchors,
-            local: None,
+            local: None, identified: true, speed_ready: false,
             tempo: None, cache_key: None,
             gates: String::new(),
         };
@@ -5366,7 +5551,7 @@ mod tests {
             note: String::new(),
             auto: audio_auto_ok(&v2, &a2, side_downgraded),
             anchors: vec![(300.0, 1.0), (1050.0, 1.0), (1800.0, 1.0)],
-            local: None,
+            local: None, identified: true, speed_ready: false,
             tempo: None, cache_key: None,
             gates: String::new(),
         };

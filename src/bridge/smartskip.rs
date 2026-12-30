@@ -342,12 +342,45 @@ thread_local! {
     static UI: RefCell<Option<slint::Weak<MainWindow>>> = const { RefCell::new(None) };
 }
 
+/// What is playing, as far as an opening or a recap is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Show {
+    Episode,
+    Film,
+    /// A file whose name does not say.
+    Unknown,
+}
+
+impl Show {
+    fn of(cat: Option<&CatalogCtx>, path: &str) -> Self {
+        match cat {
+            Some(c) if c.series => Self::Episode,
+            Some(_) => Self::Film,
+            None if local::season_key(path).is_some() => Self::Episode,
+            None => Self::Unknown,
+        }
+    }
+
+    /// Films have no opening or recap to skip, only credits. A file of unknown
+    /// kind has one when its own chapters or the user say so.
+    fn allows(self, s: &Segment) -> bool {
+        match self {
+            _ if !s.kind.is_skip() => true,
+            Self::Episode => true,
+            Self::Film => false,
+            Self::Unknown => matches!(s.source, Source::User | Source::Learned | Source::Chapter),
+        }
+    }
+}
+
 fn merged(s: &Sess, duration: f64) -> Vec<Segment> {
     let (cands, _) = refine::apply(&s.cands, &s.quiet);
     // Online segments against this file's own boundaries (cut shift).
     let (cands, _) = refine::align(&cands, &s.quiet);
     let mut all: Vec<Segment> = cands.into_iter().chain(s.chapter_segs.iter().cloned()).collect();
     store::apply_corrections(&mut all);
+    let show = Show::of(s.cat.as_ref(), &s.path);
+    all.retain(|x| show.allows(x));
     segment::merge(&all, duration)
 }
 
@@ -499,6 +532,12 @@ pub(crate) fn on_time(ui: &MainWindow, mpv_state: &Arc<MpvState>, t: f64) {
         push_diag(ui);
     }
     render(ui, &view);
+    // In a lobby the host's skip takes everyone along; a member's own would
+    // only be undone.
+    if !matches!(cmd, Cmd::None) && !crate::bridge::party::may_skip() {
+        S.with(|s| if let Some(f) = s.borrow_mut().flow.as_mut() { f.refused(); });
+        return;
+    }
     exec(ui, mpv_state, cmd);
 }
 
@@ -772,6 +811,8 @@ fn maybe_start_local(ui: &MainWindow, mpv_state: &Arc<MpvState>) {
         let _busy = busy;
         let t = std::time::Instant::now();
         let mut all_segs = Vec::new();
+        // Not named like an episode: no opening is looked for.
+        let episode = season.is_some();
         if let Some(season) = season {
             match analyse(&path, &season, ff_index, &content, &version).await {
                 Ok((segs, new_files)) => {
@@ -784,9 +825,10 @@ fn maybe_start_local(ui: &MainWindow, mpv_state: &Arc<MpvState>) {
         // Single-episode local analysis (works for movies, first episode, or no siblings).
         let has_outro = all_segs.iter().any(|s| s.kind == Kind::Outro && s.confidence == segment::Confidence::High);
         let has_intro = all_segs.iter().any(|s| s.kind == Kind::Intro && s.confidence == segment::Confidence::High);
-        if dur >= 120.0 && (!has_outro || !has_intro) {
+        let want_head = episode && !has_intro;
+        if dur >= 120.0 && (!has_outro || want_head) {
             let map = ff_index.and_then(|i| u32::try_from(i).ok()).map(|i| format!("0:{i}"));
-            let single = analyse_single_local(&path, dur, map.as_deref(), !has_intro, !has_outro, hint, &content, &version, hdr).await;
+            let single = analyse_single_local(&path, dur, map.as_deref(), want_head, !has_outro, hint, &content, &version, hdr).await;
             if !single.is_empty() {
                 tracing::info!(n = single.len(), ms = t.elapsed().as_millis() as u64, "smartskip: local single-episode analysis");
                 all_segs.extend(single);
@@ -1132,7 +1174,7 @@ fn maybe_start_stream(ui: &MainWindow, mpv_state: &Arc<MpvState>, t: f64) {
                     if tail { "dinlendi" } else { "bekleniyor" },
                     refs.label(),
                     if refs.usable == 0 {
-                        " (ilk kayıt: tek-bölüm analizi etkin)".to_owned()
+                        " (ilk kayıt: intro için ikinci bölüm bekleniyor)".to_owned()
                     } else if found.is_empty() {
                         " · ortak bölüm yok".to_owned()
                     } else {
@@ -1850,7 +1892,7 @@ fn exec(ui: &MainWindow, mpv_state: &Arc<MpvState>, cmd: Cmd) {
                 tracing::info!(to = t, "smartskip: skip target not buffered yet");
                 return;
             }
-            crate::bridge::playback::seek_to(ui, m, t, true);
+            if !crate::bridge::party::seek(ui, t) { crate::bridge::playback::seek_to(ui, m, t, true); }
         }
         Cmd::NextEpisode => go_next(ui, mpv_state),
     }
@@ -2131,7 +2173,7 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
 
 #[cfg(test)]
 mod tests {
-    use super::{intro_proven, replace_answer, stream_poll_secs, template_hint};
+    use super::{intro_proven, replace_answer, stream_poll_secs, template_hint, CatalogCtx, Show};
     use crate::services::smartskip::local::head_window_ext;
     use crate::services::smartskip::segment::{Confidence, Kind, Segment, Source};
 
@@ -2197,6 +2239,27 @@ mod tests {
         let mut theirs = seg(Kind::Intro, 60.0, 150.0, Source::Template);
         theirs.duration_checked = true;
         assert!(!intro_proven(&[theirs]));
+    }
+
+    #[test]
+    fn films_have_no_intro_button() {
+        let film = Show::of(Some(&CatalogCtx::default()), "https://example.test/film");
+        let episode = Show::of(Some(&CatalogCtx { series: true, ..CatalogCtx::default() }), "https://example.test/ep");
+        assert_eq!((film, episode), (Show::Film, Show::Episode));
+        assert_eq!(Show::of(None, "D:/v/Show/Show.S01E02.mkv"), Show::Episode);
+        let file = Show::of(None, "D:/v/Some Film (2019).mkv");
+        assert_eq!(file, Show::Unknown);
+        for source in [Source::Chapter, Source::User, Source::Learned, Source::Fingerprint, Source::SkipDb, Source::AudioVisual, Source::Subtitle] {
+            let own = matches!(source, Source::Chapter | Source::User | Source::Learned);
+            for kind in [Kind::Intro, Kind::Recap] {
+                let s = seg(kind, 60.0, 150.0, source);
+                assert!(!film.allows(&s) && episode.allows(&s), "{source:?}");
+                assert_eq!(file.allows(&s), own, "{source:?}");
+            }
+            for kind in [Kind::Outro, Kind::PostCredits] {
+                assert!(film.allows(&seg(kind, 2500.0, 2600.0, source)), "credits still work: {source:?}");
+            }
+        }
     }
 
     #[test]

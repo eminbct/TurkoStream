@@ -7,7 +7,8 @@
 //! and this bridge fetches the real resource with the candidate's own
 //! headers. The video's headers reach 127.0.0.1 only and are dropped here.
 //! The analysis readers (ffmpeg, the fingerprint mpv) send a context of
-//! their own and read the candidate directly ([`upstream_headers`]).
+//! their own and read the candidate directly ([`upstream_headers`]), except
+//! ffmpeg for an address or a header that holds a key ([`super::for_child`]).
 //! - HTTP/1.1 keep-alive while an answer's length is known; bodies are
 //!   passed as sent (no decompression); a transient upstream failure is
 //!   tried again once, a cut body resumed once by range.
@@ -22,7 +23,8 @@
 //! - Only URLs the session was given or that its own playlists named can be
 //!   fetched (`/<token>/<n>` indexes them): no open proxy.
 //! - Upstream TLS is verified (reqwest + rustls defaults), redirects are
-//!   bounded, credentials are dropped on a cross-host redirect by reqwest.
+//!   bounded, credentials are dropped on a cross-host redirect by reqwest
+//!   and never sent to another origin a playlist names.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
@@ -39,11 +41,14 @@ const MAX_PLAYLIST: usize = 4 << 20;
 const MAX_SESSIONS: usize = 32;
 const MAX_URLS: usize = 200_000;
 
+pub mod boost;
 mod tempo;
 pub use tempo::Tempo;
 
 struct Session {
     tempo: Option<Tempo>,
+    /// The playing video itself, read over several connections if need be.
+    boost: bool,
     /// The playing video's `Origin`, which mpv sends here with every
     /// request; any other `Origin` is a browser's and refused.
     origin: Option<String>,
@@ -70,6 +75,8 @@ impl Session {
 struct Table {
     sessions: HashMap<String, Session>,
     order: VecDeque<String>,
+    /// Sessions of the playing video (never pushed out by dub candidates).
+    boosted: Vec<String>,
 }
 
 struct Bridge {
@@ -198,16 +205,21 @@ pub fn register_with(main: &HttpCtx, audio: &HttpCtx, tempo: Option<Tempo>) -> O
     let headers = upstream_headers(main, audio);
     let origin = main.headers.get("origin").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let mut t = b.table.lock().ok()?;
-    let existing = t.sessions.iter().find(|(_, s)| s.urls.first().is_some_and(|u| *u == audio.url) && s.headers == headers && s.tempo == tempo && s.origin == origin).map(|(k, _)| k.clone());
+    let existing = t.sessions.iter().find(|(_, s)| !s.boost && s.urls.first().is_some_and(|u| *u == audio.url) && s.headers == headers && s.tempo == tempo && s.origin == origin).map(|(k, _)| k.clone());
     let tok = match existing {
-        Some(k) => k,
+        // In use: the last to be pushed out.
+        Some(k) => {
+            t.order.retain(|o| *o != k);
+            t.order.push_back(k.clone());
+            k
+        }
         None => {
             let k = token()?;
             while t.sessions.len() >= MAX_SESSIONS {
                 let Some(old) = t.order.pop_front() else { break };
                 t.sessions.remove(&old);
             }
-            let mut s = Session { tempo, origin, headers, urls: Vec::new(), index: HashMap::new() };
+            let mut s = Session { tempo, boost: false, origin, headers, urls: Vec::new(), index: HashMap::new() };
             s.add(&audio.url)?;
             t.sessions.insert(k.clone(), s);
             t.order.push_back(k.clone());
@@ -416,7 +428,12 @@ async fn handle(b: &'static Bridge, s: &mut TcpStream, head: &str) -> bool {
     let (tok, n) = (parts.next().unwrap_or(""), parts.next().and_then(|n| n.parse::<usize>().ok()));
     let found = b.table.lock().ok().and_then(|t| {
         let sess = t.sessions.get(tok)?;
-        Some((sess.urls.get(n?)?.clone(), sess.headers.clone(), sess.tempo, sess.origin.clone()))
+        let url = sess.urls.get(n?)?.clone();
+        // A playlist may name another server's address: the source's cookie
+        // and keys go to the source's own origin only.
+        let source = HttpCtx { url: sess.urls.first()?.clone(), headers: sess.headers.clone() };
+        let headers = super::sync::headers_for(&source, &url);
+        Some((url, headers, sess.tempo, sess.origin.clone(), sess.boost))
     });
     // An `Origin` passes only as the video's own (mpv repeating its global
     // headers); a browser's, or one without a session, never reaches upstream.
@@ -426,7 +443,7 @@ async fn handle(b: &'static Bridge, s: &mut TcpStream, head: &str) -> bool {
             return reply(s, 403, "Forbidden", false).await;
         }
     }
-    let Some((url, headers, tempo, _)) = found else { return reply(s, 404, "Not Found", keep).await };
+    let Some((url, headers, tempo, _, boost)) = found else { return reply(s, 404, "Not Found", keep).await };
 
     if let Some(clock) = tempo {
         let _ = clock.serve(s, &req, HttpCtx { url, headers }).await;
@@ -472,6 +489,7 @@ async fn handle(b: &'static Bridge, s: &mut TcpStream, head: &str) -> bool {
     // Kept only with a known length: the client then knows where it ends.
     let total: Option<u64> = clen.as_deref().and_then(|v| v.trim().parse().ok());
     let keep = keep && (req.head || total.is_some());
+    let crange_sent = crange.as_deref().and_then(crate::services::stream_caps::content_range);
     let mut h = format!("HTTP/1.1 {} {}\r\n", status.as_u16(), status.canonical_reason().unwrap_or(""));
     for (k, v) in [("Content-Type", ctype), ("Content-Length", clen), ("Content-Range", crange), ("Accept-Ranges", aranges.clone())] {
         if let Some(v) = v.filter(|v| !v.contains(['\r', '\n'])) {
@@ -494,6 +512,16 @@ async fn handle(b: &'static Bridge, s: &mut TcpStream, head: &str) -> bool {
             return false;
         }
         sent += c.len() as u64;
+    }
+    if let (true, true, Some(len)) = (boost, resumable, total) {
+        // `(from, end, size)` of what this answer holds.
+        let span = match status {
+            reqwest::StatusCode::PARTIAL_CONTENT => crange_sent.and_then(|(a, z, size)| Some((a, z.checked_add(1)?, size?))).filter(|(a, z, _)| z - a == len),
+            _ => Some((0, len, len)),
+        };
+        if let Some((from, end, size)) = span {
+            return boost::body(b, s, &url, &headers, resp, from + sent, end, size).await && keep;
+        }
     }
     let mut retried = false;
     loop {
@@ -682,6 +710,58 @@ mod tests {
         let path = other.url.splitn(4, '/').nth(3).unwrap().to_owned();
         assert!(get(port, &format!("/{path}"), None, "Origin: https://bigbull.example\r\n").await.starts_with("HTTP/1.1 403"));
         assert!(get(port, &format!("/{path}"), None, "").await.starts_with("HTTP/1.1 200"));
+    }
+
+    /// A playlist on one server names a rendition, a segment and a key on
+    /// another: the source's cookie and keys stay with the source's server.
+    #[tokio::test]
+    async fn credentials_never_follow_a_playlist_to_another_origin() {
+        use std::sync::Arc;
+        type Log = Arc<Mutex<Vec<String>>>;
+        async fn server(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> (u16, Log) {
+            let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (port, seen) = (up.local_addr().unwrap().port(), Log::default());
+            let log = seen.clone();
+            tokio::spawn(async move {
+                while let Ok((mut c, _)) = up.accept().await {
+                    let mut buf = Vec::new();
+                    let mut b = [0u8; 1024];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = c.read(&mut b).await.unwrap_or(0);
+                        if n == 0 { break; }
+                        buf.extend_from_slice(&b[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                    let body = answer(&head);
+                    log.lock().unwrap().push(head);
+                    let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                    let _ = c.shutdown().await;
+                }
+            });
+            (port, seen)
+        }
+        let (other, other_seen) = server(|h| if h.contains(".m3u8") { "#EXTM3U\n#EXTINF:4,\ndeep.ts\n".into() } else { "x".into() }).await;
+        let (own, own_seen) = server(move |h| {
+            if h.contains("master.m3u8") {
+                format!("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"http://127.0.0.1:{other}/k.bin\"\n#EXTINF:4,\nhttp://127.0.0.1:{other}/a.ts\n#EXTINF:4,\nown.ts\nhttp://127.0.0.1:{other}/child.m3u8\n")
+            } else { "x".into() }
+        }).await;
+        let src = ctx(&format!("http://127.0.0.1:{own}/master.m3u8"), &[("Cookie", "sid=secret"), ("Authorization", "Bearer secret"), ("X-Api-Key", "secret"), ("Referer", "https://site.example/")]);
+        let port = bridge().unwrap().port;
+        let path = |u: &str| format!("/{}", u.splitn(4, '/').nth(3).unwrap());
+        let list = get(port, &path(&register(&src, &src).unwrap().url), None, "").await;
+        let mut urls: Vec<String> = list.lines().filter_map(|l| l.split("URI=\"").nth(1).and_then(|r| r.split('"').next()).or_else(|| l.starts_with("http://").then_some(l))).map(str::to_owned).collect();
+        assert_eq!(urls.len(), 4, "{list}");
+        let child = get(port, &path(&urls.pop().unwrap()), None, "").await;
+        urls.extend(child.lines().filter(|l| l.starts_with("http://")).map(str::to_owned));
+        assert_eq!(urls.len(), 4);
+        for u in &urls {
+            assert!(owns(u) && get(port, &path(u), None, "").await.starts_with("HTTP/1.1 200"), "{u}");
+        }
+        let (own_seen, other_seen) = (own_seen.lock().unwrap().clone(), other_seen.lock().unwrap().clone());
+        assert_eq!((own_seen.len(), other_seen.len()), (2, 4));
+        assert!(own_seen.iter().all(|h| h.contains("cookie: sid=secret") && h.contains("bearer secret") && h.contains("x-api-key: secret")), "its own segment needs them");
+        assert!(other_seen.iter().all(|h| !h.contains("secret") && h.contains("referer: https://site.example/")), "{other_seen:?}");
     }
 
     /// A redirected dub: the next server sees the candidate's own Referer,

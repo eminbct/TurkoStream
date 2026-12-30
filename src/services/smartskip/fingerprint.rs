@@ -111,8 +111,15 @@ pub fn parse_probe(stderr: &str) -> Probe {
     p
 }
 
+/// SmartSkip reads files only. A web address never gets onto an ffmpeg
+/// command line from here: it may carry an account key.
+pub(super) fn not_web(path: &str) -> Result<(), String> {
+    if path.contains("://") { Err("yalnızca yerel dosya".into()) } else { Ok(()) }
+}
+
 /// Duration and audio streams of a local file (ffmpeg reads the header only).
 pub async fn probe(path: &str) -> Result<Probe, String> {
+    not_web(path)?;
     let ff = find_ffmpeg_cached().ok_or("ffmpeg yok")?;
     let mut c = cmd(&ff);
     c.kill_on_drop(true).args(["-hide_banner", "-nostdin", "-i", path]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());

@@ -13,6 +13,36 @@
 /.keys/
 *.key
 *.pem
+# Cloudflare hesap önbelleği
+**/.wrangler/
 
-# Yerel çalışma dosyaları
+# Yerel araç / oturum dosyaları
+/.claude/
+/.agents/
+/.gemini/
+/.cbmignore
 /.work/
+/CLAUDE.md
+/AGENTS.md
+/docs/CLAUDE_DEVIR.md
+/docs/OPERATION_*.md
+/docs/NVIDIA_MOTION.md
+/docs/NVIDIA_TEST_TR.md
+/docs/codex-plan/
+
+# AvenoxBeyin V3 (ikinci beyin; yerel hafıza, repoya girmez)
+/beyin.py
+/.beyin-runtime.json
+/.beyin-version
+/Beyni Guncelle.cmd
+/.codex/
+/.kiro/
+/.omp/
+/.opencode/
+/.pi/
+/📋 Templates/
+/🔮 850-Companion/
+/receipts/
+/notes/
+/daily/
+/knowledge/

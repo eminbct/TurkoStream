@@ -35,7 +35,7 @@ fn visual_policy_requires_independence_identity_and_consistent_anchors() {
         note: String::new(),
         auto: true,
         anchors: vec![],
-        local: None,
+        local: None, identified: true, speed_ready: false,
         tempo: None, cache_key: None,
         gates: String::new(),
     };
@@ -122,7 +122,7 @@ fn provisional_picture_lock_and_late_audio_contradiction() {
         note: String::new(),
         auto: true,
         anchors: vec![],
-        local: None,
+        local: None, identified: true, speed_ready: false,
         tempo: None, cache_key: None,
         gates: String::new(),
     };
@@ -711,7 +711,7 @@ fn dub_outcome() -> Outcome {
         note: String::new(),
         auto: true,
         anchors: vec![],
-        local: None,
+        local: None, identified: true, speed_ready: false,
         tempo: None,
         cache_key: None,
         gates: String::new(),
@@ -754,6 +754,76 @@ fn pal_lock_without_far_proof_is_manually_applicable_with_rate_and_offset() {
     let mut apart = dub_outcome();
     reconcile(&mut apart, &pal_report(Some(lock(2.0))), true, 3300.0);
     assert!(!apart.auto && !apart.verdict.verified());
+}
+
+/// A 25 fps dub of a 23.976 fps video (×0.959): the sound and the picture
+/// both measured it, so it plays by itself, but only when no same-speed dub
+/// does. A random speed, a missing offset, an unidentified track or a
+/// contradiction never does.
+#[test]
+fn a_standard_speed_dub_is_the_automatic_fallback() {
+    let rate = 24000.0 / 1001.0 / 25.0;
+    let offset = 0.080;
+    let row = |rate: f64, heard: Verdict, anchors: Vec<(f64, f64)>, identified: bool, remote: Option<visual::Outcome>| {
+        let mut rep = pal_report(remote);
+        rep.refs.tempo = Some(rate);
+        let mut o = Outcome { verdict: heard, anchors, auto: false, identified, ..dub_outcome() };
+        reconcile(&mut o, &rep, true, 3300.0);
+        assert!(!o.auto && o.cache_key.is_none(), "never ahead of a same-speed dub, never remembered");
+        let cand = Candidate { origin: Origin::OtherProvider, isolation: Ok(()), ctx: HttpCtx::from_pairs("https://dub.example/a.m3u8", [], None),
+            title: "Dub".into(), lang: Lang::of("", "Türkçe Dublaj"), audio_only: false, seek_ok: Some(true), failed: false };
+        let mut r = Row::new(cand, "");
+        (r.pick, r.tempo, r.speed_ready, r.verdict) = (o.pick, o.tempo, o.speed_ready, Some(o.verdict));
+        r
+    };
+    // The sound's anchor for video second `t` on the picture's map.
+    let on = |t: f64, rate: f64| (t, (t + offset).mul_add(rate, -t));
+    let heard = |rate| Verdict::Tempo { rate, offset: None };
+    let good = || row(rate, heard(23.976 / 25.0), vec![on(300.0, rate), on(1500.0, rate), on(2900.0, rate)], true, None);
+    let ready = good();
+    assert_eq!(ready.verdict, Some(Verdict::Tempo { rate, offset: Some(offset) }));
+    assert_eq!(row_badge(ready.verdict.as_ref(), ready.speed_fallback(), false, false, ""), ("Hız uyarlandı (×0.959)".into(), 1));
+    assert_eq!(speed_fallback(&[good()], false, &[]), Some(0));
+    assert_eq!(speed_fallback(&[good()], true, &[]), None, "a same-speed dub plays");
+    assert_eq!(speed_fallback(&[good(), good()], false, &[0]), Some(1), "the next one after a failed switch");
+    // One agreeing anchor without a speed of its own is the sound's measure too.
+    assert!(row(rate, Verdict::Inconclusive, vec![on(300.0, rate)], true, None).speed_fallback());
+    // One stray among agreeing anchors is no contradiction.
+    assert!(row(rate, heard(rate), vec![on(300.0, rate), on(1500.0, rate), (2000.0, 9.0)], true, None).speed_fallback());
+    let anchors = |rate| vec![on(300.0, rate), on(1500.0, rate), on(2900.0, rate)];
+    for (why, r) in [
+        ("random speed", row(0.82, heard(0.82), anchors(0.82), true, None)),
+        ("film 24 against 23.976", row(24.0 / 23.976, heard(24.0 / 23.976), anchors(24.0 / 23.976), true, None)),
+        ("unidentified track", row(rate, heard(rate), anchors(rate), false, None)),
+        ("the sound heard another speed", row(rate, heard(1.0 / rate), anchors(rate), true, None)),
+        ("the sound sits elsewhere", row(rate, heard(rate), vec![(300.0, 5.0), (1500.0, 9.0), on(2900.0, rate)], true, None)),
+        ("the far picture is elsewhere", row(rate, heard(rate), anchors(rate), true, Some(lock(2.0)))),
+        ("picture alone", row(rate, Verdict::Inconclusive, vec![], true, None)),
+    ] {
+        assert_eq!(speed_fallback(&[r], false, &[]), None, "{why}");
+    }
+    let mut unknown = good();
+    unknown.verdict = Some(heard(rate));
+    assert_eq!(speed_fallback(&[unknown], false, &[]), None, "no offset");
+}
+
+/// The main video's far scene is decoded once for all candidates; a failed
+/// read is not kept, and a waiter leaves at its own deadline.
+#[test]
+fn the_far_main_scene_is_read_once() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let _in = rt.enter();
+    let far = FarMain::default();
+    let end = Instant::now() + Duration::from_secs(5);
+    let reads = std::cell::Cell::new(0);
+    let read = |ok: bool| { reads.set(reads.get() + 1); ok.then(Vec::new) };
+    assert!(far.get(100.0, end, || read(false)).is_none());
+    let first = far.get(100.0, end, || read(true)).unwrap();
+    let again = far.get(100.0, end, || read(true)).unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    assert_eq!(reads.get(), 2, "the failure was read again, the scene was not");
+    assert!(far.get(200.0, end, || read(true)).is_some());
+    assert_eq!(reads.get(), 3, "another place is another scene");
 }
 
 /// Hata 3 (Spider-Man 4K, DiziBol −0.626 s, 4 windows in 6 s): a clean

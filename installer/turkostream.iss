@@ -36,6 +36,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
+; 0.4.1 ve öncesinin Python + VapourSynth klasörü, artık kullanılmıyor.
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\media\vapoursynth"
+
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 

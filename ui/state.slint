@@ -116,6 +116,12 @@ export global PlayerState {
     // --- Panels ---
     in-out property <[TrackRow]> panel-sub-tracks;
     in-out property <[TrackRow]> panel-audio-tracks;
+    // Second subtitle at the top: selectable text tracks, what the row says,
+    // whether one is shown, whether the file has image subtitles too.
+    in-out property <[TrackRow]> panel-sub2-tracks;
+    in-out property <string> sub2-label: "Kapalı";
+    in-out property <bool> sub2-active;
+    in-out property <bool> sub2-bitmap;
     in-out property <string> sub-note;
     in-out property <bool> sub-active;
     in-out property <float> sub-delay;

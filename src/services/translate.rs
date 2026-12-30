@@ -379,6 +379,9 @@ where
                 let err = format!("edge count mismatch: {} vs {}", v.len(), lines.len());
                 tripped = Some(edge_trip_secs(&err));
             }
+            // Too much for one request says nothing against the service: the
+            // caller sends it in halves.
+            Err(e) if lines.len() > 1 && over_limit(&e) => return (Err(e), None),
             Err(e) => {
                 tripped = Some(edge_trip_secs(&e));
             }
@@ -413,7 +416,7 @@ async fn translate_batch_free_mt(
 // --- Document pipeline ------------------------------------------------------
 
 /// Index batches over the translatable cues (bounded by line count and chars).
-fn plan_batches(texts: &[(usize, &str)]) -> Vec<Vec<usize>> {
+pub(crate) fn plan_batches(texts: &[(usize, &str)]) -> Vec<Vec<usize>> {
     let (mut out, mut cur, mut chars) = (Vec::new(), Vec::new(), 0usize);
     for (n, (_, t)) in texts.iter().enumerate() {
         if !cur.is_empty() && (cur.len() >= BATCH_LINES || chars + t.len() > BATCH_CHARS) {
@@ -437,7 +440,7 @@ pub(crate) async fn translate_doc_with<F, Fut>(
     send: F,
 ) -> Result<(), String>
 where
-    F: FnOnce(Vec<String>) -> Fut,
+    F: FnMut(Vec<String>) -> Fut,
     Fut: Future<Output = Result<Vec<String>, String>>,
 {
     if *cancel.borrow() {
@@ -514,16 +517,25 @@ fn resolve_translated_lines(result: &[String], expected: usize) -> Vec<Option<St
     resolved
 }
 
+/// The service refused the request for its size.
+fn over_limit(err: &str) -> bool {
+    ["batch limit", "HTTP 400", "HTTP 413"].iter().any(|e| err.contains(e))
+}
+
 /// Keep formatting tokens, breaks and speaker labels out of MT. A numbered
 /// prefix catches reordered, merged and missing responses before caching.
+///
+/// One cue can hold many phrases (line breaks, tags), so what is sent at once
+/// is bounded by the phrases, not by the cues. `doc` changes only when all of
+/// it is answered; after a failure the answered part comes from the cache.
 pub(crate) async fn translate_group<F, Fut>(
     doc: &mut SubDoc,
     ids: &[usize],
     lang: &str,
-    send: F,
+    mut send: F,
 ) -> Result<(), String>
 where
-    F: FnOnce(Vec<String>) -> Fut,
+    F: FnMut(Vec<String>) -> Fut,
     Fut: Future<Output = Result<Vec<String>, String>>,
 {
     let mut parts = Vec::<String>::new();
@@ -572,33 +584,52 @@ where
         }
         ranges.push(start..parts.len());
     }
-    let lines: Vec<String> = slots
-        .iter()
-        .enumerate()
-        .map(|(i, (_, k))| format!("[{}] {}", i + 1, k.0))
+    // The widest number a line can get counts with it.
+    let prefix = format!("[{BATCH_LINES}] ");
+    slots.retain(|(slot, key)| {
+        let fits = prefix.len() + key.0.len() <= BATCH_CHARS;
+        if !fits {
+            parts[*slot].clone_from(&key.0);
+        }
+        fits
+    });
+    let lines: Vec<String> = slots.iter().map(|(_, k)| format!("{prefix}{}", k.0)).collect();
+    let view: Vec<_> = lines.iter().map(String::as_str).enumerate().collect();
+    let mut queue: VecDeque<Vec<_>> = plan_batches(&view)
+        .into_iter()
+        .map(|b| b.into_iter().map(|i| slots[i].clone()).collect())
         .collect();
-    let view: Vec<_> = lines
-        .iter()
-        .enumerate()
-        .map(|(i, line)| (i, line.as_str()))
-        .collect();
-    if lines.iter().any(|v| v.len() > BATCH_CHARS) || plan_batches(&view).len() > 1 {
-        return Err("batch limit".into());
-    }
-    if !lines.is_empty() {
-        let result = send(lines).await?;
-        let resolved = resolve_translated_lines(&result, slots.len());
-        if !resolved.iter().any(Option::is_some) {
+    let mut any = queue.is_empty();
+    while let Some(mut group) = queue.pop_front() {
+        let lines = group.iter().enumerate().map(|(i, (_, k))| format!("[{}] {}", i + 1, k.0)).collect();
+        let result = match send(lines).await {
+            Ok(v) => v,
+            Err(e) if group.len() > 1 && over_limit(&e) => {
+                let rest = group.split_off(group.len() / 2);
+                queue.push_front(rest);
+                queue.push_front(group);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let resolved = resolve_translated_lines(&result, group.len());
+        let good = resolved.iter().any(Option::is_some);
+        // A lone bad line stays as it was; a whole bad answer is a failure.
+        if !good && group.len() > 1 {
             return Err("invalid translation".into());
         }
-        for ((slot, key), maybe) in slots.into_iter().zip(resolved) {
+        any |= good;
+        for ((slot, key), maybe) in group.into_iter().zip(resolved) {
             if let Some(text) = maybe {
-                parts[slot] = text.clone();
+                parts[slot].clone_from(&text);
                 cache_put(key, text);
             } else {
                 parts[slot] = key.0;
             }
         }
+    }
+    if !any {
+        return Err("invalid translation".into());
     }
     for (&idx, r) in ids.iter().zip(ranges) {
         doc.cues[idx].text = parts[r].concat();
@@ -673,6 +704,74 @@ mod tests {
         assert_eq!(plan_batches(&t), vec![vec![0], vec![1, 2]]);
         let many: Vec<(usize, &str)> = (0..90).map(|i| (i, "a")).collect();
         assert_eq!(plan_batches(&many).len(), 3);
+    }
+
+    /// 45 cues of three lines each (SRT and ASS): 135 phrases in one group.
+    fn many_lines(tag: &str, ass: bool) -> SubDoc {
+        use std::fmt::Write as _;
+        let mut out = if ass { ASS.split("Dialogue:").next().unwrap().to_owned() } else { String::new() };
+        for i in 0..45 {
+            let (m, s) = (i / 60, i % 60);
+            let _ = if ass {
+                writeln!(out, "Dialogue: 0,0:{m:02}:{s:02}.00,0:{m:02}:{s:02}.90,Default,,0,0,0,,{{\\an8}}{tag} one {i}\\N{{\\i1}}{tag} two {i}{{\\i0}}\\N{tag} three {i}")
+            } else {
+                write!(out, "{}\n00:{m:02}:{s:02},000 --> 00:{m:02}:{s:02},900\n{tag} one {i}\n<i>{tag} two {i}</i>\n{tag} three {i}\n\n", i + 1)
+            };
+        }
+        SubDoc::parse_str(&out, Some(if ass { "ass" } else { "srt" })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cues_of_many_lines_are_sent_in_bounded_parts() {
+        for (tag, ass) in [("Srtword", false), ("Assword", true)] {
+            let mut doc = many_lines(tag, ass);
+            let ids: Vec<usize> = (0..45).collect();
+            let mut sent = Vec::new();
+            translate_group(&mut doc, &ids, "many-test", |lines| {
+                sent.push(lines.len());
+                assert!(lines.iter().map(String::len).sum::<usize>() <= BATCH_CHARS);
+                std::future::ready(Ok(lines.iter().map(|l| l.replace(tag, "Çeviri")).collect()))
+            })
+            .await
+            .unwrap();
+            assert!(sent.iter().all(|n| *n <= BATCH_LINES), "{sent:?}");
+            assert_eq!(sent.iter().sum::<usize>(), 135);
+            let out = doc.render();
+            assert!(!out.contains(tag), "{out}");
+            assert!(out.contains("Çeviri one 0") && out.contains("Çeviri three 44"), "{out}");
+            assert_eq!(out.contains("{\\i1}Çeviri two 44{\\i0}"), ass);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_size_is_sent_in_halves_and_a_broken_line_changes_nothing() {
+        let mut doc = many_lines("Halfword", false);
+        let ids: Vec<usize> = (0..45).collect();
+        let mut sent = Vec::new();
+        translate_group(&mut doc, &ids, "half-test", |lines| {
+            sent.push(lines.len());
+            std::future::ready(if lines.len() > 12 { Err("HTTP 413".to_owned()) } else { Ok(lines.iter().map(|l| l.replace("Halfword", "Yarım")).collect()) })
+        })
+        .await
+        .unwrap();
+        assert_eq!(sent.iter().filter(|n| **n <= 12).sum::<usize>(), 135, "{sent:?}");
+        assert!(!doc.render().contains("Halfword"));
+
+        // Another failure is not a matter of size: asked once, nothing written.
+        let mut doc = many_lines("Offword", false);
+        let (before, mut asked) = (doc.render(), 0);
+        let r = translate_group(&mut doc, &ids, "off-test", |_| { asked += 1; std::future::ready(Err("HTTP 503".to_owned())) }).await;
+        assert_eq!((r, asked), (Err("HTTP 503".to_owned()), 1));
+        assert_eq!(doc.render(), before);
+    }
+
+    #[tokio::test]
+    async fn a_refused_size_does_not_rest_the_service() {
+        let two = ["a".to_owned(), "b".to_owned()];
+        let (r, trip) = translate_with_fallback(&two, false, || async { Err("HTTP 413".into()) }, || async { panic!("not Google's turn") }).await;
+        assert_eq!((r, trip), (Err("HTTP 413".to_owned()), None));
+        let (r, trip) = translate_with_fallback(&two[..1], false, || async { Err("HTTP 400".into()) }, || async { Ok(vec!["a".into()]) }).await;
+        assert_eq!((r, trip), (Ok(vec!["a".to_owned()]), Some(30)));
     }
 
     #[test]

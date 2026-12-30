@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import kotlin.coroutines.Continuation;
 
 /**
  * Native extension settings (OP07.2). Extensions whose own settings screen is Jetpack Compose
@@ -40,9 +41,14 @@ public final class Settings {
     private static final Map<String, Set<String>> SECRET = new ConcurrentHashMap<>();
     private static final int MAX_NAME = 128;
 
-    public static Object handle(Object engine, String method, JsonNode params) throws Exception {
-        if (method == null || !method.startsWith("kas")) return null;
+    public static Object handle(Object engine, String method, JsonNode params, Continuation<?> cont) throws Exception {
+        if (method == null) return null;
+        if (!method.startsWith("kas")) {
+            LinkStream.begin(method, params, cont);
+            return null;
+        }
         switch (method) {
+            case "kasCancel": return LinkStream.cancel(params);
             case "kasPrefsGet": return get(params);
             case "kasPrefsPut": return put(params);
             case "kasProviders": return providers(engine);

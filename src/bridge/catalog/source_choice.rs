@@ -6,12 +6,80 @@ struct Observation {
     at: std::time::Instant,
     seek: Option<bool>,
     failed: bool,
+    /// Final: the file's download allowance is used up, or the file is gone.
+    spent: bool,
+}
+
+impl Observation {
+    fn new(seek: Option<bool>) -> Self {
+        Self { at: std::time::Instant::now(), seek, failed: false, spent: false }
+    }
+}
+
+/// Seekable and served whole: a file handed out only in small pieces is near
+/// its host's limit and may stop halfway, so it never beats an open one.
+fn sound(l: &Value) -> Option<bool> {
+    let o = observation(l, None)?;
+    Some(!o.failed && o.seek == Some(true) && !stream_caps::bounded_only(&link_url(l)))
+}
+
+/// Every link's file is used up or gone: no player can open them.
+pub(super) fn all_spent(links: &[Value]) -> bool {
+    !links.is_empty() && links.iter().all(|l| observation(l, None).is_some_and(|o| o.spent))
+}
+
+/// This link's file is used up or gone (asked within the last minute).
+pub(super) fn closed(l: &Value) -> bool {
+    observation(l, None).is_some_and(|o| o.spent)
+}
+
+/// Keeps what a link answered; returns whether it was refused.
+fn learn(l: &Value, result: Result<Option<bool>, stream_caps::LinkError>) -> bool {
+    let spent = matches!(result, Err(stream_caps::LinkError::Quota(_) | stream_caps::LinkError::Http(404 | 410, _)));
+    let failed = result.is_err();
+    observation(l, Some(Observation { failed, spent, ..Observation::new(result.ok().flatten()) }));
+    failed
+}
+
+/// What opening a lazy link said about it.
+pub(super) fn opened(l: &Value, result: Result<Option<bool>, ()>) {
+    let failed = result.is_err();
+    observation(l, Some(Observation { failed, ..Observation::new(result.ok().flatten()) }));
+}
+
+/// Asks the links nothing is known about, all at once: the next failover then
+/// passes over the ones that refuse. `skip` = the link that just failed.
+pub(super) async fn ask_rest(links: &[Value], skip: usize) {
+    let mut jobs = tokio::task::JoinSet::new();
+    for (i, l) in links.iter().enumerate().filter(|(i, l)| *i != skip && !sources::is_lazy(l) && observation(l, None).is_none()).take(MAX_ASKED) {
+        let spec = spec_of(l, String::new());
+        jobs.spawn(async move { (i, stream_caps::probe_seek(&spec.url, &spec.headers, spec.referer.as_deref(), &AtomicBool::new(false)).await) });
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(2500), async {
+        while let Some(Ok((i, r))) = jobs.join_next().await { learn(&links[i], r); }
+    }).await;
+}
+
+/// The first of `order` that opens, seeks and gives clearly more than
+/// `now` bytes per second. One at a time: the player shares the line.
+pub(super) async fn faster(links: &[Value], order: &[usize], now: f64) -> Option<usize> {
+    for &i in order.iter().filter(|&&i| !sources::is_lazy(&links[i])) {
+        let spec = spec_of(&links[i], String::new());
+        let asked = tokio::time::timeout(Duration::from_secs(5), stream_caps::probe_seek(&spec.url, &spec.headers, spec.referer.as_deref(), &AtomicBool::new(false))).await;
+        let Ok(answer) = asked else { continue };
+        if learn(&links[i], answer) || sound(&links[i]) != Some(true) { continue; }
+        let rate = tokio::time::timeout(Duration::from_secs(6), stream_caps::measured_rate(&spec.url, &spec.headers, spec.referer.as_deref())).await.ok().flatten();
+        tracing::info!(to = i, kbps = rate.unwrap_or(0.0) as u64 / 1000, now_kbps = now as u64 / 1000, "slow source: alternative measured");
+        if rate.is_some_and(|r| r > now * 1.5) { return Some(i); }
+    }
+    None
 }
 
 fn observation(l: &Value, new: Option<Observation>) -> Option<Observation> {
     // Exact request and release, including headers. Only a digest lives in RAM.
     static CACHE: Mutex<VecDeque<(String, Observation)>> = Mutex::new(VecDeque::new());
-    let key = sources::digest(l);
+    // A lazy link keeps its name when its address is filled in.
+    let key = if sources::is_lazy(l) { sources::link_id(l) } else { sources::digest(l) };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(v) = new {
         cache.retain(|(k, _)| k != &key);
@@ -63,7 +131,10 @@ pub(super) fn ranked_with_history(app: &Arc<AppState>, d: &Detail, idx: usize, l
         (pin, last)
     }).unwrap_or_default();
     let bad = health(links);
-    let ranged = ranged_of(links);
+    let mut ranged = ranged_of(links);
+    for (r, l) in ranged.iter_mut().zip(links) {
+        if *r == Some(true) && sound(l) == Some(false) { *r = Some(false); }
+    }
     let mut order = sources::ranked(links, labels, saved_pref(app, d).as_deref(), pin.as_ref(), last.as_deref(), &ranged, &bad);
     // A remembered audio group can contain only non-seekable mirrors.
     // Probe alternatives too, without changing explicit audio menu choices.
@@ -71,6 +142,7 @@ pub(super) fn ranked_with_history(app: &Arc<AppState>, d: &Detail, idx: usize, l
         let all = sources::ranked(links, labels, None, pin.as_ref(), last.as_deref(), &ranged, &bad);
         include_seekable_alternatives(&mut order, all, &ranged, &bad);
     }
+    order.retain(|&i| !sources::not_cached(&links[i]));
     (order, last)
 }
 
@@ -80,16 +152,57 @@ fn include_seekable_alternatives(order: &mut Vec<usize>, all: Vec<usize>, ranged
     order.sort_by_key(|&i| (bad[i], ranged[i] == Some(false)));
 }
 
+/// The race is over when the best link still in it has answered with seek
+/// support: every link before it failed, cannot seek or is not being asked.
+fn settled(order: &[usize], waiting: impl Fn(usize) -> bool, good: impl Fn(usize) -> Option<bool>) -> Option<usize> {
+    for &i in order {
+        if waiting(i) { return None; }
+        if good(i) == Some(true) { return Some(i); }
+    }
+    None
+}
+
+/// Asks the likely starters of an open detail page before "play" is pressed,
+/// so the choice is already made then. Observations stay in RAM.
+pub(super) async fn warm(app: &Arc<AppState>, ctx: &Arc<Ctx>, gen: u64, idx: usize, flight: &pipeline::Flight) {
+    let d = {
+        let st = ctx.st();
+        if st.detail_gen != gen || idx >= st.detail.eps.len() { return; }
+        st.detail.clone()
+    };
+    let ok = |l: &Value| link_ok(l) && matches_episode(&d, idx, l);
+    let Ok(answer) = flight.start_links(ok).await else { return };
+    let links = dedupe_links(answer["links"].as_array().into_iter().flatten().filter(|l| ok(l)).cloned().collect());
+    let alive = || { let st = ctx.st(); st.detail_gen == gen && st.playing.is_none() && !st.resolving };
+    let start = std::time::Instant::now();
+    let found = prepare(app, &d, idx, &links, true, alive).await.is_some();
+    tracing::info!(links = links.len(), found, ms = start.elapsed().as_millis() as u64, "perf: starters asked on the detail page");
+}
+
+/// Most links one race asks, and how long it may run while every answer so
+/// far was a refusal.
+const MAX_ASKED: usize = 9;
+const REFUSED_WAIT: u64 = 3500;
+
+/// Asks the starters before a playback. `false` only when that playback was
+/// cancelled; that none of `links` can start is for the caller to tell.
+pub(super) async fn went_on(app: &Arc<AppState>, d: &Detail, idx: usize, links: &[Value], alive: impl Fn() -> bool, stopped: impl Fn() -> bool) -> bool {
+    prepare(app, d, idx, links, false, alive).await;
+    !stopped()
+}
+
 /// One shared deadline. Dropping JoinSet cancels all outstanding requests.
 pub(super) async fn prepare(app: &Arc<AppState>, d: &Detail, idx: usize, links: &[Value], preload: bool, alive: impl Fn() -> bool) -> Option<usize> {
     if links.is_empty() || !alive() { return None; }
     let labels = link_labels(app, d, links);
     let order = ranked(app, d, idx, links, &labels);
-    if (!preload && order.len() <= 1) || order.first().is_some_and(|&i|
-        observation(&links[i], None).is_some_and(|o| !o.failed && o.seek == Some(true))) {
+    // Asking a lazy link opens it on the user's account: the best by name plays.
+    if links.iter().any(sources::is_lazy) { return order.first().copied(); }
+    if (!preload && order.len() <= 1) || order.first().is_some_and(|&i| sound(&links[i]) == Some(true)) {
         return order.first().copied();
     }
     let mut jobs = tokio::task::JoinSet::new();
+    let mut waiting = HashSet::new();
     let mut candidates = order.iter().copied().filter(|&i| observation(&links[i], None).is_none()).collect::<Vec<_>>();
     // Sample distinct qualities before spending the budget on identical mirrors.
     let mut seen = HashSet::new();
@@ -102,35 +215,64 @@ pub(super) async fn prepare(app: &Arc<AppState>, d: &Detail, idx: usize, links: 
     if candidates.len() > PRELOAD_LINK_TRIES.saturating_sub(distinct.len()) {
         candidates.sort_by_cached_key(|&i| stream_caps::known(&sources::failed_host_of(&links[i])) != Some(true));
     }
-    for i in distinct.into_iter().chain(candidates).take(PRELOAD_LINK_TRIES) {
+    // A refused link hands its slot to the next one: asking here costs a
+    // fraction of what a failed open in the player does.
+    let mut queue = distinct.into_iter().chain(candidates).take(MAX_ASKED);
+    // A first refusal counts at once: the link's other ways take another round
+    // trip or two, and the next link need not wait for them.
+    let doubts: Vec<Arc<AtomicBool>> = links.iter().map(|_| Arc::default()).collect();
+    let mut replaced = HashSet::new();
+    let ask = |i: usize, jobs: &mut tokio::task::JoinSet<_>| {
         let spec = spec_of(&links[i], String::new());
-        jobs.spawn(async move {
-            let result = stream_caps::probe_seek(&spec.url, &spec.headers, spec.referer.as_deref()).await;
-            (i, result)
-        });
+        let doubt = doubts[i].clone();
+        jobs.spawn(async move { (i, stream_caps::probe_seek(&spec.url, &spec.headers, spec.referer.as_deref(), &doubt).await) });
+    };
+    for i in queue.by_ref().take(PRELOAD_LINK_TRIES) {
+        waiting.insert(i);
+        ask(i, &mut jobs);
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(if preload { 2000 } else { 1200 });
+    let start = tokio::time::Instant::now();
+    let (mut refused, mut usable) = (0, false);
     while !jobs.is_empty() {
+        for i in waiting.iter().copied().filter(|&i| doubts[i].load(Ordering::Acquire)).collect::<Vec<_>>() {
+            if replaced.insert(i) {
+                for n in queue.by_ref().take(2) { waiting.insert(n); ask(n, &mut jobs); }
+            }
+        }
+        let limit = if (refused > 0 || !replaced.is_empty()) && !usable { REFUSED_WAIT } else if preload { 2000 } else { 1200 };
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => break,
+            _ = tokio::time::sleep_until(start + Duration::from_millis(limit)) => break,
             _ = tokio::time::sleep(Duration::from_millis(75)) => {},
             Some(Ok((i, result))) = jobs.join_next() => {
                 if !alive() { return None; }
-                let failed = result.is_err();
-                let best = order.first() == Some(&i) && matches!(result, Ok(Some(true)));
-                observation(&links[i], Some(Observation { at: std::time::Instant::now(), seek: result.ok().flatten(), failed }));
-                // The leader already won every tie before gaining seek support.
-                if best { return Some(i); }
+                let failed = learn(&links[i], result);
+                waiting.remove(&i);
+                if failed {
+                    refused += 1;
+                    if replaced.insert(i) {
+                        for n in queue.by_ref().take(2) { waiting.insert(n); ask(n, &mut jobs); }
+                    }
+                } else {
+                    usable = true;
+                }
+                if let Some(best) = settled(&order, |i| waiting.contains(&i), |i| sound(&links[i])) {
+                    return Some(best);
+                }
             }
         }
         if !alive() { return None; }
     }
-    ranked(app, d, idx, links, &labels).into_iter().find(|&i| !preload || observation(&links[i], None).is_some_and(|v| !v.failed))
+    if refused > 0 { tracing::info!(refused, usable, ms = start.elapsed().as_millis() as u64, "sources refused before opening"); }
+    // Refused once and still unanswered goes after the links nothing is known
+    // against.
+    let mut last = ranked(app, d, idx, links, &labels);
+    last.sort_by_key(|i| waiting.contains(i) && doubts[*i].load(Ordering::Acquire));
+    last.into_iter().find(|&i| !preload || observation(&links[i], None).is_some_and(|v| !v.failed))
 }
 
 pub(super) fn measured_cap(p: &mut Playing, full: bool) {
     p.seek_ok.insert(p.current, full);
-    observation(&p.links[p.current], Some(Observation { at: std::time::Instant::now(), seek: Some(full), failed: false }));
+    observation(&p.links[p.current], Some(Observation::new(Some(full))));
 }
 
 #[derive(Clone, Copy, Default)]
@@ -198,6 +340,49 @@ mod tests {
         assert_eq!(order, [0, 2, 1]);
     }
 
+    /// A slow source is left only for a link that was asked and is faster.
+    #[test]
+    fn a_slow_source_is_left_only_for_a_measured_faster_one() {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || for c in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let (mut rd, mut w) = (BufReader::new(c.try_clone().unwrap()), c);
+                let (mut head, mut line) = (String::new(), String::new());
+                while rd.read_line(&mut line).unwrap_or(0) > 2 { head.push_str(&line); line.clear(); }
+                if head.starts_with("GET /dead") {
+                    let _ = w.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                }
+                let total = 1_000_000usize;
+                let low = head.to_ascii_lowercase();
+                let (a, b) = low.split("range: bytes=").nth(1).unwrap().lines().next().unwrap().split_once('-').unwrap();
+                let a: usize = a.parse().unwrap();
+                let b = b.trim().parse::<usize>().unwrap_or(total - 1).min(total - 1);
+                let _ = write!(w, "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nConnection: close\r\nContent-Range: bytes {a}-{b}/{total}\r\nContent-Length: {}\r\n\r\n", b - a + 1);
+                let _ = w.write_all(&vec![7u8; b - a + 1]);
+            });
+        });
+        let links: Vec<Value> = ["now", "dead", "fast"].iter().map(|n| json!({ "name": n, "url": format!("{base}/{n}.mkv") })).collect();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert_eq!(rt.block_on(faster(&links, &[1, 2], 1000.0)), Some(2), "the refusing one is passed over");
+        assert_eq!(rt.block_on(faster(&links, &[1, 2], 1e12)), None, "no gain: stay");
+        assert_eq!(rt.block_on(faster(&links, &[1], 0.0)), None, "a slow picture is better than none");
+    }
+
+    #[test]
+    fn race_ends_when_the_best_remaining_link_answers() {
+        let known = |v: [Option<bool>; 3]| move |i: usize| v[i];
+        // The leader is still being asked: a later answer does not win yet.
+        assert_eq!(settled(&[0, 1, 2], |i| i == 0, known([None, Some(true), None])), None);
+        // The leader failed or cannot seek: the next good one wins at once.
+        assert_eq!(settled(&[0, 1, 2], |i| i == 2, known([Some(false), Some(true), None])), Some(1));
+        // Not asked (no slot): it does not hold the race.
+        assert_eq!(settled(&[0, 1, 2], |_| false, known([None, None, Some(true)])), Some(2));
+        assert_eq!(settled(&[0, 1, 2], |_| false, known([Some(false); 3])), None);
+    }
+
     #[test]
     fn op109b_resume_seek_is_not_progress() {
         let mut p = Progress::default();
@@ -221,9 +406,9 @@ mod tests {
         let b = json!({"name":"Show S01E02","source":"Download","url":"same"});
         assert!(!matches_episode(&d, 1, &a));
         assert!(matches_episode(&d, 1, &b));
-        observation(&a, Some(Observation { at: std::time::Instant::now(), seek: Some(false), failed: false }));
+        observation(&a, Some(Observation::new(Some(false))));
         assert_eq!(ranged_of(&[a.clone(), b]), vec![Some(false), None]);
-        observation(&a, Some(Observation { at: std::time::Instant::now(), seek: Some(true), failed: false }));
+        observation(&a, Some(Observation::new(Some(true))));
         assert_eq!(ranged_of(&[a]), vec![Some(true)]);
     }
 }

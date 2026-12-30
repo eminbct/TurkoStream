@@ -11,7 +11,7 @@ $jdk = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME "bin" } else { Split-Path 
 Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$out/classes", "$out/test" | Out-Null
 $asm = Join-Path $engine "asm-9.10.1.jar"
-& "$jdk/javac.exe" -encoding UTF-8 --release 17 -cp "$asm;$engine/jackson-core-2.13.1.jar;$engine/jackson-databind-2.13.1.jar;$engine/android-stubs.jar" -d "$out/classes" (Get-ChildItem "$src/src" -Recurse -Filter *.java).FullName
+& "$jdk/javac.exe" -encoding UTF-8 --release 17 -cp "$asm;$engine/jackson-core-2.13.1.jar;$engine/jackson-databind-2.13.1.jar;$engine/android-stubs.jar;$engine/app-shims.jar;$engine/kotlin-stdlib-2.4.0.jar;$engine/kotlinx-coroutines-core-jvm-1.11.0.jar" -d "$out/classes" (Get-ChildItem "$src/src" -Recurse -Filter *.java).FullName
 if ($LASTEXITCODE) { throw "javac" }
 "Premain-Class: kasmayanstream.compat.Agent`n" | Set-Content -Encoding ascii "$out/manifest.txt"
 & "$jdk/jar.exe" --create --file (Join-Path $engine "kasmayanstream-compat.jar") --manifest "$out/manifest.txt" -C "$out/classes" .
@@ -35,10 +35,10 @@ if ((Resolve-Path $engine).Path -eq (Resolve-Path (Join-Path $root "engine")).Pa
 }
 if ($Test) {
     $cp = "$out/test;$out/classes;$engine/*"
-    & "$jdk/javac.exe" -encoding UTF-8 -cp $cp -d "$out/test" "$src/test/RegexCompatTest.java" "$src/test/JsonCompatTest.java" "$src/test/StableCompatTest.java" "$src/test/AudioTracksTest.java" "$src/test/SettingsTest.java" "$src/test/JsoupRegexTest.java" "$src/test/FileCompatTest.java" "$src/test/OkHttpCompatTest.java"
+    & "$jdk/javac.exe" -encoding UTF-8 -cp $cp -d "$out/test" "$src/test/RegexCompatTest.java" "$src/test/JsonCompatTest.java" "$src/test/StableCompatTest.java" "$src/test/AudioTracksTest.java" "$src/test/SettingsTest.java" "$src/test/JsoupRegexTest.java" "$src/test/FileCompatTest.java" "$src/test/OkHttpCompatTest.java" "$src/test/LinkStreamTest.java"
     if ($LASTEXITCODE) { throw "javac test" }
     $bad = 0
-    foreach ($t in "RegexCompatTest", "JsonCompatTest", "StableCompatTest", "AudioTracksTest", "SettingsTest", "JsoupRegexTest", "FileCompatTest", "OkHttpCompatTest") {
+    foreach ($t in "RegexCompatTest", "JsonCompatTest", "StableCompatTest", "AudioTracksTest", "SettingsTest", "JsoupRegexTest", "FileCompatTest", "OkHttpCompatTest", "LinkStreamTest") {
         Write-Host "== $t : agent açık =="
         & "$jdk/java.exe" "-javaagent:$engine/kasmayanstream-compat.jar" -cp $cp $t
         if ($LASTEXITCODE) { $bad = 1 }

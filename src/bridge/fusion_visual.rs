@@ -50,6 +50,9 @@ pub(crate) struct Shared {
     /// A main-source prefill was started for this capture (once per capture).
     pub prefill: std::sync::atomic::AtomicBool,
     pub extended: std::sync::atomic::AtomicBool,
+    /// A candidate's match stayed open over a full first window: more of the
+    /// main's pictures would decide it.
+    pub undecided: std::sync::atomic::AtomicBool,
     /// One bounded, independently decoded window per uninterrupted capture.
     pub still_window: tokio::sync::OnceCell<Option<Vec<visual::Frame>>>,
     /// The playing video's own window inside the film (start, frames): read
@@ -211,6 +214,8 @@ fn poll() {
             return None;
         }
         if l.last.is_finite() && fr.iter().any(|f| f.pts < l.last - JUMP_BACK || f.pts > l.last + JUMP_AHEAD) {
+            tracing::info!(last = l.last, first = fr.first().map(|f| f.pts), end = fr.last().map(|f| f.pts), frames = fr.len(),
+                pos = m.get::<f64>("time-pos").ok(), "fusion: captured pictures jumped");
             return Some(l.shared.clone());
         }
         let fresh = fr.iter().filter(|f| !l.last.is_finite() || f.pts > l.last).count() as u64;

@@ -1,0 +1,11 @@
+[package]
+name = "merge-repos"
+version = "0.1.0"
+edition = "2021"
+description = "TurkoStream plugin pack: adds its repositories to an existing catalog.db."
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde_json = "1"

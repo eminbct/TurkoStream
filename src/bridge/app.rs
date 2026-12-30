@@ -132,10 +132,10 @@ pub(crate) fn spawn_mpv(
         // waits on it, so the cost lands where no one is watching — after the
         // player is up, the events are flowing and the first frame is already
         // requested.
-        // Not from an isolated profile: a scratch build must not take the
+        // Not from an agent session: a scratch build there must not take the
         // user's file types (HKCU) or write icons into the real profile.
         #[cfg(all(windows, not(debug_assertions)))]
-        if !crate::brand::isolated_profile() {
+        if std::env::var_os("CLAUDECODE").is_none() && !crate::brand::isolated_profile() {
             crate::file_assoc::ensure_registered();
         }
     });
@@ -160,6 +160,8 @@ fn set_playing(ui: &MainWindow, playing: bool) {
     crate::bridge::vision::on_playing(playing);
     crate::bridge::motion::on_playing(playing);
     crate::bridge::catalog::on_playing(playing);
+    crate::bridge::now_playing::changed(ui);
+    crate::bridge::party::changed();
     #[cfg(unix)]
     crate::video_render::set_playing(playing);
 }
@@ -323,11 +325,13 @@ fn handle_event(
                 crate::bridge::subtitle::on_time(ui, mpv_state, app_state, t);
             }
             crate::bridge::playback::on_time(ui, mpv_state, t);
+            crate::bridge::party::on_time();
         }
         PlayerEvent::Duration(d) => {
             crate::bridge::playback::note_duration(crate::mpv::events::current_entry(), d);
             crate::bridge::smartskip::on_duration(d);
             ui.set_duration(d as f32);
+            crate::bridge::now_playing::changed(ui);
         }
         PlayerEvent::Pause(p) => {
             let (was, now) = (ui.get_playing(), ui.get_has_file() && !p);
@@ -386,6 +390,7 @@ fn handle_event(
                 reset_search_for_current_file(ui);
             }
             crate::bridge::credits::reset();
+            crate::bridge::now_playing::unready(ui);
             crate::bridge::thumb::on_file_loaded(ui);
 
             let generation = FILE_LOADED_GATE.with(|g| g.borrow_mut().begin(entry));
@@ -404,10 +409,14 @@ fn handle_event(
                     // rendering), until the VO is configured or the file has
                     // no video. Bounded; each read blocks only while the core
                     // is busy, so this is not a free-running poll.
+                    // A core that keeps answering is waiting for the network,
+                    // not starting the output: the file's own setup (audio
+                    // track, subtitles, Motion) then goes on beside that wait
+                    // instead of after it.
                     let t_wait = std::time::Instant::now();
                     let mut ready = false;
                     if let Ok(m) = mpv_probe.get() {
-                        while t_wait.elapsed() < std::time::Duration::from_secs(3) {
+                        while t_wait.elapsed() < CORE_WAIT {
                             if crate::mpv::events::stale(entry)
                                 || m.get::<bool>("vo-configured").unwrap_or(false)
                                 || m.get_property_string("current-tracks/video/id").is_err()
@@ -448,6 +457,7 @@ fn handle_event(
             crate::bridge::motion::on_playback_restart();
             sync_interpolation_unless_motion(mpv_state);
             crate::bridge::vision::on_playback_restart();
+            crate::bridge::now_playing::on_restart(ui, mpv_state, entry);
         }
         PlayerEvent::VisionInputsChanged => {
             crate::bridge::vision::on_inputs_changed();
@@ -460,6 +470,8 @@ fn handle_event(
             crate::bridge::vision::on_paused_for_cache(paused);
             crate::bridge::smartskip::on_paused_for_cache(paused);
             crate::bridge::catalog::on_cache_stall(ui, mpv_state, app_state, paused);
+            if !paused { crate::bridge::now_playing::changed(ui); }
+            crate::bridge::party::changed();
         }
         PlayerEvent::DisplayChanged => crate::bridge::video::settle_display(mpv_state),
         PlayerEvent::MotionInputsChanged => {
@@ -479,11 +491,15 @@ fn handle_event(
             crate::bridge::subtitle::on_end_file(ui);
             crate::bridge::motion::on_end_file();
             crate::bridge::vision::on_end_file();
+            crate::bridge::now_playing::unready(ui);
             set_playing(ui, false);
             crate::bridge::catalog::on_end_file(ui, mpv_state, app_state, failed, entry);
         }
     }
 }
+
+/// How long a loaded file's setup waits for the video output to start.
+const CORE_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Continuation of `PlayerEvent::FileLoaded` once `fileloaded-probe` confirms
 /// the mpv core lock is free. Replays events queued while waiting.
@@ -517,8 +533,10 @@ fn finish_file_loaded(
     crate::bridge::catalog::on_file_loaded(mpv_state, app_state, ui, entry);
     lap("catalog");
     reset_for_new_file();
+    if let Ok(m) = mpv_state.get() { crate::bridge::subtitle::dual::reset(m); }
     lap("sub_reset");
-    let auto_play = app_state.with(|s, _| s.auto_play).unwrap_or(true);
+    // A lobby starts together, once everyone has a picture.
+    let auto_play = app_state.with(|s, _| s.auto_play).unwrap_or(true) && !crate::bridge::party::hold(ui);
     crate::bridge::video::sync_profile(ui, mpv_state);
     lap("video");
     // Motion first: it clears the previous file's `active`
@@ -532,6 +550,7 @@ fn finish_file_loaded(
         apply_sub_style(mpv, app_state);
         lap("sub_style");
         crate::bridge::tracks::apply_lang_prefs(mpv_state, app_state);
+        crate::bridge::subtitle::dual::sync(mpv, app_state);
         lap("lang");
         // Honour the "Auto Play" preference. Set it explicitly
         // either way: mpv keeps the previous file's `pause` state
@@ -613,12 +632,14 @@ fn apply_stream_opts(mpv: &MpvPlayer, spec: Option<&StreamSpec>) -> Result<(), S
     if let Some(s) = spec {
         http_ctx_ok(&s.headers, s.referer.as_deref())?;
     }
+    crate::services::fusion::loopback::boost::opening(spec.map(|s| crate::services::fusion::HttpCtx::from_lines(&s.url, &s.headers, s.referer.as_deref())));
     // Audio Fusion belongs to one file: its delay and context go first.
     crate::bridge::fusion::on_stream_opts(mpv, spec);
     let fail = |what: &str, e: crate::error::MpvError| format!("{what}: {}", crate::bridge::health::redact(&e.to_string()));
     mpv.command(&["change-list", "http-header-fields", "clr", ""]).map_err(|e| fail("clear headers", e))?;
     mpv.command(&["change-list", "sub-files", "clr", ""]).log_err("clear sub-files");
-    // A buffer-only stream before this one may have widened the back buffer.
+    // The stream before this one may have widened either buffer.
+    let _ = mpv.set::<&str>("demuxer-max-bytes", &crate::bridge::playback::FORWARD_BUFFER.to_string());
     let _ = mpv.set::<&str>("demuxer-max-back-bytes", crate::bridge::playback::BACK_BUFFER_DEFAULT);
     mpv.set::<&str>("referrer", spec.and_then(|s| s.referer.as_deref()).unwrap_or("")).map_err(|e| fail("referrer", e))?;
     // Keep the plugin's own User-Agent when supplied; otherwise reset to the
@@ -689,6 +710,7 @@ fn open_media(path: &str, stream: Option<&StreamSpec>, mpv_state: &Arc<MpvState>
     reset_for_new_file();
     crate::bridge::catalog::cancel_subs();
     crate::bridge::tracks::reset_user_picks();
+    crate::bridge::subtitle::dual::reset(mpv);
     // libmpv keeps sub-delay across loads. A previous release's manual
     // correction would also disable automatic alignment on the next file.
     crate::services::tracks::TracksService::set_subtitle_delay(mpv, 0.).log_err("reset file subtitle delay");
@@ -725,6 +747,9 @@ fn open_media(path: &str, stream: Option<&StreamSpec>, mpv_state: &Arc<MpvState>
                 None => mpv.command(&["loadfile", &url, "replace"]),
             }
             .map_err(|e| format!("loadfile: {e}"))
+        } else if stream.is_some() {
+            // A downloaded episode: the catalog knows the next one, not the folder.
+            mpv.command(&["loadfile", path, "replace"]).map_err(|e| format!("loadfile: {e}"))
         } else {
             PlaylistService::open_with_siblings(mpv, path).map_err(|e| format!("open file: {e}"))
         }

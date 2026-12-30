@@ -42,10 +42,17 @@ const BANDS: usize = 20;
 pub const FRAME: f64 = HOP as f64 / RATE as f64;
 /// Frames pooled for the coarse search (50 ms).
 const POOL: usize = 5;
-/// A window must reach this correlation…
-const MIN_PEAK: f32 = 0.30;
-/// …and beat any lag ≥ 250 ms away by this much.
-const MIN_MARGIN: f32 = 0.06;
+/// Pooled frames either side of the local mean the coarse search subtracts
+/// (±1.25 s): onset flux is never negative, so on quiet or compressed tracks
+/// its slow average, not the onsets, would otherwise decide the lag.
+const LOCAL: usize = 25;
+/// Coarse peaks looked at closely.
+const REFINE: usize = 6;
+/// A window must reach this 10 ms correlation (unrelated film audio stays
+/// under 0.34, OP20)…
+const MIN_PEAK: f32 = 0.35;
+/// …and beat any other refined lag (≥ 250 ms away) by this much.
+const MIN_MARGIN: f32 = 0.05;
 /// Mode B: when the mid (dialogue) correlation at the found lag reaches this
 /// share of the side (music/effects) peak, the "dub" carries the original's
 /// dialogue — it is not a dub.
@@ -166,6 +173,7 @@ fn seen_hls(ctx: &HttpCtx) {
 /// demuxer mode (a master's relaxed mode does not follow by url).
 fn child_ctx(parent: &HttpCtx, url: String) -> HttpCtx {
     let child = HttpCtx { headers: headers_for(parent, &url), url };
+    if super::is_private(&parent.url) { super::mark_private(&child.url); }
     if lax_hls(parent) { remember_hls(&child) } else { seen_hls(&child) }
     child
 }
@@ -178,7 +186,7 @@ fn extension_refused(stderr: &str) -> bool {
 /// A refusal of a strict run (`args` without the relaxed mode): the mode is
 /// turned on for this url and the caller runs once more. The next run's args
 /// have it, so this is true once per read.
-fn lift(src: &Source, args: &[String], stderr: &str) -> bool {
+pub(crate) fn lift(src: &Source, args: &[String], stderr: &str) -> bool {
     let refused = src.ctx.is_http() && !args.iter().any(|a| a == "-extension_picky") && extension_refused(stderr);
     if refused {
         tracing::debug!(host = %host(src), "fusion: hls segment extensions lifted");
@@ -200,8 +208,10 @@ fn remember_hls(ctx: &HttpCtx) {
     }
 }
 
-pub(super) fn input_args(src: &Source, start: f64, len: Option<f64>, audio_only: bool) -> Vec<String> {
+pub(crate) fn input_args(src: &Source, start: f64, len: Option<f64>, audio_only: bool) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
+    // What is known of the source is kept by its own address, not by this one.
+    let ctx = super::for_child(&src.ctx);
     if src.ctx.is_http() {
         if lax_hls(&src.ctx) {
             a.extend(["-protocol_whitelist", "http,https,tls,tcp,crypto", "-extension_picky", "0"].map(String::from));
@@ -212,7 +222,7 @@ pub(super) fn input_args(src: &Source, start: f64, len: Option<f64>, audio_only:
             }
         }
         // `tls_verify` exists only on the TLS layer: ffmpeg refuses it for plain http.
-        if src.ctx.url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        if ctx.url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
             a.extend(["-tls_verify", "1"].map(String::from));
         }
         a.extend(["-rw_timeout", "15000000"].map(String::from));
@@ -229,12 +239,12 @@ pub(super) fn input_args(src: &Source, start: f64, len: Option<f64>, audio_only:
         // A value with CR/LF would add header lines of its own.
         let clean = |v: &str| !v.contains(['\r', '\n']);
         a.push("-user_agent".into());
-        a.push(src.ctx.header("user-agent").filter(|v| clean(v)).unwrap_or(crate::mpv::player::DEFAULT_USER_AGENT).into());
-        if let Some(r) = src.ctx.header("referer").filter(|v| clean(v)) {
+        a.push(ctx.header("user-agent").filter(|v| clean(v)).unwrap_or(crate::mpv::player::DEFAULT_USER_AGENT).into());
+        if let Some(r) = ctx.header("referer").filter(|v| clean(v)) {
             a.push("-referer".into());
             a.push(r.into());
         }
-        let h: String = src.ctx.headers.iter()
+        let h: String = ctx.headers.iter()
             .filter(|(k, v)| !k.eq_ignore_ascii_case("user-agent") && !k.eq_ignore_ascii_case("referer") && clean(k) && clean(v))
             .map(|(k, v)| format!("{}: {v}\r\n", super::canonical(k)))
             .collect();
@@ -255,7 +265,7 @@ pub(super) fn input_args(src: &Source, start: f64, len: Option<f64>, audio_only:
     // still cross the network inside a muxed stream; see the cost report).
     if audio_only { a.push("-vn".into()); }
     a.extend(["-sn", "-dn", "-i"].map(String::from));
-    a.push(src.ctx.url.clone());
+    a.push(ctx.url);
     a
 }
 
@@ -815,6 +825,10 @@ pub struct Reads {
     /// Concurrent candidates share the main windows. Recheck held_for after
     /// waiting for the other reader, including batched and cache-only reads.
     main_read: tokio::sync::Mutex<()>,
+    /// Set for a search (`keep_main_reads`): this value and the search's end.
+    keep: Mutex<Option<(std::sync::Weak<Self>, Instant)>>,
+    /// The main window still being read after its candidate's time ended.
+    kept: Mutex<Option<(Key, tokio::task::AbortHandle)>>,
     /// Manifest decisions scoped to the complete request context.
     manifests: Mutex<HashMap<u64, Arc<tokio::sync::OnceCell<Option<Manifest>>>>>,
     pub spawns: AtomicU32,
@@ -876,6 +890,19 @@ pub struct Reads {
     paused: Mutex<Option<Waiting>>,
     /// Monotonic counter incremented whenever an audio anchor is found.
     pub anchors_found: AtomicU64,
+}
+
+/// How long a main window is read on after its candidate's time.
+const MAIN_GRACE: Duration = Duration::from_secs(20);
+
+/// Ends `Reads::keep_main_reads`: no main read outlives its search.
+pub struct KeptReads(Arc<Reads>);
+
+impl Drop for KeptReads {
+    fn drop(&mut self) {
+        if let Ok(mut k) = self.0.keep.lock() { k.take(); }
+        if let Some((_, t)) = self.0.kept.lock().ok().and_then(|mut k| k.take()) { t.abort(); }
+    }
 }
 
 /// How much slower than the measured fast line this one is: from its slowest
@@ -1774,6 +1801,47 @@ impl Reads {
         self.shared.as_ref().and_then(|s| s.get(key)).map(Ok).or(local)
     }
 
+    /// From now until the returned guard drops, a remote main window outlives
+    /// the candidate that asked for it (`pcm_main`), at most until `end`.
+    #[must_use]
+    pub fn keep_main_reads(self: &Arc<Self>, end: Instant) -> KeptReads {
+        if let Ok(mut k) = self.keep.lock() { *k = Some((Arc::downgrade(self), end)); }
+        KeptReads(self.clone())
+    }
+
+    /// The main video's windows for one candidate. A window of a high-bitrate
+    /// remote file can need longer than one candidate has: its read goes on
+    /// for [`MAIN_GRACE`] and the next candidate, which asks for the same
+    /// window, joins it instead of starting over. One such read at a time.
+    async fn pcm_main(&self, src: &Source, wins: &[(f64, f64)], deadline: Instant) -> Result<Arc<Pcm>, String> {
+        let keep = self.keep.lock().ok().and_then(|k| k.clone()).and_then(|(me, end)| Some((me.upgrade()?, end)));
+        let (Some((me, end)), Some(&(start, len)), true) = (keep, wins.first(), src.ctx.is_http() && self.shared.is_some()) else {
+            return self.pcm_batch(src, wins, deadline).await;
+        };
+        let key: Key = (identity(&src.ctx), src.stream, (start * 1000.0).round() as i64, (len * 1000.0).round() as i64);
+        if let Some(r) = self.held_for(&key) { return r; }
+        let until = end.min(deadline + MAIN_GRACE).max(deadline);
+        let task = {
+            let mut kept = self.kept.lock().map_err(|e| e.to_string())?;
+            let running = kept.as_ref().is_some_and(|(k, t)| *k == key && !t.is_finished());
+            if running {
+                None
+            } else {
+                if let Some((_, old)) = kept.take() { old.abort(); }
+                let (src, wins) = (src.clone(), wins.to_vec());
+                let task = tokio::spawn(async move { me.pcm_batch(&src, &wins, until).await });
+                *kept = Some((key, task.abort_handle()));
+                Some(task)
+            }
+        };
+        let late = || format!("{}: süre doldu", host(src));
+        match task {
+            Some(t) => tokio::time::timeout_at(deadline.into(), t).await.map_err(|_| late())?.map_err(|_| late())?,
+            // Joins the running read; one that ended without it is read anew.
+            None => self.pcm_batch(src, wins, deadline).await,
+        }
+    }
+
     /// `wins[0]`, read together with those of `wins[1..]` not held yet
     /// (kept for the next windows). A failed batch falls back to one read.
     pub async fn pcm_batch(&self, src: &Source, wins: &[(f64, f64)], deadline: Instant) -> Result<Arc<Pcm>, String> {
@@ -2339,6 +2407,28 @@ fn pool(f: &[[f32; BANDS]], k: usize) -> Feat {
         .collect()
 }
 
+/// Every band around its local mean, at unit variance.
+fn whiten(f: &[[f32; BANDS]]) -> Feat {
+    let n = f.len();
+    let mut out = vec![[0f32; BANDS]; n];
+    let mut cum = vec![0f64; n + 1];
+    for b in 0..BANDS {
+        for i in 0..n {
+            cum[i + 1] = cum[i] + f64::from(f[i][b]);
+        }
+        let mut var = 0f64;
+        for i in 0..n {
+            let (lo, hi) = (i.saturating_sub(LOCAL), (i + LOCAL + 1).min(n));
+            let v = f64::from(f[i][b]) - (cum[hi] - cum[lo]) / (hi - lo) as f64;
+            out[i][b] = v as f32;
+            var += v * v;
+        }
+        let sd = ((var / n.max(1) as f64).sqrt() as f32).max(1e-4);
+        out.iter_mut().for_each(|r| r[b] /= sd);
+    }
+    out
+}
+
 fn dot(a: &[f32; BANDS], b: &[f32; BANDS]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
@@ -2367,17 +2457,18 @@ pub struct Hit {
     /// Seconds from the start of `t` to where `r` starts.
     pub lag: f64,
     pub peak: f32,
-    /// Peak minus the best score ≥ 250 ms away.
+    /// Peak minus the best other refined lag ≥ 250 ms away.
     pub margin: f32,
 }
 
 /// Where `r` sits inside `t`. `hint` (seconds) narrows the coarse search to
-/// ±1 s around it. `None` when the peak is weak or not unique.
+/// ±1 s around it. The coarse search only proposes lags, the 10 ms features
+/// pick one. `None` when the peak is weak or not unique.
 pub fn locate(r: &[[f32; BANDS]], t: &[[f32; BANDS]], hint: Option<f64>) -> Option<Hit> {
     if r.len() < 4 * POOL || t.len() < r.len() {
         return None;
     }
-    let (rp, tp) = (pool(r, POOL), pool(t, POOL));
+    let (rp, tp) = (whiten(&pool(r, POOL)), whiten(&pool(t, POOL)));
     if tp.len() < rp.len() {
         return None;
     }
@@ -2393,14 +2484,27 @@ pub fn locate(r: &[[f32; BANDS]], t: &[[f32; BANDS]], hint: Option<f64>) -> Opti
     if range.is_empty() {
         return None;
     }
-    let coarse = scores(&rp, &tp, range.clone());
-    let (bi, &bv) = coarse.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
-    let second = coarse.iter().enumerate().filter(|(i, _)| i.abs_diff(bi) > 5).map(|(_, v)| *v).fold(-1.0f32, f32::max);
-    let margin = if coarse.len() > 11 { bv - second } else { bv };
-    let centre = (range.start + bi) * POOL;
-    let fine_range = centre.saturating_sub(2 * POOL)..(centre + 2 * POOL + 1).min(t.len() - r.len() + 1);
-    let fine = scores(r, t, fine_range.clone());
-    let (fi, &fv) = fine.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
+    let mut coarse = scores(&rp, &tp, range.clone());
+    let mut best: Option<(std::ops::Range<usize>, Vec<f32>, usize, f32)> = None;
+    let mut second = 0f32;
+    for _ in 0..REFINE {
+        let Some((bi, _)) = coarse.iter().enumerate().filter(|(_, v)| v.is_finite()).max_by(|a, b| a.1.total_cmp(b.1)) else { break };
+        let end = coarse.len().min(bi + 6);
+        coarse[bi.saturating_sub(5)..end].fill(f32::NEG_INFINITY);
+        let centre = (range.start + bi) * POOL;
+        let at = centre.saturating_sub(2 * POOL)..(centre + 2 * POOL + 1).min(t.len() - r.len() + 1);
+        let fine = scores(r, t, at.clone());
+        let Some((fi, &fv)) = fine.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)) else { continue };
+        match &best {
+            Some(b) if b.3 >= fv => second = second.max(fv),
+            _ => {
+                second = second.max(best.as_ref().map_or(0.0, |b| b.3));
+                best = Some((at, fine, fi, fv));
+            }
+        }
+    }
+    let (fine_range, fine, fi, fv) = best?;
+    let margin = fv - second;
     let mut lag = (fine_range.start + fi) as f64;
     if fi > 0 && fi + 1 < fine.len() {
         let (a, b, c) = (f64::from(fine[fi - 1]), f64::from(fv), f64::from(fine[fi + 1]));
@@ -2740,7 +2844,7 @@ pub async fn analyse(main: &Source, cand: &Source, duration: f64, mode: Mode, b:
             if near.is_some() {
                 reads.pcm_near(main, v, b.window, read_end).await
             } else {
-                reads.pcm_batch(main, &mains, read_end).await
+                reads.pcm_main(main, &mains, read_end).await
             }
         };
         // The video's window is known to have failed, or comes from a buffer
@@ -3342,6 +3446,43 @@ size=N/A time=00:00:30.00"), None);
         assert_eq!(r.deferred.load(Ordering::Relaxed), 5);
     }
 
+    /// A slow main window outlives the candidate that asked for it: the next
+    /// one joins the read, another window replaces it, the search's end stops
+    /// it. The player's wait holds the read here (no ffmpeg runs).
+    #[tokio::test]
+    async fn a_main_window_outlives_its_candidate_but_not_the_search() {
+        let main = Source { ctx: HttpCtx::from_pairs("http://127.0.0.1:9/kept-main.mkv", std::iter::empty(), None), stream: Some(1) };
+        let r = Arc::new(Reads { shared: Some(Arc::default()), ..Reads::default() });
+        r.defer_while(Arc::new(|| true));
+        let soon = || Instant::now() + Duration::from_millis(100);
+        let running = || r.kept.lock().unwrap().as_ref().map(|(k, t)| (k.2, t.is_finished()));
+        // Outside a search nothing is left behind.
+        assert!(r.pcm_main(&main, &[(10.0, 8.0)], soon()).await.is_err());
+        assert_eq!(running(), None);
+        let search = r.keep_main_reads(Instant::now() + Duration::from_secs(60));
+        assert!(r.pcm_main(&main, &[(10.0, 8.0)], soon()).await.is_err_and(|e| e.ends_with("süre doldu")));
+        assert_eq!(running(), Some((10_000, false)), "still being read");
+        assert!(r.failed(&main, 10.0, 8.0).is_none(), "the candidate's time is no failure of the window");
+        // The next candidate waits for the same read and gets its samples.
+        let key: Key = (identity(&main.ctx), Some(1), 10_000, 8_000);
+        let samples = Arc::new(Pcm { mid: vec![0.1; 64_000], side: vec![0.1; 64_000], lead: 0. });
+        let (joined, ()) = tokio::join!(r.pcm_main(&main, &[(10.0, 8.0)], Instant::now() + Duration::from_secs(5)), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(running(), Some((10_000, false)));
+            r.shared.as_ref().unwrap().put(key, samples.clone());
+            r.kept.lock().unwrap().as_ref().unwrap().1.abort();
+        });
+        assert!(Arc::ptr_eq(&joined.unwrap(), &samples));
+        assert!(r.pcm_main(&main, &[(40.0, 8.0)], soon()).await.is_err());
+        let task = r.kept.lock().unwrap().as_ref().unwrap().1.clone();
+        assert!(r.pcm_main(&main, &[(80.0, 8.0)], soon()).await.is_err());
+        assert!(task.is_finished(), "one kept read at a time");
+        let task = r.kept.lock().unwrap().as_ref().unwrap().1.clone();
+        drop(search);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(task.is_finished() && running().is_none(), "nothing outlives the search");
+    }
+
     /// The fixed limits hold on an ordinary line and grow, at most twofold,
     /// with what this one needed.
     #[test]
@@ -3548,7 +3689,26 @@ size=N/A time=00:00:30.00"), None);
         let h = locate(&features(&r), &features(&m), None).expect("match");
         assert!((h.lag - start).abs() < 0.012, "lag {} vs {start}", h.lag);
         // ~15 dB SNR broadband noise: clearly above the acceptance floor.
-        assert!(h.peak > MIN_PEAK + 0.08 && h.margin > MIN_MARGIN, "{h:?}");
+        assert!(h.peak > MIN_PEAK + 0.05 && h.margin > MIN_MARGIN + 0.05, "{h:?}");
+    }
+
+    /// OP20: on a quiet, heavily compressed track the flux floor carried the
+    /// whole coarse score and the right lag won by less than MIN_MARGIN.
+    #[test]
+    fn a_loud_flux_floor_does_not_hide_the_match() {
+        let m = music(60.0, 7);
+        let a = (23.437 * f64::from(RATE)) as usize;
+        // Slowly swelling noise, different on each side.
+        let floor = |n: usize, seed: u64| -> Vec<f32> {
+            noise(n, seed, 0.02).into_iter().enumerate().map(|(i, v)| v * (1.0 + (i as f32 / RATE as f32 * 0.7).sin())).collect()
+        };
+        let r: Vec<f32> = m[a..a + 10 * RATE as usize].iter().zip(floor(10 * RATE as usize, 3)).map(|(v, n)| v + n).collect();
+        let t: Vec<f32> = m.iter().zip(floor(m.len(), 9)).map(|(v, n)| v + n).collect();
+        let h = locate(&features(&r), &features(&t), None).expect("match");
+        assert!((h.lag - 23.437).abs() < 0.02, "{h:?}");
+        let other = music(60.0, 31);
+        let t: Vec<f32> = other.iter().zip(floor(other.len(), 9)).map(|(v, n)| v + n).collect();
+        assert_eq!(locate(&features(&r), &features(&t), None), None);
     }
 
     #[test]

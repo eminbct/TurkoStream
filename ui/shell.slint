@@ -3,7 +3,7 @@ import { ComboBox, ListView } from "std-widgets.slint";
 // details, library, plugins and settings. Data comes from Rust (bridge::catalog,
 // bridge::shell); nothing here invents metadata — empty fields stay hidden.
 
-import { Curves, HorizontalScroll, CaptionArea, Presence, NoticePresence, ContentTransition, Ts, Ti, TsIcon, Glass, Skeleton, Btn, IconBtn, Chip, Toggle, Segmented, Field, SectionTitle, ScrollThumb, SeasonBar, SeasonItem } from "ts.slint";
+import { Curves, HorizontalScroll, CaptionArea, Presence, NoticePresence, ContentTransition, Ts, Ti, Nav, FocusTarget, FocusTrap, TsIcon, Glass, Skeleton, Btn, IconBtn, Chip, Toggle, Segmented, Field, SectionTitle, ScrollThumb, SeasonBar, SeasonItem } from "ts.slint";
 export { SeasonItem }
 import { PlayerState } from "state.slint";
 
@@ -114,12 +114,28 @@ export struct RepoItem {
 // `header`: resolution heading above the row. `tags`: what the provider's name
 // says (codec/HDR/audio/size, unverified). `note`: measured facts (what mpv
 // reported, how the host serves, a failure). `hidden`: another host of a file
-// listed above, shown with "all sources".
-export struct SourceItem { idx: int, name: string, detail: string, quality: string, current: bool, audio: string, manual: bool, header: string, tags: string, note: string, warn: bool, seek: string, last: bool, mirrors: int, hidden: bool }
+// listed above or one left out of the suggestions, shown with "all sources".
+// `badge`: why a source is suggested.
+export struct SourceItem { idx: int, name: string, detail: string, quality: string, current: bool, audio: string, manual: bool, header: string, tags: string, note: string, warn: bool, seek: string, last: bool, mirrors: int, hidden: bool, range: string, size: string, cached: bool, dim: bool, badge: string }
+
+// One Stremio addon. Its address holds the user's keys and never comes here.
+export struct AddonItem { id: string, name: string, host: string, detail: string, enabled: bool, broken: bool }
 
 // Audio Fusion: one analysed candidate. `verdict`: what the analysis allows.
 // `badge`/`tone`: compact single-line status (0 neutral, 1 green, 2 yellow, 3 red).
 export struct FusionItem { title: string, detail: string, verdict: string, badge: string, tone: int, can-apply: bool, applied: bool }
+
+// One local profile. `fixed`: the first one, which cannot be deleted.
+export struct ProfileItem { id: string, name: string, initial: string, color: color, kids: bool, active: bool, fixed: bool }
+
+// One title kept on this disk (bridge::catalog::downloads). `badge`/`tone`: its
+// stage, as in HealthPill. `progress`: 0..1 of that stage.
+export struct DownloadItem { id: string, title: string, sub: string, badge: string, tone: int, note: string, progress: float, done: bool, can-pause: bool, can-resume: bool, has-poster: bool, poster: image }
+// A source offered in the download dialog.
+export struct DownloadSource { name: string, detail: string, quality: string, size: string }
+
+// One person in the lobby (bridge::party).
+export struct PartyMember { id: string, name: string, me: bool, host: bool, control: bool }
 
 export global Shell {
     in-out property <bool> trace-scroll;
@@ -134,8 +150,16 @@ export global Shell {
     in-out property <image> profile-image;
     in-out property <bool> has-avatar;
     in-out property <bool> avatar-error;
-    callback save-profile(string, color, bool);
+    in-out property <[ProfileItem]> profiles;
+    in-out property <bool> profiles-full;
+    // The profile in use is a child's.
+    in-out property <bool> kids;
+    in-out property <int> explore-tick;
+    callback use-profile(string);
+    callback save-profile(string, string, color, bool) -> bool;
+    callback delete-profile(string);
     callback choose-avatar();
+    callback clear-avatar();
     in-out property <string> toast;
     in-out property <int> focus-search-tick;
 
@@ -175,6 +199,27 @@ export global Shell {
     in-out property <bool> tmdb-enabled;
     in-out property <string> tmdb-status;
     callback tmdb-save(string);
+    callback tmdb-key-page();
+    in-out property <bool> sync-on;
+    in-out property <bool> sync-busy;
+    in-out property <string> sync-text;
+    in-out property <string> sync-server;
+    in-out property <bool> sync-secrets;
+    // Only while the user looks at them.
+    in-out property <string> sync-code;
+    in-out property <image> sync-qr;
+    callback sync-create();
+    callback sync-join(string) -> bool;
+    callback sync-now();
+    callback sync-show(bool);
+    callback sync-forget();
+    callback sync-set-secrets(bool);
+    callback sync-save-server(string);
+    in-out property <bool> discord-rpc;
+    in-out property <string> discord-app-id;
+    in-out property <string> discord-status;
+    callback discord-save(string);
+    callback discord-app-page();
     in-out property <[string]> discoveries;
     in-out property <string> discovery-kind;
     in-out property <bool> discovery-busy;
@@ -252,6 +297,14 @@ export global Shell {
     in-out property <string> d-tags;
     in-out property <string> d-score;
     in-out property <string> d-provider;
+    /// Where a title of the "Keşfet" page is played from; empty = its own
+    /// provider, which cannot be changed.
+    in-out property <string> d-source;
+    in-out property <bool> d-sources-show;
+    in-out property <bool> d-sources-busy;
+    in-out property <[PickItem]> d-sources;
+    callback d-sources-open();
+    callback d-source-pick(string);
     in-out property <string> d-repo;
     in-out property <string> d-plugin;
     in-out property <image> d-poster;
@@ -304,6 +357,19 @@ export global Shell {
     in-out property <bool> share-busy;
     in-out property <string> plugin-query;
     in-out property <string> repo-input;
+    in-out property <int> plugin-kind;      // 0 CloudStream · 1 Stremio
+    in-out property <[AddonItem]> addons;
+    in-out property <string> addon-input;
+    in-out property <string> addon-msg;
+    in-out property <bool> addon-busy;
+    callback addon-add(string);
+    callback addon-do(string, string);      // id, on · off · up · down · move:<place> · refresh · remove
+    in-out property <bool> addon-held;      // the pointer is on a row that can be dragged
+    in-out property <bool> torbox-on;
+    in-out property <bool> torbox-busy;
+    in-out property <string> torbox-text;
+    callback torbox-save(string);           // empty: remove the account
+    callback torbox-check();
     in-out property <bool> repo-busy;
     in-out property <string> plugin-msg;
     in-out property <bool> health-busy;
@@ -326,6 +392,12 @@ export global Shell {
     in-out property <int> pick-count;
     in-out property <int> pick-total;
     in-out property <string> home-only;
+    /// 0 = titles from TMDB or Cinemeta, 1 = CloudStream, 2 = Stremio.
+    in-out property <int> home-view;
+    callback home-view-pick(int);
+    /// 0 = automatic, 1 = Stremio first, 2 = CloudStream first.
+    in-out property <int> source-order;
+    callback source-order-pick(int);
     in-out property <bool> home-recs: true;
     // Subtitle settings (bridge::subtitle::push_sub_settings_ui)
     in-out property <bool> sub-auto-find: true;
@@ -346,6 +418,8 @@ export global Shell {
 
     // Player (catalog playback)
     in-out property <bool> p-catalog;
+    /// A downloaded file plays.
+    in-out property <bool> p-offline;
     /// Stream handed to mpv, first frame not shown yet.
     in-out property <bool> p-loading;
     /// Play was pressed and the links are being fetched: the player is already
@@ -400,6 +474,50 @@ export global Shell {
     callback play-card(int);
     in-out property <float> detail-poster-w: 210;
     callback open-card(int);
+    // Downloads: the dialog and Kitaplık › İndirilenler.
+    in-out property <[DownloadItem]> downloads;
+    in-out property <bool> dl-show;
+    in-out property <string> dl-title;
+    in-out property <string> dl-sub;
+    in-out property <int> dl-season-count;
+    in-out property <bool> dl-season;
+    in-out property <[DownloadSource]> dl-rows;
+    in-out property <int> dl-pick: -1;      // -1: the best one
+    in-out property <bool> dl-busy;
+    in-out property <string> dl-text;
+    in-out property <bool> dl-dub: true;
+    in-out property <bool> dl-tr: true;
+    in-out property <string> dl-folder;
+    in-out property <bool> dl-folder-set;
+    in-out property <string> dl-free;
+    callback dl-open(int);                  // episode index, -1: what "Oynat" plays
+    callback dl-close();
+    callback dl-start();
+    callback dl-now();
+    callback dl-act(string, string);        // id, pause | resume | cancel | delete | play
+    callback dl-pick-folder();
+    callback dl-default-folder();
+    // Birlikte İzle: the lobby (bridge::party).
+    in-out property <bool> party-show;
+    in-out property <bool> party-on;
+    in-out property <bool> party-busy;
+    in-out property <string> party-text;    // why there is no lobby
+    in-out property <string> party-code;    // empty: this computer does not hold it
+    in-out property <int> party-count;
+    in-out property <bool> party-host;
+    in-out property <bool> party-warn;
+    in-out property <string> party-status;
+    in-out property <bool> party-return;
+    in-out property <[PartyMember]> party-rows;
+    in-out property <string> party-name;
+    in-out property <string> party-relay;
+    callback party-create();
+    callback party-join(string);
+    callback party-leave();
+    callback party-rejoin();
+    callback party-control(string, bool);   // member, may control
+    callback party-kick(string);
+    callback party-save(string, string);    // name, relay
     callback toggle-fav-card(int);
     callback reload-home();
     callback set-home-filter(int);
@@ -548,8 +666,9 @@ export component PosterCard {
     callback focus-state(bool);
     forward-focus: fs;
     property <bool> focused: fs.has-focus;
-    changed focused => { root.focus-state(root.focused); }
-    out property <bool> hot: fs.has-focus || ((ta.has-hover || favta.has-hover) && !root.scrolling);
+    changed focused => { root.action = 2; root.focus-state(root.focused); }
+    property <bool> keyed: fs.has-focus && Nav.shown;
+    out property <bool> hot: root.keyed || ((ta.has-hover || favta.has-hover) && !root.scrolling);
     property <int> action: 2;
     property <int> slot: root.card.poster-slot;
     property <int> physical-w: clamp(ceil(root.w / 1phx), 160, 600);
@@ -584,8 +703,11 @@ export component PosterCard {
 
     fs := FocusScope {
         key-pressed(e) => {
-            if (e.text == Key.LeftArrow) { root.action = mod(root.action + 2, 3); return accept; }
-            if (e.text == Key.RightArrow) { root.action = mod(root.action + 1, 3); return accept; }
+            // Plain arrows go to the next card.
+            if (e.modifiers.shift && !root.discovery) {
+                if (e.text == Key.LeftArrow) { root.action = mod(root.action + 2, 3); return accept; }
+                if (e.text == Key.RightArrow) { root.action = mod(root.action + 1, 3); return accept; }
+            }
             if (e.text == Key.Return || e.text == " ") {
                 if (root.discovery) { Shell.find-title(root.card.title); return accept; }
                 if (root.action == 0) { Shell.play-card(root.card.key); }
@@ -689,20 +811,20 @@ export component PosterCard {
                     play := PosterAction {
                         interactive: action-motion.active;
                         icon: Ti.play; filled: true; label: "Oynat";
-                        selected: fs.has-focus && root.action == 0;
+                        selected: root.keyed && root.action == 0;
                         activate => { Shell.play-card(root.card.key); }
                     }
                     save := PosterAction {
                         interactive: action-motion.active;
                         icon: root.card.fav ? Ti.check : Ti.plus;
                         label: root.card.fav ? "Favorilerden çıkar" : "Favorilere ekle";
-                        selected: fs.has-focus && root.action == 1;
+                        selected: root.keyed && root.action == 1;
                         activate => { Shell.toggle-fav-card(root.card.key); }
                     }
                     info := PosterAction {
                         interactive: action-motion.active;
                         icon: Ti.chev-down; label: "Ayrıntı";
-                        selected: fs.has-focus && root.action == 2;
+                        selected: root.keyed && root.action == 2;
                         activate => { Shell.open-card(root.card.key); }
                     }
                 }
@@ -723,7 +845,7 @@ export component PosterCard {
                 }
             }
             // Keyboard focus ring.
-            if fs.has-focus: Rectangle {
+            if root.keyed: Rectangle {
                 border-radius: Ts.r-card;
                 border-width: 2px;
                 border-color: Ts.accent;
@@ -817,6 +939,7 @@ component PosterSlot inherits Rectangle {
     in property <bool> discovery;
     in property <bool> wide;
     in property <bool> show-provider;
+    callback reached();
     property <bool> focused;
     visible: root.near;
     changed near => { if !root.near { Shell.cancel-poster(root.card.poster-slot); } }
@@ -825,7 +948,7 @@ component PosterSlot inherits Rectangle {
         card: root.card; w: root.width; near: root.near; page: root.page; priority: root.priority;
         scrolling: root.scrolling; discovery: root.discovery;
         wide: root.wide; show-provider: root.show-provider;
-        focus-state(active) => { root.focused = active; }
+        focus-state(active) => { root.focused = active; if active { root.reached(); } }
     }
 }
 
@@ -862,6 +985,14 @@ component CardShelf {
     property <length> card-h: root.artwork-h + (root.show-provider ? 62px : 46px);
     property <length> stride: root.card-w + root.number-w + root.gap;
     property <length> offset: hov.offset;
+    // Brings the card the keyboard is on into view, with a part of the next one.
+    function reveal(i: int) {
+        if i * root.stride < root.offset + 60px {
+            hov.go(i * root.stride - 60px, false);
+        } else if (i + 1) * root.stride + root.number-w > root.offset + root.width - 60px {
+            hov.go((i + 1) * root.stride + root.number-w - root.width + 60px, false);
+        }
+    }
     property <length> content-w: max(0px, root.items.length * root.stride + (root.items.length >= 10 ? root.number-w : 0px) - root.gap + 12px);
     property <length> max-off: max(0px, root.content-w - root.width);
     // Publish integer boundaries only when crossing a slot, not every pixel.
@@ -917,6 +1048,7 @@ component CardShelf {
                     wide: root.wide;
                     scrolling: root.scrolling || motion.active;
                     card: c;
+                    reached => { root.reveal(i); }
                     show-provider: root.show-provider;
                     page: root.page;
                     priority: root.prepared == 0 && i >= (root.first > 0 ? root.first + 2 : 0) && i < root.last - 2;
@@ -1048,6 +1180,8 @@ component Frost inherits Rectangle {
 
 component Action inherits Rectangle {
     in property <string> label;
+    /// On a white button the ring stands outside it.
+    in property <bool> on-white;
     callback activate();
     accessible-role: button;
     accessible-label: root.label;
@@ -1056,9 +1190,17 @@ component Action inherits Rectangle {
     background: touch.has-hover ? Ts.surface-hover.with-alpha(0.6) : transparent;
     transform-scale: Ts.reduce-motion ? 1 : touch.pressed ? Ts.press-scale : touch.has-hover ? 1.025 : 1;
     animate transform-scale, background { duration: touch.pressed ? Ts.d-press : Ts.d-hover; easing: Curves.ease-enter; }
-    border-width: focus-ring.has-focus ? 2px : 0px;
+    border-width: focus-ring.has-focus && Nav.shown && !root.on-white ? 2px : 0px;
     border-color: Ts.accent;
+    if focus-ring.has-focus && Nav.shown && root.on-white: Rectangle {
+        x: -4px; y: -4px;
+        width: root.width + 8px; height: root.height + 8px;
+        border-radius: self.height / 2;
+        border-width: 2px;
+        border-color: white;
+    }
     focus-ring := FocusScope {
+        focus-on-click: false;
         key-pressed(e) => {
             if (e.text == Key.Return || e.text == " ") { root.activate(); return accept; }
             return reject;
@@ -1171,51 +1313,159 @@ component ProfileAvatar inherits Rectangle {
     }
 }
 
+component ProfileRow inherits Rectangle {
+    in property <ProfileItem> p;
+    callback use();
+    callback edit();
+    height: 52px;
+    Action {
+        x: 0; width: parent.width - 44px;
+        label: root.p.name;
+        border-radius: Ts.r-md;
+        activate => { root.use(); }
+        HorizontalLayout {
+            padding-left: Ts.space-2; padding-right: Ts.space-2; spacing: Ts.space-3;
+            VerticalLayout {
+                alignment: center;
+                if root.p.active: ProfileAvatar { width: 36px; height: 36px; border-radius: 18px; }
+                if !root.p.active: Rectangle {
+                    width: 36px; height: 36px; border-radius: 18px;
+                    background: root.p.color;
+                    Text { text: root.p.initial; color: white; font-size: 15px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+            VerticalLayout {
+                alignment: center; horizontal-stretch: 1; spacing: 1px;
+                Text { text: root.p.name; color: Ts.text; font-size: Ts.type-body; font-weight: 600; overflow: elide; }
+                if root.p.kids: Text { text: "Çocuk modu"; color: Ts.text-2; font-size: Ts.type-secondary; }
+            }
+            if root.p.active: VerticalLayout { alignment: center; TsIcon { d: Ti.check; size: 18px; color: Ts.accent; } }
+        }
+    }
+    IconBtn { x: parent.width - 40px; y: 6px; size: 40px; icon: Ti.edit; color: Ts.text-2; clicked => { root.edit(); } }
+}
+
+// "Profil Seçici": who is watching, and the form that adds or changes a profile.
 component ProfilePopover inherits Frost {
+    in property <length> max-h: 600px;
+    in property <bool> open: true;
     callback dismiss();
+    in-out property <bool> editing;
+    property <ProfileItem> p;       // id "" = a new one
     property <string> draft;
-    init => { root.draft = Shell.profile-name; }
+    property <color> tint;
+    property <bool> kids;
+    property <bool> confirm;
+    function edit(p: ProfileItem) {
+        root.p = p;
+        root.draft = p.name;
+        root.tint = p.color;
+        root.kids = p.kids;
+        root.confirm = false;
+        root.editing = true;
+    }
+    function save() {
+        if Shell.save-profile(root.p.id, root.draft, root.tint, root.kids) {
+            if root.p.id == "" { root.dismiss(); } else { root.editing = false; }
+        }
+    }
     width: 356px;
-    height: 278px;
+    height: min(root.max-h, root.editing ? form.preferred-height : body.preferred-height);
     border-radius: 24px;
     background: Ts.glass-strong;
     TouchArea {}
-    VerticalLayout {
+    FocusTrap { enabled: root.open; }
+    body := VerticalLayout {
+        visible: !root.editing;
+        height: self.preferred-height;
+        y: 0;
         padding: 18px;
-        spacing: 10px;
-        HorizontalLayout {
-            spacing: 12px;
-            ProfileAvatar {}
-            Field {
-                text <=> root.draft;
-                placeholder: "Profil adı";
-                edited(t) => { Shell.save-profile(t, Shell.profile-color, false); }
-                accepted(t) => { Shell.save-profile(t, Shell.profile-color, false); root.dismiss(); }
-            }
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            for c in Ts.avatars: Action {
-                label: "Avatar rengi";
-                height: 36px;
-                width: 36px;
-                activate => { Shell.save-profile(Shell.profile-name, c, true); }
-                Rectangle {
-                    x: 3px; y: 3px; width: 30px; height: 30px;
-                    background: c;
-                    border-radius: 15px;
-                    if !Shell.has-avatar && Shell.profile-color == c: TsIcon { x: 6px; y: 6px; d: Ti.check; size: 18px; color: white; }
+        spacing: Ts.space-3;
+        Text { text: "Kim izliyor?"; color: Ts.text; font-size: 17px; font-weight: 700; }
+        people := Flickable {
+            height: min(list.preferred-height, max(52px, root.max-h - 282px));
+            content-width: self.width;
+            content-height: list.preferred-height;
+            list := VerticalLayout {
+                width: people.width;
+                for p in Shell.profiles: ProfileRow {
+                    p: p;
+                    use => { Shell.use-profile(p.id); root.dismiss(); }
+                    edit => { root.edit(p); }
                 }
             }
-            Btn { label: "Fotoğraf"; kind: "secondary"; h: 36px; clicked => { Shell.choose-avatar(); } }
         }
-        Text { text: Shell.avatar-error ? "Fotoğraf açılamadı" : "Görünüm"; color: Ts.text-2; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+        Btn {
+            label: "Yeni Profil"; icon: Ti.plus; h: 40px; enabled: !Shell.profiles-full;
+            clicked => { root.edit({ id: "", name: "", color: Ts.avatars[mod(Shell.profiles.length, Ts.avatars.length)] }); name.focus-input(); }
+        }
+        Btn {
+            label: "Cihazları Eşitle"; icon: Ti.refresh; h: 40px;
+            clicked => { root.dismiss(); Shell.settings-tab = 10; Shell.page = "settings"; Shell.navigated("settings"); }
+        }
+        Text { text: "Görünüm"; color: Ts.text-2; font-size: 13px; font-weight: 600; }
         Segmented {
             options: ["Sistem", "Açık", "Koyu"];
             index: Ts.mode == "system" ? 0 : Ts.mode == "light" ? 1 : 2;
             picked(i) => { Shell.set-theme(i == 0 ? "system" : i == 1 ? "light" : "dark"); }
         }
-        Btn { label: "Bitti"; h: 36px; clicked => { root.dismiss(); } }
+    }
+    form := VerticalLayout {
+        visible: root.editing;
+        height: self.preferred-height;
+        y: 0;
+        padding: 18px;
+        spacing: Ts.space-3;
+        HorizontalLayout {
+            spacing: Ts.space-2;
+            IconBtn { size: 32px; icon: Ti.back; color: Ts.text; clicked => { root.editing = false; } }
+            Text { text: root.p.id == "" ? "Yeni profil" : "Profili düzenle"; color: Ts.text; font-size: 17px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+        }
+        name := Field { text <=> root.draft; placeholder: "Profil adı"; accepted(_) => { root.save(); } }
+        HorizontalLayout {
+            spacing: Ts.space-2;
+            alignment: start;
+            for c in Ts.avatars: Action {
+                label: "Profil rengi";
+                height: 36px;
+                width: 36px;
+                activate => { root.tint = c; }
+                Rectangle {
+                    x: 3px; y: 3px; width: 30px; height: 30px;
+                    background: c;
+                    border-radius: 15px;
+                    if root.tint == c: TsIcon { x: 6px; y: 6px; d: Ti.check; size: 18px; color: white; }
+                }
+            }
+        }
+        // A picture belongs to the profile in use.
+        if root.p.active: HorizontalLayout {
+            spacing: Ts.space-2;
+            alignment: start;
+            Btn { label: Shell.has-avatar ? "Fotoğrafı değiştir" : "Fotoğraf seç"; h: 36px; clicked => { Shell.choose-avatar(); } }
+            if Shell.has-avatar: Btn { label: "Kaldır"; kind: "ghost"; h: 36px; clicked => { Shell.clear-avatar(); } }
+        }
+        if root.p.active && Shell.avatar-error: Text { text: "Fotoğraf açılamadı"; color: Ts.danger; font-size: Ts.type-secondary; }
+        if !root.p.fixed: HorizontalLayout {
+            spacing: Ts.space-3;
+            VerticalLayout {
+                horizontal-stretch: 1; spacing: 2px;
+                Text { text: "Çocuk modu"; color: Ts.text; font-size: Ts.type-body; font-weight: 600; }
+                Text {
+                    text: "Ana sayfa ve Keşfet yalnızca çocuklara uygun yapımları gösterir. Arama sonuçları süzülmez.";
+                    color: Ts.text-2; font-size: Ts.type-secondary; wrap: word-wrap;
+                }
+            }
+            VerticalLayout { alignment: center; Toggle { on: root.kids; toggled => { root.kids = !root.kids; } } }
+        }
+        Btn { label: root.p.id == "" ? "Profili oluştur" : "Kaydet"; kind: "primary"; h: 40px; enabled: root.draft != ""; clicked => { root.save(); } }
+        if root.p.id != "" && !root.p.fixed && !root.confirm: Btn { label: "Profili sil"; kind: "danger"; h: 36px; clicked => { root.confirm = true; } }
+        if root.confirm: Text { text: "Bu profilin izleme geçmişi ve listesi de silinir."; color: Ts.text-2; font-size: Ts.type-secondary; wrap: word-wrap; }
+        if root.confirm: HorizontalLayout {
+            spacing: Ts.space-2;
+            Btn { label: "Sil"; kind: "danger"; h: 36px; horizontal-stretch: 1; clicked => { Shell.delete-profile(root.p.id); root.editing = false; } }
+            Btn { label: "Vazgeç"; h: 36px; horizontal-stretch: 1; clicked => { root.confirm = false; } }
+        }
     }
 }
 
@@ -1257,10 +1507,28 @@ component Horizon inherits Image {
     image-fit: fill;
 }
 
+// Artwork filling a banner of any shape. What does not fit is cut mostly from
+// the bottom: faces and the title are in the upper part of a backdrop.
+component BannerArt inherits Rectangle {
+    in property <image> source;
+    in property <float> above: 0.12;
+    property <float> ratio: root.source.height > 0 ? root.source.width / root.source.height : 16 / 9;
+    clip: true;
+    Image {
+        width: max(root.width, root.height * root.ratio);
+        height: self.width / root.ratio;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) * root.above;
+        source: root.source;
+        image-fit: fill;
+    }
+}
+
 component Hero inherits Rectangle {
     in property <length> view-h;
     in property <bool> on-screen;
-    height: clamp(root.view-h * 0.80, 460px, 840px);
+    // A wide window gets a taller banner, so less of a 16:9 picture is cut.
+    height: clamp(root.view-h * 0.80, 460px, max(840px, root.width * 0.40));
     in property <length> scroll;
     background: Ts.bg;
     property <bool> compact: root.width < 1250px;
@@ -1274,13 +1542,12 @@ component Hero inherits Rectangle {
         Rectangle {
             y: Ts.effects-off || !root.on-screen ? 0px : root.scroll * 0.18;
             width: root.width; height: root.height;
-            if art.progress < 1: Image { opacity: art.progress; source: Shell.hero-underlay; width: 100%; height: 100%; image-fit: cover; }
-            if next.opacity < 1: Image { source: Shell.hero-curr; width: 100%; height: 100%; image-fit: cover; }
-            next := Image {
+            if art.progress < 1: BannerArt { opacity: art.progress; source: Shell.hero-underlay; width: 100%; height: 100%; }
+            if next.opacity < 1: BannerArt { source: Shell.hero-curr; width: 100%; height: 100%; }
+            next := BannerArt {
                 width: 100%; height: 100%;
                 source: Shell.hero-image;
-                image-fit: cover;
-                vertical-alignment: Shell.hero-poster-crop ? top : center;
+                above: Shell.hero-poster-crop ? 0 : 0.12;
                 opacity: art.progress * root.blend;
             }
         }
@@ -1329,6 +1596,7 @@ component Hero inherits Rectangle {
                     width: 178px; border-radius: 26px; background: white;
                     Action {
                         label: "Şimdi İzle";
+                        on-white: true;
                         activate => { Shell.play-card(Shell.hero-key); }
                         TsIcon { d: Ti.play; filled: true; color: #101115; size: 21px; x: 24px; y: 15px; }
                         Text { x: 54px; text: "Şimdi İzle"; font-weight: 800; font-size: 16px; color: #101115; vertical-alignment: center; }
@@ -1373,6 +1641,7 @@ component PickRow {
         border-radius: 10px;
         background: ta.has-hover && root.p.supported ? Ts.surface-hover.with-alpha(0.5) : transparent;
         animate background { duration: Ts.d-menu-select; }
+        FocusTarget { width: parent.width - 78px; x: 0; radius: 10px; gap: 0px; enabled: root.p.supported; hit => { root.toggle(); } }
     }
     HorizontalLayout {
         padding-left: 10px;
@@ -1409,6 +1678,7 @@ component PickRow {
         if root.p.supported: VerticalLayout {
             alignment: center;
             oa := TouchArea {
+                FocusTarget { gap: 0px; hit => { root.only(); } }
                 width: 62px;
                 height: 24px;
                 mouse-cursor: pointer;
@@ -1424,7 +1694,315 @@ component PickRow {
     }
 }
 
+// Whose links a title of the "Keşfet" page plays first.
+component SourceOrder {
+    VerticalLayout {
+        spacing: Ts.space-2;
+        Text { text: "Öncelikli kaynak"; color: Ts.text; font-size: Ts.type-body; font-weight: 700; }
+        HorizontalLayout {
+            alignment: start;
+            Segmented { options: ["Otomatik", "Önce Stremio", "Önce CloudStream"]; index: Shell.source-order; picked(i) => { Shell.source-order-pick(i); } }
+        }
+        Text {
+            text: Shell.source-order == 0 ? "En sorunsuz kaynak seçilir, bulunamazsa öteki taraf denenir."
+                : Shell.source-order == 1 ? "Stremio eklentileri sizin sıranızla denenir, sonra CloudStream."
+                : "En hızlı CloudStream eklentisi denenir, sonra Stremio.";
+            color: Ts.text-2; font-size: Ts.type-secondary; wrap: word-wrap;
+        }
+    }
+}
+
+component SourceRow {
+    in property <PickItem> p;
+    callback pick();
+    height: 48px;
+    accessible-role: radio-button;
+    accessible-label: root.p.name;
+    accessible-checked: root.p.selected;
+    accessible-action-default => { root.pick(); }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.pick(); } }
+    Rectangle {
+        border-radius: Ts.r-md;
+        background: ta.has-hover ? Ts.surface-hover : root.p.selected ? Ts.surface-2 : transparent;
+        animate background { duration: Ts.d-menu-select; }
+        FocusTarget { radius: Ts.r-md; gap: 0px; hit => { root.pick(); } }
+    }
+    HorizontalLayout {
+        padding-left: Ts.space-3; padding-right: Ts.space-3; spacing: Ts.space-3;
+        VerticalLayout {
+            alignment: center; horizontal-stretch: 1; spacing: 1px;
+            Text { text: root.p.name; color: Ts.text; font-size: Ts.type-body; font-weight: 600; overflow: elide; }
+            Text { text: root.p.sub; color: Ts.text-2; font-size: Ts.type-secondary; overflow: elide; }
+        }
+        VerticalLayout {
+            alignment: center;
+            TsIcon { d: Ti.check; size: 16px; color: Ts.accent; opacity: root.p.selected ? 1 : 0; }
+        }
+    }
+}
+
+component SourcePicker inherits Glass {
+    backdrop-blur: min(10px, Ts.glass-blur);
+    radius: Ts.r-lg;
+    fill: Ts.glass-strong;
+    preferred-height: 72px + Shell.d-sources.length * 50px + (Shell.d-sources-busy ? 32px : 0px);
+    TouchArea {}
+    FocusTrap { enabled: Shell.d-sources-show; }
+    VerticalLayout {
+        padding: Ts.space-3;
+        spacing: Ts.space-2;
+        HorizontalLayout {
+            padding-left: Ts.space-3;
+            Text { text: "Kaynak"; color: Ts.text; font-size: Ts.type-body; font-weight: 750; vertical-alignment: center; horizontal-stretch: 1; }
+            IconBtn { size: 30px; icon-size: 15px; icon: Ti.close; color: Ts.text-2; clicked => { Shell.d-sources-show = false; } }
+        }
+        sources := Flickable {
+            vertical-stretch: 1;
+            content-width: self.width; content-height: rows.preferred-height;
+            rows := VerticalLayout {
+                width: sources.width; spacing: 2px; alignment: start;
+                for p in Shell.d-sources: SourceRow {
+                    p: p;
+                    pick => { Shell.d-sources-show = false; Shell.d-source-pick(p.key); }
+                }
+                if Shell.d-sources-busy: Text {
+                    height: 32px; text: "CloudStream eklentileri yükleniyor…"; color: Ts.text-2; font-size: Ts.type-secondary;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+component DownloadRow {
+    in property <DownloadSource> s;
+    in property <bool> selected;
+    callback pick();
+    height: 48px;
+    accessible-role: radio-button;
+    accessible-label: root.s.name;
+    accessible-checked: root.selected;
+    accessible-action-default => { root.pick(); }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.pick(); } }
+    Rectangle {
+        border-radius: Ts.r-md;
+        background: ta.has-hover ? Ts.surface-hover : root.selected ? Ts.surface-2 : transparent;
+        animate background { duration: Ts.d-menu-select; }
+        FocusTarget { radius: Ts.r-md; gap: 0px; hit => { root.pick(); } }
+    }
+    HorizontalLayout {
+        padding-left: Ts.space-3; padding-right: Ts.space-3; spacing: Ts.space-3;
+        VerticalLayout {
+            alignment: center; horizontal-stretch: 1; spacing: 1px;
+            Text { text: root.s.name; color: Ts.text; font-size: Ts.type-body; font-weight: 600; overflow: elide; }
+            if root.s.detail != "": Text { text: root.s.detail; color: Ts.text-2; font-size: Ts.type-secondary; overflow: elide; }
+        }
+        Text { text: root.s.size; color: Ts.text-2; font-size: Ts.type-secondary; vertical-alignment: center; }
+        Text { text: root.s.quality; color: Ts.text; font-size: Ts.type-secondary; font-weight: 700; vertical-alignment: center; }
+        VerticalLayout {
+            alignment: center;
+            TsIcon { d: Ti.check; size: 16px; color: Ts.accent; opacity: root.selected ? 1 : 0; }
+        }
+    }
+}
+
+component DownloadOption {
+    in property <string> label;
+    in property <string> desc;
+    in property <bool> on;
+    callback toggled();
+    height: 44px;
+    HorizontalLayout {
+        padding-left: Ts.space-3; padding-right: Ts.space-3; spacing: Ts.space-3;
+        VerticalLayout {
+            alignment: center; horizontal-stretch: 1; spacing: 1px;
+            Text { text: root.label; color: Ts.text; font-size: Ts.type-body; font-weight: 600; overflow: elide; }
+            Text { text: root.desc; color: Ts.text-2; font-size: Ts.type-secondary; overflow: elide; }
+        }
+        VerticalLayout { alignment: center; Toggle { on: root.on; toggled => { root.toggled(); } } }
+    }
+}
+
+component DownloadDialog inherits Glass {
+    backdrop-blur: min(10px, Ts.glass-blur);
+    radius: Ts.r-lg;
+    fill: Ts.glass-strong;
+    preferred-height: body.preferred-height + clamp((Shell.dl-rows.length + 1) * 50px + (Shell.dl-busy ? 32px : 0px), 82px, 250px);
+    TouchArea {}
+    FocusTrap { enabled: Shell.dl-show; }
+    body := VerticalLayout {
+        padding: Ts.space-4;
+        spacing: Ts.space-3;
+        HorizontalLayout {
+            padding-left: Ts.space-3;
+            VerticalLayout {
+                horizontal-stretch: 1; spacing: 2px;
+                Text { text: Shell.dl-title; color: Ts.text; font-size: 17px; font-weight: 750; overflow: elide; }
+                if Shell.dl-sub != "": Text { text: Shell.dl-sub; color: Ts.text-2; font-size: Ts.type-secondary; overflow: elide; }
+            }
+            IconBtn { size: 30px; icon-size: 15px; icon: Ti.close; color: Ts.text-2; clicked => { Shell.dl-close(); } }
+        }
+        if Shell.dl-season-count > 1: HorizontalLayout {
+            alignment: start; padding-left: Ts.space-3;
+            Segmented { options: ["Bu bölüm", "Tüm sezon (\{Shell.dl-season-count} bölüm)"]; index: Shell.dl-season ? 1 : 0; picked(i) => { Shell.dl-season = i == 1; } }
+        }
+        list := Flickable {
+            vertical-stretch: 1; min-height: 0px; preferred-height: 0px;
+            content-width: self.width; content-height: rows.preferred-height;
+            rows := VerticalLayout {
+                width: list.width; spacing: 2px; alignment: start;
+                DownloadRow {
+                    s: { name: "Otomatik (en iyi kaynak)", detail: "Çalışmazsa sıradaki kaynak denenir" };
+                    selected: Shell.dl-pick < 0;
+                    pick => { Shell.dl-pick = -1; }
+                }
+                for s[i] in Shell.dl-rows: DownloadRow {
+                    s: s; selected: Shell.dl-pick == i;
+                    pick => { Shell.dl-pick = i; }
+                }
+                if Shell.dl-busy || Shell.dl-text != "": Text {
+                    height: 32px; text: Shell.dl-busy ? "Kaynaklar aranıyor…" : Shell.dl-text; color: Ts.text-2; font-size: Ts.type-secondary;
+                    horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Ts.line; }
+        DownloadOption { label: "Türkçe Dublaj (Audio Fusion)"; desc: "Dosyada yoksa bulunur, eşitlenip eklenir"; on: Shell.dl-dub; toggled => { Shell.dl-dub = !Shell.dl-dub; } }
+        DownloadOption { label: "Türkçe Altyazı"; desc: "Dosyada yoksa bulunur, sese göre eşitlenir"; on: Shell.dl-tr; toggled => { Shell.dl-tr = !Shell.dl-tr; } }
+        HorizontalLayout {
+            padding-left: Ts.space-3; spacing: Ts.space-3;
+            VerticalLayout {
+                alignment: center; horizontal-stretch: 1; spacing: 1px;
+                Text { text: Shell.dl-folder; color: Ts.text-2; font-size: Ts.type-secondary; overflow: elide; }
+                if Shell.dl-free != "": Text { text: Shell.dl-free; color: Ts.text-2; font-size: Ts.type-secondary; }
+            }
+            Btn { label: "İndir"; icon: Ti.download; kind: "primary"; enabled: Shell.dl-text == ""; clicked => { Shell.dl-start(); } }
+        }
+    }
+}
+
+// The lobby at a glance; opens its window. The player draws its own around it.
+export component PartyBadge inherits Action {
+    in property <brush> fg: Ts.text;
+    in property <bool> compact;
+    property <bool> bare: root.compact && !Shell.party-on;
+    label: !Shell.party-on ? "WatchParty" : "Lobi, \{Shell.party-count} kişi";
+    width: root.bare ? 40px : caption.preferred-width + (root.compact ? 48px : 52px);
+    height: 40px;
+    activate => { Shell.party-show = true; }
+    TsIcon { x: root.bare ? 11px : 14px; y: (parent.height - self.height) / 2; size: 18px; d: Ti.group; color: Shell.party-warn && Shell.party-on ? Ts.warn : root.fg; }
+    caption := Text {
+        visible: !root.bare; x: 38px;
+        text: !Shell.party-on ? "WatchParty" : root.compact ? Shell.party-count : "Lobi · \{Shell.party-count} kişi";
+        color: root.fg; font-size: 13px; font-weight: 600; vertical-alignment: center;
+    }
+}
+
+component PartyMemberRow inherits Rectangle {
+    in property <PartyMember> m;
+    height: 48px;
+    HorizontalLayout {
+        padding-left: Ts.space-3; padding-right: Ts.space-1; spacing: Ts.space-3;
+        VerticalLayout {
+            alignment: center; horizontal-stretch: 1; spacing: 1px;
+            Text { text: root.m.name + (root.m.me ? " (siz)" : ""); color: Ts.text; font-size: Ts.type-body; font-weight: 600; overflow: elide; }
+            Text {
+                text: root.m.host ? "Lider" : root.m.control ? "Kontrol izni var" : "İzliyor";
+                color: Ts.text-2; font-size: Ts.type-secondary; overflow: elide;
+            }
+        }
+        if Shell.party-host && !root.m.host: Text { text: "Kontrol İzni"; color: Ts.text-2; font-size: Ts.type-secondary; vertical-alignment: center; }
+        if Shell.party-host && !root.m.host: VerticalLayout {
+            alignment: center;
+            Toggle { on: root.m.control; toggled => { Shell.party-control(root.m.id, !root.m.control); } }
+        }
+        if Shell.party-host && !root.m.host: VerticalLayout {
+            alignment: center;
+            IconBtn { size: 30px; icon-size: 15px; icon: Ti.close; color: Ts.text-2; clicked => { Shell.party-kick(root.m.id); } }
+        }
+    }
+}
+
+export component PartyDialog inherits Glass {
+    radius: Ts.r-lg;
+    // Lies over the picture too: opaque, nothing to blur.
+    fill: Ts.bg-raised;
+    preferred-height: body.preferred-height;
+    callback close();
+    TouchArea {}
+    FocusTrap { enabled: Shell.party-show; }
+    body := VerticalLayout {
+        padding: Ts.space-4;
+        spacing: Ts.space-3;
+        HorizontalLayout {
+            padding-left: Ts.space-3;
+            Text { horizontal-stretch: 1; text: "Birlikte İzle"; color: Ts.text; font-size: 17px; font-weight: 750; vertical-alignment: center; overflow: elide; }
+            IconBtn { size: 30px; icon-size: 15px; icon: Ti.close; color: Ts.text-2; clicked => { root.close(); } }
+        }
+        if !Shell.party-on: VerticalLayout {
+            padding-left: Ts.space-3; padding-right: Ts.space-3; spacing: Ts.space-3;
+            Text {
+                text: "Herkes kendi oynatıcısında, kendi dili ve altyazısıyla izler. Lobiye yalnızca ne oynadığı ve nerede olduğu gider.";
+                color: Ts.text-2; font-size: Ts.type-secondary; wrap: word-wrap;
+            }
+            Btn { label: Shell.party-busy ? "Vazgeç" : "Lobi kur"; icon: Shell.party-busy ? "" : Ti.group; kind: Shell.party-busy ? "secondary" : "primary"; clicked => { if (Shell.party-busy) { Shell.party-leave(); } else { Shell.party-create(); } } }
+            Rectangle { height: 1px; background: Ts.line; }
+            HorizontalLayout {
+                spacing: Ts.space-2;
+                code := Field { horizontal-stretch: 1; placeholder: "Lobi kodu"; enabled: !Shell.party-busy; accepted(t) => { if (t != "") { Shell.party-join(t); } } }
+                Btn { h: 40px; label: "Katıl"; enabled: code.text != "" && !Shell.party-busy; clicked => { Shell.party-join(code.text); } }
+            }
+            if Shell.party-busy || Shell.party-text != "": Text {
+                text: Shell.party-busy ? "Bağlanılıyor…" : Shell.party-text;
+                color: Shell.party-busy ? Ts.text-2 : Ts.danger; font-size: Ts.type-secondary; wrap: word-wrap;
+            }
+            Text {
+                text: "Lobidekiler doğrudan bağlanır ve birbirinin IP adresini görebilir. Lider bir film ya da bölüm açınca lobidekilerde de açılır. Birlikte İzle yalnızca açık kaynaklarda (.cs3 / ücretsiz Stremio) çalışır.";
+                color: Ts.text-2; font-size: Ts.type-secondary; wrap: word-wrap;
+            }
+        }
+        if Shell.party-on: VerticalLayout {
+            spacing: Ts.space-3;
+            HorizontalLayout {
+                padding-left: Ts.space-3; padding-right: Ts.space-3;
+                Text { text: Shell.party-status; color: Shell.party-warn ? Ts.warn : Ts.text-2; font-size: Ts.type-body; wrap: word-wrap; }
+            }
+            if Shell.party-code != "": HorizontalLayout {
+                padding-left: Ts.space-3; padding-right: Ts.space-3; spacing: Ts.space-2;
+                Rectangle {
+                    horizontal-stretch: 1; min-width: 0px; height: 40px;
+                    border-radius: Ts.r-md; background: Ts.surface-2; clip: true;
+                    shown := TextInput {
+                        x: Ts.space-3; width: parent.width - 2 * Ts.space-3;
+                        text: Shell.party-code; read-only: true; single-line: true; color: Ts.text; font-size: 13px; vertical-alignment: center;
+                        selection-background-color: Ts.accent.with-alpha(0.35); selection-foreground-color: Ts.text;
+                        accessible-label: "Lobi kodu";
+                    }
+                }
+                Btn { h: 40px; label: root.copied ? "Kopyalandı" : "Kodu kopyala"; clicked => { shown.select-all(); shown.copy(); root.copied = true; } }
+            }
+            list := Flickable {
+                height: min(rows.preferred-height, 5 * 48px + 24px);
+                content-width: self.width; content-height: rows.preferred-height;
+                rows := VerticalLayout {
+                    width: list.width; alignment: start;
+                    for m in Shell.party-rows: PartyMemberRow { m: m; }
+                }
+            }
+            HorizontalLayout {
+                padding-left: Ts.space-3; spacing: Ts.space-2; alignment: space-between;
+                Btn { label: "Lobiden Ayrıl"; kind: "danger"; clicked => { Shell.party-leave(); } }
+                if Shell.party-return: Btn { label: "Yayına dön"; kind: "primary"; clicked => { Shell.party-rejoin(); } }
+            }
+        }
+    }
+    property <bool> copied;
+}
+
 component ProviderPicker inherits Glass {
+    in property <bool> open: true;
+    FocusTrap { enabled: root.open; }
+    in property <bool> home;
     in property <string> title;
     in property <[PickItem]> items;
     in property <int> count;
@@ -1454,6 +2032,7 @@ component ProviderPicker inherits Glass {
             }
             IconBtn { size: 30px; icon-size: 15px; icon: Ti.close; color: Ts.text-2; clicked => { root.close(); } }
         }
+        if root.home: SourceOrder {}
         Field {
             h: 36px;
             icon: Ti.search;
@@ -1579,6 +2158,7 @@ component PluginSettings inherits Glass {
     radius: 22px;
     fill: Ts.glass-strong;
     TouchArea {}
+    FocusTrap { enabled: Shell.ps-open; }
     VerticalLayout {
         padding: 18px;
         spacing: 12px;
@@ -1660,13 +2240,23 @@ component HomePage inherits Rectangle {
             spacing: 24px;
 
             Rectangle {
-                height: clamp(fl.height * 0.80, 460px, 840px);
+                height: clamp(fl.height * 0.80, 460px, max(840px, fl.width * 0.40));
                 Hero { x: -28px; width: fl.width; view-h: fl.height; scroll: max(0px, -fl.content-y); on-screen: fl.content-y + self.height > 0px; }
                 if !Shell.hero-show && !Shell.hero-pending: VerticalLayout {
                     alignment: center;
                     spacing: 12px;
                     Text { text: "Keşfet"; color: Ts.text; font-size: 32px; font-weight: 800; horizontal-alignment: center; }
-                    Discovery {}
+                    if !Shell.kids: Discovery {}
+                }
+                // Whose titles the page shows.
+                HorizontalLayout {
+                    y: Ts.page-inset; height: 36px; width: parent.width;
+                    spacing: Ts.space-3; alignment: start;
+                    if !Shell.kids: Segmented { options: ["Keşfet / TMDB", "CloudStream", "Stremio"]; index: Shell.home-view; picked(i) => { Shell.home-view-pick(i); } }
+                    if Shell.home-view == 0 && !Shell.tmdb-enabled: Btn {
+                        label: "Türkçe bilgiler için TMDB anahtarı ekle"; kind: "secondary"; h: 36px; font-size: Ts.type-secondary;
+                        clicked => { Shell.settings-tab = 8; Shell.page = "settings"; Shell.navigated("settings"); }
+                    }
                 }
             }
 
@@ -1690,7 +2280,8 @@ component HomePage inherits Rectangle {
                 on-screen: self.distance < 300px;
             }
 
-            if Shell.hero-show: Discovery {}
+            // The shelves of the "Keşfet" page list the same titles.
+            if Shell.hero-show && Shell.home-view != 0 && !Shell.kids: Discovery {}
             for r in Shell.home-rows: CardShelf {
                 title: r.title;
                 sub: r.provider;
@@ -1740,9 +2331,18 @@ component HomePage inherits Rectangle {
                 height: 320px;
                 icon: Ti.info;
                 title: "Öneri bulunamadı";
-                body: "Yüklü sağlayıcılar ana sayfa içeriği döndürmedi. Arama yapabilir veya yeniden deneyebilirsiniz.";
+                body: Shell.home-view == 0 ? "TMDB ve Cinemeta yanıt vermedi. İnternet bağlantınızı denetleyip yeniden deneyin."
+                    : "Yüklü sağlayıcılar ana sayfa içeriği döndürmedi. Arama yapabilir veya yeniden deneyebilirsiniz.";
                 action: "Yeniden dene";
                 act => { Shell.reload-home(); }
+            }
+            if Shell.home-state == 6: EmptyState {
+                height: 320px;
+                icon: Ti.link;
+                title: "Henüz Stremio eklentisi yok";
+                body: "Katalog veren bir Stremio eklentisi ekleyin veya TorBox hesabınızı bağlayın.";
+                action: "Eklentilere git";
+                act => { Shell.page = "plugins"; Shell.navigated("plugins"); }
             }
         }
     }
@@ -1834,7 +2434,7 @@ component ExploreBanner inherits Rectangle {
                 animate width, background { duration: Ts.d-selection; easing: Curves.ease-enter; }
                 height: Ts.space-2;
                 border-radius: self.height / 2;
-                background: root.selected == i || parent.has-focus || dot.has-hover ? Ts.text : Ts.text.with-alpha(0.52);
+                background: root.selected == i || (parent.has-focus && Nav.shown) || dot.has-hover ? Ts.text : Ts.text.with-alpha(0.52);
             }
             dot := TouchArea { mouse-cursor: pointer; clicked => { root.selected = i; } }
         }
@@ -1897,6 +2497,8 @@ component SearchPage inherits Rectangle {
         if root.browsing && Shell.ranked.length == 0 && Shell.popular.length == 0 && !Shell.exploring { root.refresh(); }
     }
     changed tick => { input.focus(); }
+    property <int> again: Shell.explore-tick;
+    changed again => { if root.browsing { root.refresh(); } }
     VerticalLayout {
         padding-top: Ts.page-inset;
         padding-right: Ts.space-8;
@@ -2123,6 +2725,7 @@ component SearchPage inherits Rectangle {
         x: clamp(pill.width + Ts.space-3, 0px, max(0px, root.width - self.width));
         y: Ts.page-inset + 60px;
         width: min(380px, root.width); height: min(540px, root.height - self.y - 16px);
+        open: Shell.search-pick-open;
         title: "Aramada göster"; reset-label: "Tümünü seç";
         items: Shell.search-picks; count: Shell.search-pick-count; total: Shell.search-pick-total;
         query <=> Shell.search-pick-query;
@@ -2191,7 +2794,8 @@ component EpisodeCard inherits Rectangle {
     in property <EpisodeItem> ep;
     in property <bool> near;
     in property <bool> scrolling;
-    property <bool> hot: keyboard.has-focus || (hit.has-hover && !root.scrolling);
+    property <bool> keyed: keyboard.has-focus && Nav.shown;
+    property <bool> hot: root.keyed || (hit.has-hover && !root.scrolling);
     property <float> zoom: root.hot && !Ts.effects-off ? (hit.pressed ? Ts.press-scale : 1.03) : 1;
     animate zoom { duration: hit.pressed ? Ts.d-press : Ts.base; easing: Curves.ease-enter; }
     function play() { if (!Shell.d-resolving) { Shell.play-episode(root.ep.idx); } }
@@ -2209,7 +2813,13 @@ component EpisodeCard inherits Rectangle {
             x: 0; y: 0; width: root.width; height: root.width * 0.5625;
             row-index: root.row-index; ep: root.ep; near: root.near; hot: root.hot;
         }
-        if keyboard.has-focus: Rectangle {
+        IconBtn {
+            x: still.width - self.width - Ts.space-2; y: Ts.space-2;
+            icon: Ti.download; size: 32px; icon-size: 16px; plated: true;
+            opacity: root.hot ? 1 : 0.6;
+            clicked => { Shell.dl-open(root.ep.idx); }
+        }
+        if root.keyed: Rectangle {
             x: 0; y: 0; width: still.width; height: still.height;
             border-width: 2px; border-radius: Ts.r-md; border-color: Ts.accent;
         }
@@ -2261,21 +2871,47 @@ component DetailHero inherits Rectangle {
         Rectangle {
             y: Ts.effects-off ? 0px : root.scroll * 0.25;
             x: 0; width: root.width; height: root.height;
-            Image {
-                opacity: Shell.d-has-poster ? 1 : 0;
+            // Only a title without a banner shows its upright poster, and the
+            // poster's left side melts into the page instead of ending in a line.
+            Rectangle {
+                opacity: Shell.d-has-backdrop ? 0 : Shell.d-has-poster ? 1 : 0;
                 x: parent.width * 0.44; y: 0; width: parent.width * 0.56; height: parent.height;
-                source: Shell.d-poster; image-fit: cover;
+                Image { width: 100%; height: 100%; source: Shell.d-poster; image-fit: cover; }
+                Rectangle {
+                    x: -1px; width: parent.width + 1px;
+                    background: @linear-gradient(90deg, Ts.bg 0%, Ts.bg 2%, Ts.bg.with-alpha(0.94) 12%, Ts.bg.with-alpha(0.78) 24%, Ts.bg.with-alpha(0.55) 38%, Ts.bg.with-alpha(0.3) 52%, Ts.bg.with-alpha(0.12) 64%, Ts.bg.with-alpha(0) 78%);
+                }
             }
-            Image {
-                width: 100%; height: 100%; source: Shell.d-backdrop; image-fit: cover;
+            BannerArt {
+                width: 100%; height: 100%; source: Shell.d-backdrop;
                 opacity: Shell.d-has-backdrop ? 1 : 0;
+                // A banner that comes after the page has opened fades in.
+                animate opacity { duration: Shell.d-loading ? 0ms : Ts.d-detail; easing: Curves.ease-enter; }
             }
         }
         Rectangle { background: @linear-gradient(90deg, Ts.bg 0%, Ts.bg.with-alpha(0.96) 12%, Ts.bg.with-alpha(0.84) 24%, Ts.bg.with-alpha(0.67) 36%, Ts.bg.with-alpha(0.5) 48%, Ts.bg.with-alpha(0.29) 60%, Ts.bg.with-alpha(0.14) 72%, Ts.bg.with-alpha(0.04) 84%, transparent 96%); }
         Rectangle { background: Ts.horizon-fallback; }
     }
     Horizon { source: Ts.dark ? Shell.d-dark : Shell.d-light; }
-    if Shell.d-provider != "": Glass {
+    if Shell.d-source != "": Glass {
+        x: root.width - self.width - root.inset; y: Ts.page-inset;
+        width: min(source-now.preferred-width + Ts.space-8 + Ts.space-5, root.width * 0.44); height: 36px;
+        radius: self.height / 2; backdrop-blur: min(10px, Ts.glass-blur);
+        Action {
+            label: "Kaynak seç: " + Shell.d-source;
+            source-now := Text {
+                x: Ts.space-4; width: parent.width - Ts.space-8 - Ts.space-4;
+                text: "Kaynak  ·  " + Shell.d-source; color: Ts.text; font-weight: 650;
+                font-size: Ts.type-secondary; overflow: elide; vertical-alignment: center;
+            }
+            TsIcon { x: parent.width - self.width - Ts.space-3; y: (parent.height - self.height) / 2; size: 16px; d: Ti.chev-down; color: Ts.text-2; }
+            activate => {
+                Shell.d-sources-show = !Shell.d-sources-show;
+                if (Shell.d-sources-show) { Shell.d-sources-open(); }
+            }
+        }
+    }
+    if Shell.d-provider != "" && Shell.d-source == "": Glass {
         x: root.width - self.width - root.inset; y: Ts.page-inset;
         width: min(source-text.preferred-width + Ts.space-8, root.width * 0.44); height: 34px;
         radius: self.height / 2; backdrop-blur: min(10px, Ts.glass-blur);
@@ -2344,6 +2980,7 @@ component DetailHero inherits Rectangle {
                 }
             }
             IconBtn { icon: Shell.d-fav ? Ti.check : Ti.heart; size: 52px; plated: true; active: Shell.d-fav; clicked => { Shell.toggle-fav(); } }
+            IconBtn { icon: Ti.download; size: 52px; plated: true; clicked => { Shell.dl-open(-1); } }
             IconBtn { icon: Ti.list; size: 52px; plated: true; clicked => { Shell.page = "library"; Shell.navigated("library"); } }
             IconBtn { icon: Ti.info; size: 52px; plated: true; clicked => { root.info(); } }
         }
@@ -2364,6 +3001,10 @@ component DetailHero inherits Rectangle {
         EpisodeArt {
             x: Ts.space-3; width: 144px; height: 81px;
             row-index: Shell.d-up-next; ep: parent.ep; near: true;
+        }
+        FocusTarget {
+            radius: Ts.r-md; enabled: root.fade > 0.05;
+            hit => { if (!Shell.d-resolving) { Shell.play-episode(Shell.d-episodes[Shell.d-up-next].idx); } }
         }
         VerticalLayout {
             x: 172px; width: parent.width - self.x - Ts.space-3; alignment: center; spacing: Ts.space-2;
@@ -2387,6 +3028,8 @@ component DetailPage inherits Rectangle {
         fl.scroll-to({ x: 0px, y: root.hero-h - Ts.page-inset },
             Ts.reduce-motion ? ScrollBehavior.instant : ScrollBehavior.smooth);
     }
+    property <bool> shown: Shell.page == "detail" && !PlayerState.has-file;
+    changed shown => { if (!root.shown) { Shell.d-sources-show = false; if (Shell.dl-show) { Shell.dl-close(); } } }
     fl := Flickable {
         content-width: self.width;
         content-height: max(self.height, col.preferred-height);
@@ -2468,13 +3111,105 @@ component DetailPage inherits Rectangle {
                     if root.tab == 3 || root.tab == 0: VerticalLayout {
                         spacing: Ts.space-4;
                         Text { text: Shell.d-plot; wrap: word-wrap; color: Ts.text; font-size: Ts.type-body; }
-                        Text { text: Shell.d-provider + "  ·  " + Shell.d-plugin + "  ·  " + Shell.d-repo; color: Ts.text-2; font-size: Ts.type-secondary; overflow: elide; }
+                        Text { text: Shell.d-repo == "" ? Shell.d-provider : Shell.d-provider + "  ·  " + Shell.d-plugin + "  ·  " + Shell.d-repo; color: Ts.text-2; font-size: Ts.type-secondary; overflow: elide; }
                     }
                 }
             }
         }
     }
     ScrollThumb { x: root.width - self.width; height: root.height; viewport-h: fl.content-height; view-h: fl.height; offset: fl.content-y; }
+    if Shell.d-sources-show: TouchArea { clicked => { Shell.d-sources-show = false; } }
+    sources-motion := Presence { active: Shell.d-sources-show; }
+    if sources-motion.mounted: SourcePicker {
+        transform-origin: { x: self.width - 24px, y: 0px };
+        opacity: sources-motion.progress; transform-scale: sources-motion.scale;
+        if !sources-motion.active: TouchArea {}
+        x: root.width - self.width - root.inset;
+        y: Ts.page-inset + 36px + Ts.space-2 + min(0px, fl.content-y);
+        width: min(360px, root.width - 2 * root.inset);
+        height: min(self.preferred-height, 486px, root.height - Ts.page-inset - 36px - Ts.space-8);
+    }
+    dl-motion := Presence { active: Shell.dl-show; }
+    if dl-motion.mounted: Rectangle {
+        background: Ts.scrim.with-alpha(0.4);
+        opacity: dl-motion.progress;
+        TouchArea { clicked => { Shell.dl-close(); } }
+    }
+    if dl-motion.mounted: DownloadDialog {
+        opacity: dl-motion.progress; transform-scale: dl-motion.scale;
+        if !dl-motion.active: TouchArea {}
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        width: min(520px, root.width - 2 * root.inset);
+        height: min(self.preferred-height, root.height - 2 * Ts.space-8);
+    }
+}
+
+/// Health state colours: 1 healthy · 2 partial · 3 slow · 4 broken · 0 untested
+/// · 5 needs config · 6 empty · 7 transient · 8 incompatible.
+component HealthPill inherits Rectangle {
+    in property <string> text;
+    in property <int> tone;
+    property <color> c: root.tone == 1 ? Ts.ok : (root.tone == 2 || root.tone == 5 || root.tone == 7) ? Ts.warn : (root.tone == 3 || root.tone == 6) ? Ts.text-2 : (root.tone == 4 || root.tone == 8) ? Ts.danger : Ts.text-3;
+    width: ht.preferred-width + 14px;
+    height: 20px;
+    border-radius: 10px;
+    background: root.tone == 0 ? Ts.surface-2 : root.c.with-alpha(0.15);
+    border-width: (root.tone == 3 || root.tone == 6) ? 1px : 0;
+    border-color: Ts.line-strong;
+    ht := Text { text: root.text; color: root.c; font-size: 10.5px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+}
+
+component DownloadCard {
+    in property <DownloadItem> d;
+    property <bool> confirm;
+    height: 88px;
+    ta := TouchArea {
+        enabled: root.d.done; mouse-cursor: pointer;
+        clicked => { Shell.dl-act(root.d.id, "play"); }
+    }
+    Rectangle {
+        border-radius: Ts.r-md; clip: true;
+        background: Ts.surface.with-alpha(ta.has-hover ? (Ts.dark ? 0.8 : 1.0) : (Ts.dark ? 0.55 : 0.85));
+        border-width: 1px; border-color: ta.has-hover ? Ts.line-strong : Ts.line;
+        animate background, border-color { duration: Ts.fast; }
+        if !root.d.done && root.d.progress > 0: Rectangle {
+            x: 0; y: parent.height - self.height; height: 3px;
+            width: parent.width * clamp(root.d.progress, 0, 1); background: Ts.accent;
+        }
+    }
+    HorizontalLayout {
+        padding-left: Ts.space-3; padding-right: Ts.space-4; spacing: Ts.space-4;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 48px; height: 68px; border-radius: Ts.r-sm; clip: true; background: Ts.surface-2;
+                if root.d.has-poster: Image { width: 100%; height: 100%; source: root.d.poster; image-fit: cover; }
+                if !root.d.has-poster: TsIcon { d: Ti.film; size: 20px; color: Ts.text-3; }
+            }
+        }
+        VerticalLayout {
+            alignment: center; horizontal-stretch: 1; spacing: Ts.space-1;
+            HorizontalLayout {
+                spacing: Ts.space-2; alignment: start;
+                Text { text: root.d.title; color: Ts.text; font-size: Ts.type-body; font-weight: 700; overflow: elide; vertical-alignment: center; }
+                HealthPill { text: root.d.badge; tone: root.d.tone; }
+            }
+            if root.d.sub != "": Text { text: root.d.sub; color: Ts.text; font-size: Ts.type-secondary; overflow: elide; }
+            if root.d.note != "": Text { text: root.d.note; color: Ts.text-2; font-size: Ts.type-secondary; overflow: elide; }
+        }
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                spacing: Ts.space-1;
+                if root.d.done && !root.confirm: Btn { label: "Çevrimdışı oynat"; icon: Ti.play; kind: "primary"; clicked => { Shell.dl-act(root.d.id, "play"); } }
+                if root.d.can-pause && !root.confirm: Btn { label: "Duraklat"; icon: Ti.pause; clicked => { Shell.dl-act(root.d.id, "pause"); } }
+                if root.d.can-resume && !root.confirm: Btn { label: root.d.tone == 4 ? "Yeniden dene" : "Devam et"; icon: Ti.download; clicked => { Shell.dl-act(root.d.id, "resume"); } }
+                if !root.confirm: IconBtn { icon: root.d.done ? Ti.trash : Ti.close; size: 34px; icon-size: 17px; color: Ts.text-2; clicked => { root.confirm = true; } }
+                if root.confirm: Btn { label: root.d.done ? "Dosyayı sil" : "İndirmeyi iptal et"; kind: "danger"; clicked => { root.confirm = false; Shell.dl-act(root.d.id, root.d.done ? "delete" : "cancel"); } }
+                if root.confirm: Btn { label: "Vazgeç"; kind: "ghost"; clicked => { root.confirm = false; } }
+            }
+        }
+    }
 }
 
 component LibraryPage inherits Rectangle {
@@ -2485,11 +3220,11 @@ component LibraryPage inherits Rectangle {
         PageTitle { text: "Kitaplık"; }
         HorizontalLayout {
             alignment: start;
-            Segmented { options: ["Favoriler", "İzleme geçmişi"]; index: Shell.lib-tab; picked(i) => { Shell.set-lib-tab(i); } }
+            Segmented { options: ["Favoriler", "İzleme geçmişi", "İndirilenler"]; index: Shell.lib-tab; picked(i) => { Shell.set-lib-tab(i); } }
         }
         lib := Rectangle {
             vertical-stretch: 1;
-            property <[MediaCard]> items: Shell.lib-tab == 0 ? Shell.favorites : Shell.history;
+            property <[MediaCard]> items: Shell.lib-tab == 0 ? Shell.favorites : Shell.lib-tab == 1 ? Shell.history : [];
             if lib.items.length == 0 && Shell.lib-tab == 0: EmptyState {
                 icon: Ti.heart;
                 title: "Henüz favori yok";
@@ -2499,6 +3234,22 @@ component LibraryPage inherits Rectangle {
                 icon: Ti.clock;
                 title: "İzleme geçmişi boş";
                 body: "Katalogdan oynattığınız bölümler ve kaldığınız yer burada görünür.";
+            }
+            if Shell.lib-tab == 2 && Shell.downloads.length == 0: EmptyState {
+                icon: Ti.download;
+                title: "Henüz indirme yok";
+                body: "Bir filmin sayfasındaki ya da bölüm kartındaki indirme düğmesine basın; bağlantı olmadan izlenir.";
+            }
+            if Shell.lib-tab == 2 && Shell.downloads.length > 0: Rectangle {
+                dfl := Flickable {
+                    content-height: dcol.preferred-height + 40px;
+                    content-width: self.width;
+                    dcol := VerticalLayout {
+                        width: dfl.width - 14px; spacing: Ts.space-2; alignment: start;
+                        for d in Shell.downloads: DownloadCard { d: d; }
+                    }
+                }
+                ScrollThumb { x: parent.width - self.width; height: parent.height; viewport-h: dfl.content-height; view-h: dfl.height; offset: dfl.content-y; }
             }
             if lib.items.length > 0: Rectangle {
                 lfl := Flickable {
@@ -2554,21 +3305,6 @@ component Avatar {
     }
 }
 
-/// Health state colours: 1 healthy · 2 partial · 3 slow · 4 broken · 0 untested
-/// · 5 needs config · 6 empty · 7 transient · 8 incompatible.
-component HealthPill inherits Rectangle {
-    in property <string> text;
-    in property <int> tone;
-    property <color> c: root.tone == 1 ? Ts.ok : (root.tone == 2 || root.tone == 5 || root.tone == 7) ? Ts.warn : (root.tone == 3 || root.tone == 6) ? Ts.text-2 : (root.tone == 4 || root.tone == 8) ? Ts.danger : Ts.text-3;
-    width: ht.preferred-width + 14px;
-    height: 20px;
-    border-radius: 10px;
-    background: root.tone == 0 ? Ts.surface-2 : root.c.with-alpha(0.15);
-    border-width: (root.tone == 3 || root.tone == 6) ? 1px : 0;
-    border-color: Ts.line-strong;
-    ht := Text { text: root.text; color: root.c; font-size: 10.5px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
-}
-
 component RepoCard {
     in property <RepoItem> repo;
     property <bool> confirm;
@@ -2583,6 +3319,8 @@ component RepoCard {
         border-width: 1px;
         border-color: ta.has-hover ? Ts.line-strong : Ts.line;
         animate background, border-color { duration: Ts.fast; }
+        // Up to the buttons on its right.
+        FocusTarget { x: 0; width: parent.width - 180px; radius: Ts.r-md; gap: 0px; hit => { Shell.open-repo(root.repo.id); } }
     }
     HorizontalLayout {
         padding-left: Ts.space-4;
@@ -2705,11 +3443,198 @@ component PluginRow {
     }
 }
 
+component AddonRow {
+    in property <AddonItem> a;
+    in property <bool> first;
+    in property <bool> last;
+    in property <bool> lifted;
+    callback dragged(length);
+    callback dropped(bool);
+    property <bool> confirm;
+    property <bool> movable: !(root.first && root.last);
+    height: 80px;
+    // The row can be held anywhere outside its buttons.
+    ta := TouchArea {
+        mouse-cursor: !root.movable ? default : self.pressed ? grabbing : grab;
+        changed has-hover => { Shell.addon-held = self.has-hover && root.movable; }
+        moved => { if (self.pressed && root.movable) { root.dragged(self.mouse-y - self.pressed-y); } }
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) { root.dropped(true); }
+            if (e.kind == PointerEventKind.cancel) { root.dropped(false); }
+        }
+    }
+    Rectangle {
+        border-radius: Ts.r-md;
+        background: root.lifted ? Ts.surface-hover : ta.has-hover ? Ts.surface-hover.with-alpha(0.5) : transparent;
+        border-width: 1px;
+        border-color: root.lifted ? Ts.accent.with-alpha(0.7) : transparent;
+        animate background, border-color { duration: Ts.fast; }
+    }
+    HorizontalLayout {
+        padding-left: Ts.space-3;
+        padding-right: Ts.space-3;
+        spacing: Ts.space-3;
+        if root.movable: VerticalLayout {
+            alignment: center;
+            TsIcon { d: Ti.grip; size: 18px; color: Ts.text-2; }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: Ts.space-1;
+            horizontal-stretch: 1;
+            opacity: root.a.enabled ? 1.0 : 0.78;
+            Text { text: root.a.name; color: Ts.text; font-size: 14px; font-weight: 700; overflow: elide; }
+            Text { text: root.a.host; color: Ts.text-2; font-size: Ts.type-secondary; overflow: elide; }
+            if root.a.detail != "": Text { text: root.a.detail; color: root.a.broken ? Ts.danger : Ts.text-2; font-size: Ts.type-secondary; overflow: elide; }
+        }
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                spacing: Ts.space-1;
+                if !root.confirm: IconBtn { icon: Ti.arrow-up; size: 32px; icon-size: 16px; color: Ts.text-2; enabled: !root.first; clicked => { Shell.addon-do(root.a.id, "up"); } }
+                if !root.confirm: IconBtn { icon: Ti.arrow-down; size: 32px; icon-size: 16px; color: Ts.text-2; enabled: !root.last; clicked => { Shell.addon-do(root.a.id, "down"); } }
+                if !root.confirm: IconBtn { icon: Ti.refresh; size: 32px; icon-size: 16px; color: Ts.text-2; enabled: !Shell.addon-busy && !root.a.broken; clicked => { Shell.addon-do(root.a.id, "refresh"); } }
+                if !root.confirm: IconBtn { icon: Ti.trash; size: 32px; icon-size: 16px; color: Ts.text-2; clicked => { root.confirm = true; } }
+                if root.confirm: Btn { label: "Eklentiyi kaldır"; kind: "danger"; h: 32px; font-size: 12px; clicked => { root.confirm = false; Shell.addon-do(root.a.id, "remove"); } }
+                if root.confirm: Btn { label: "Vazgeç"; kind: "ghost"; h: 32px; font-size: 12px; clicked => { root.confirm = false; } }
+            }
+        }
+        VerticalLayout { alignment: center; Toggle { on: root.a.enabled; toggled => { Shell.addon-do(root.a.id, root.a.enabled ? "off" : "on"); } } }
+    }
+}
+
+// The addons as rows that trade places while one is dragged.
+component AddonList inherits Rectangle {
+    property <length> step: 82px;
+    property <int> count: Shell.addons.length;
+    property <int> held: -1;
+    property <length> offset;
+    property <int> target: root.held < 0 ? -1 : clamp(round(root.held + root.offset / root.step), 0, root.count - 1);
+    height: root.step * root.count;
+    for a[i] in Shell.addons: AddonRow {
+        a: a;
+        first: i == 0; last: i == root.count - 1;
+        lifted: i == root.held;
+        width: 100%;
+        z: i == root.held ? 1 : 0;
+        y: root.step * i + (i == root.held ? root.offset
+            : root.held >= 0 && i > root.held && i <= root.target ? -root.step
+            : root.held >= 0 && i < root.held && i >= root.target ? root.step : 0px);
+        // Only while dragging: the new order arrives with the rows in place.
+        animate y { duration: root.held >= 0 && i != root.held ? Ts.d-selection : 0ms; easing: Curves.ease-enter; }
+        // The row moves under the pointer, so what is left is added up.
+        dragged(d) => {
+            if (root.held != i && abs(d / 1px) > 5) { root.offset = 0px; root.held = i; }
+            if (root.held == i) { root.offset = clamp(root.offset + d, -root.step * i, root.step * (root.count - 1 - i)); }
+        }
+        dropped(keep) => {
+            if (root.held == i) {
+                root.place = root.target;
+                root.held = -1;
+                root.offset = 0px;
+                if (keep && root.place != i) { Shell.addon-do(a.id, "move:" + root.place); }
+            }
+        }
+    }
+    property <int> place;
+}
+
+component TorBoxAccount inherits Glass {
+    lifted: false;
+    fill: Ts.surface.with-alpha(Ts.dark ? 0.55 : 0.85);
+    property <bool> editing: !Shell.torbox-on;
+    property <bool> removing;
+    changed editing => { root.removing = false; }
+    VerticalLayout {
+        padding: Ts.space-4;
+        spacing: Ts.space-3;
+        HorizontalLayout {
+            spacing: Ts.space-3;
+            VerticalLayout { alignment: center; TsIcon { d: Ti.server; size: 20px; color: Shell.torbox-on ? Ts.accent : Ts.text-2; } }
+            VerticalLayout {
+                alignment: center;
+                spacing: Ts.space-1;
+                horizontal-stretch: 1;
+                Text { text: "TorBox"; color: Ts.text; font-size: 14px; font-weight: 700; }
+                Text {
+                    text: Shell.torbox-text != "" ? Shell.torbox-text : "Torrent kaynaklarını önbellekten oynatır, sizin yerinize indirme başlatmaz.";
+                    color: Ts.text-2; font-size: Ts.type-secondary; wrap: word-wrap;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: Ts.space-2;
+                    if Shell.torbox-on && !root.removing: IconBtn { icon: Ti.refresh; size: 32px; icon-size: 16px; color: Ts.text-2; enabled: !Shell.torbox-busy; clicked => { Shell.torbox-check(); } }
+                    if Shell.torbox-on && !root.removing: Btn { label: root.editing ? "Vazgeç" : "Anahtarı değiştir"; h: 32px; font-size: 12px; enabled: !Shell.torbox-busy; clicked => { root.editing = !root.editing; } }
+                    if Shell.torbox-on && !root.removing: Btn { label: "Hesabı kaldır"; kind: "ghost"; h: 32px; font-size: 12px; enabled: !Shell.torbox-busy; clicked => { root.removing = true; } }
+                    if Shell.torbox-on && root.removing: Btn { label: "Hesabı kaldır"; kind: "danger"; h: 32px; font-size: 12px; clicked => { Shell.torbox-save(""); root.removing = false; root.editing = true; } }
+                    if Shell.torbox-on && root.removing: Btn { label: "Vazgeç"; kind: "ghost"; h: 32px; font-size: 12px; clicked => { root.removing = false; } }
+                }
+            }
+        }
+        if root.editing: HorizontalLayout {
+            spacing: Ts.space-3;
+            key := Field {
+                h: 40px;
+                input-type: InputType.password;
+                enabled: !Shell.torbox-busy;
+                placeholder: "TorBox API anahtarı (torbox.app ayarlarında)";
+                accepted(t) => { if (t != "") { Shell.torbox-save(t); key.text = ""; } }
+            }
+            Btn { label: "Bağlan"; kind: "primary"; h: 40px; busy: Shell.torbox-busy; enabled: key.text != ""; clicked => { Shell.torbox-save(key.text); key.text = ""; } }
+        }
+        if root.editing: Text { text: "Anahtar Windows DPAPI ile şifrelenir ve yalnızca TorBox'a gönderilir."; color: Ts.text-2; font-size: Ts.type-secondary; wrap: word-wrap; }
+    }
+    property <bool> connected: Shell.torbox-on;
+    changed connected => { root.editing = !root.connected; }
+}
+
+component StremioAddons inherits VerticalLayout {
+    spacing: 18px;
+    Glass {
+        lifted: false;
+        fill: Ts.surface.with-alpha(Ts.dark ? 0.55 : 0.85);
+        height: 76px;
+        HorizontalLayout {
+            padding: Ts.space-4;
+            spacing: 10px;
+            Field {
+                horizontal-stretch: 1;
+                h: 44px;
+                icon: Ti.link;
+                // The address may hold the user's keys.
+                input-type: InputType.password;
+                placeholder: "Eklenti adresi (https://…/manifest.json veya stremio://…)";
+                text <=> Shell.addon-input;
+                accepted(t) => { Shell.addon-add(t); }
+            }
+            Btn { label: "Eklenti ekle"; icon: Ti.plus; kind: "primary"; h: 44px; min-width: self.preferred-width; busy: Shell.addon-busy; clicked => { Shell.addon-add(Shell.addon-input); } }
+        }
+    }
+    if Shell.addon-msg != "": Text { text: Shell.addon-msg; color: Ts.text-2; font-size: 12.5px; wrap: word-wrap; }
+    TorBoxAccount {}
+    if Shell.addons.length > 0: SourceOrder {}
+    if Shell.addons.length == 0: EmptyState {
+        height: 240px;
+        icon: Ti.link;
+        title: "Henüz Stremio eklentisi yok";
+        body: "Eklentinin manifest adresini yapıştırın. Ayar gerektiren eklentileri önce kendi sitesinde ayarlayın.";
+    }
+    if Shell.addons.length > 0: VerticalLayout {
+        spacing: 2px;
+        SectionTitle { text: "Stremio eklentileri"; sub: "Sırayı sürükleyerek değiştirin, üstteki eklentinin kaynakları önce gelir. Adresler şifreli saklanır."; }
+        AddonList {}
+    }
+}
+
 component PluginsPage inherits Rectangle {
     in-out property <bool> confirm-remove-all;
     property <string> open-repo: Shell.plugin-repo;
     changed open-repo => { root.confirm-remove-all = false; }
     fl := Flickable {
+        // Holding a row moves the row, not the page. The wheel still scrolls.
+        interactive: !Shell.addon-held;
         changed content-y => { if Shell.trace-scroll && !PlayerState.has-file { Shell.scroll-sample(); } }
         content-height: col.preferred-height;
         content-width: self.width;
@@ -2724,7 +3649,7 @@ component PluginsPage inherits Rectangle {
                 padding-left: Shell.plugin-repo != "" ? 48px : 0px;
                 PageTitle {
                     text: Shell.plugin-repo == "" ? "Eklentiler" : Shell.plugin-repo-name;
-                    sub: Shell.plugin-repo == "" ? "CloudStream depoları ve .cs3 eklentileri" : "Bu deponun eklentileri";
+                    sub: Shell.plugin-repo == "" ? (Shell.plugin-kind == 1 ? "Stremio eklentileri" : "CloudStream depoları ve .cs3 eklentileri") : "Bu deponun eklentileri";
                     horizontal-stretch: 1;
                 }
                 VerticalLayout {
@@ -2751,7 +3676,12 @@ component PluginsPage inherits Rectangle {
                 }
             }
 
-            if Shell.plugin-repo == "": Glass {
+            if Shell.plugin-repo == "": HorizontalLayout {
+                Segmented { options: ["CloudStream", "Stremio"]; index: Shell.plugin-kind; picked(i) => { Shell.plugin-kind = i; if i == 1 { Shell.torbox-check(); } } }
+                Rectangle {}
+            }
+            if Shell.plugin-repo == "" && Shell.plugin-kind == 1: StremioAddons {}
+            if Shell.plugin-repo == "" && Shell.plugin-kind == 0: Glass {
                 lifted: false;
                 fill: Ts.surface.with-alpha(Ts.dark ? 0.55 : 0.85);
                 height: 76px;
@@ -2771,15 +3701,15 @@ component PluginsPage inherits Rectangle {
                     Btn { label: "İçeri aktar"; kind: "secondary"; h: 44px; busy: Shell.share-busy; clicked => { Shell.plugins-import(); } }
                 }
             }
-            if Shell.plugin-msg != "": Text { text: Shell.plugin-msg; color: Ts.text-2; font-size: 12.5px; wrap: word-wrap; }
+            if Shell.plugin-msg != "" && (Shell.plugin-kind == 0 || Shell.plugin-repo != ""): Text { text: Shell.plugin-msg; color: Ts.text-2; font-size: 12.5px; wrap: word-wrap; }
 
             // Level 1: the repositories.
-            if Shell.plugin-repo == "" && Shell.repos.length > 0: VerticalLayout {
+            if Shell.plugin-repo == "" && Shell.plugin-kind == 0 && Shell.repos.length > 0: VerticalLayout {
                 spacing: 10px;
                 SectionTitle { text: "Depolar"; sub: "\{Shell.repos.length} depo · \{Shell.installed-count} yüklü eklenti"; }
                 for r in Shell.repos: RepoCard { repo: r; }
             }
-            if Shell.plugin-repo == "" && Shell.repos.length == 0: EmptyState {
+            if Shell.plugin-repo == "" && Shell.plugin-kind == 0 && Shell.repos.length == 0: EmptyState {
                 height: 240px;
                 icon: Ti.plugins;
                 title: "Henüz depo yok";
@@ -2882,7 +3812,79 @@ component SettingsTab {
     }
     TsIcon { x: 12px; y: 10px; d: root.icon; size: 20px; color: root.selected ? Ts.text : Ts.text-2; }
     Text { x: 44px; text: root.label; color: root.selected ? Ts.text : Ts.text-2; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+    FocusTarget { radius: 10px; gap: 0px; hit => { root.clicked(); } }
     @children
+}
+
+// Sync between the user's own devices. The code shows only on request.
+component SyncSettings inherits VerticalLayout {
+    property <bool> leaving;
+    SettingRow {
+        title: "Cihazlar arası eşitleme";
+        desc: Shell.sync-on ? "Açık. İzleme geçmişi, listeler, profiller, eklenti ve depo listesi ile tercihler bu cihazda şifrelenip gönderilir. Sunucu içeriği göremez." : "Hesap, e-posta veya parola gerekmez. Bir cihazda kod oluşturun, diğerlerine girin. Veriler cihazda şifrelenir, sunucu içeriği göremez.";
+        if Shell.sync-on: Btn { label: Shell.sync-busy ? "Eşitleniyor…" : "Şimdi Eşitle"; kind: "primary"; enabled: !Shell.sync-busy; clicked => { Shell.sync-now(); } }
+        if !Shell.sync-on: Btn { label: Shell.sync-busy ? "Bağlanıyor…" : "Yeni Kod Oluştur"; kind: "primary"; enabled: !Shell.sync-busy; clicked => { Shell.sync-create(); } }
+    }
+    if Shell.sync-text != "": VerticalLayout {
+        padding-top: Ts.space-2; padding-bottom: Ts.space-2;
+        Text { text: Shell.sync-text; color: Ts.text; font-size: Ts.type-secondary; wrap: word-wrap; accessible-role: text; accessible-label: self.text; }
+    }
+    if !Shell.sync-on: SettingRow {
+        title: "Başka Cihazın Kodunu Gir";
+        desc: "TS- ile başlayan kodu yazın. Kasadaki veriler bu cihazdakilerle birleşir, hiçbiri silinmez.";
+        VerticalLayout {
+            width: 400px;
+            HorizontalLayout {
+                spacing: 10px;
+                code := Field { placeholder: "TS-XXXX-XXXX-…"; input-type: InputType.password; enabled: !Shell.sync-busy; accepted(t) => { if Shell.sync-join(t) { code.text = ""; } } }
+                Btn { label: "Bağlan"; enabled: code.text != "" && !Shell.sync-busy; clicked => { if Shell.sync-join(code.text) { code.text = ""; } } }
+            }
+        }
+    }
+    if Shell.sync-on: SettingRow {
+        title: "Eşleştirme kodu";
+        desc: "Bu kodu bilen herkes eşitlenen verileri okuyabilir. Yalnızca kendi cihazlarınıza girin ve bir yere not edin: kaybolursa kurtarılamaz.";
+        Btn { label: Shell.sync-code == "" ? "Göster" : "Gizle"; clicked => { Shell.sync-show(Shell.sync-code == ""); } }
+    }
+    if Shell.sync-code != "": HorizontalLayout {
+        padding-top: Ts.space-4; padding-bottom: Ts.space-4;
+        spacing: Ts.space-6;
+        alignment: start;
+        Image { width: 200px; height: 200px; source: Shell.sync-qr; image-rendering: pixelated; accessible-role: image; accessible-label: "Eşleştirme kodunun QR görüntüsü"; }
+        VerticalLayout {
+            alignment: center;
+            spacing: Ts.space-3;
+            shown := TextInput { text: Shell.sync-code; read-only: true; single-line: true; color: Ts.text; font-size: 16px; font-weight: 700; selection-background-color: Ts.accent.with-alpha(0.35); selection-foreground-color: Ts.text; }
+            HorizontalLayout {
+                alignment: start;
+                Btn { label: "Kopyala"; clicked => { shown.select-all(); shown.copy(); Shell.toast = "Kod panoya kopyalandı"; } }
+            }
+            Text { text: "QR kodu, kodun yanında sunucu adresini de içerir. Bu cihazda çizilir."; color: Ts.text-2; font-size: Ts.type-secondary; }
+        }
+    }
+    SettingRow {
+        title: "Hesap anahtarlarını da şifreli eşitle (TorBox / TMDB / Stremio)";
+        desc: "Kapalıyken anahtarlar ve anahtar içeren eklenti adresleri bu cihazdan çıkmaz. Kapatınca kasadaki kopyaları silinir, cihazlardakiler kalır.";
+        Toggle { on: Shell.sync-secrets; toggled => { Shell.sync-set-secrets(!Shell.sync-secrets); } }
+    }
+    SettingRow {
+        title: "Özel Sunucu Adresi (Self-host)";
+        desc: "İsteğe bağlı. Boş bırakırsanız TurkoStream sunucusu kullanılır. Kendi sunucunuz için kaynak koddaki workers/turkostream-sync klasörünü Cloudflare'a ücretsiz kurabilirsiniz. https gerekir, http yalnızca bu bilgisayar için kabul edilir.";
+        VerticalLayout {
+            width: 400px;
+            HorizontalLayout {
+                spacing: 10px;
+                server := Field { text: Shell.sync-server; placeholder: "Varsayılan sunucu"; enabled: !Shell.sync-busy; accepted(t) => { Shell.sync-save-server(t); } }
+                Btn { label: "Kaydet"; enabled: server.text != Shell.sync-server && !Shell.sync-busy; clicked => { Shell.sync-save-server(server.text); } }
+            }
+        }
+    }
+    if Shell.sync-on: SettingRow {
+        title: "Bu cihazda eşitlemeyi kapat";
+        desc: root.leaving ? "Kod bu cihazdan silinecek. Not etmediyseniz ve başka cihazda yoksa kasaya bir daha ulaşılamaz." : "Bu cihazdaki veriler kalır. Kasa ve diğer cihazlar etkilenmez.";
+        if root.leaving: Btn { label: "Vazgeç"; clicked => { root.leaving = false; } }
+        Btn { label: root.leaving ? "Kodu sil ve kapat" : "Kapat"; kind: "danger"; enabled: !Shell.sync-busy; clicked => { if root.leaving { Shell.sync-forget(); } root.leaving = !root.leaving; } }
+    }
 }
 
 component SettingsPage inherits Rectangle {
@@ -2909,6 +3911,7 @@ component SettingsPage inherits Rectangle {
                 SettingsTab { icon: Ti.volume; label: "Ses"; selected: Shell.settings-tab == 2; clicked => { Shell.settings-tab = 2; } }
                 SettingsTab { icon: Ti.subtitles; label: "Altyazı"; selected: Shell.settings-tab == 3; clicked => { Shell.settings-tab = 3; } }
                 SettingsTab { icon: Ti.plugins; label: "Eklentiler"; selected: Shell.settings-tab == 4; clicked => { Shell.settings-tab = 4; } }
+                SettingsTab { icon: Ti.refresh; label: "Eşitleme"; selected: Shell.settings-tab == 10; clicked => { Shell.settings-tab = 10; } }
                 SettingsTab { icon: Ti.bolt; label: "Performans"; selected: Shell.settings-tab == 5; clicked => { Shell.settings-tab = 5; } }
                 SettingsTab { icon: Ti.shield; label: "Gizlilik"; selected: Shell.settings-tab == 6; clicked => { Shell.settings-tab = 6; } }
                 SettingsTab { icon: Ti.film; label: "Metadata"; selected: Shell.settings-tab == 8; clicked => { Shell.settings-tab = 8; } }
@@ -2949,6 +3952,15 @@ component SettingsPage inherits Rectangle {
                                     SettingRow { title: "Kaldığın yerden devam"; desc: "Yerel dosyalarda konumu hatırlar. Katalog içerikleri izleme geçmişinden devam eder."; Toggle { on: PlayerState.remember-position; toggled => { root.player-setting("remember-position"); } } }
         SettingRow { title: "Zaman çubuğu önizlemesi"; desc: "Yerel dosyalarda imleci çubuğun üzerinde tutunca önizleme gösterir. Ağ yayınlarında yalnızca süre görünür."; Toggle { on: Shell.seek-thumbs; toggled => { Shell.set-flag("seek-thumbs", !Shell.seek-thumbs); } } }
 
+                                }
+                                if Shell.settings-tab == 0: SettingRow {
+                                    title: "İndirme klasörü";
+                                    desc: Shell.dl-folder + (Shell.dl-free == "" ? "" : "  ·  " + Shell.dl-free);
+                                    HorizontalLayout {
+                                        spacing: Ts.space-2;
+                                        if Shell.dl-folder-set: Btn { label: "Varsayılan"; kind: "ghost"; clicked => { Shell.dl-default-folder(); } }
+                                        Btn { label: "Değiştir"; icon: Ti.folder; clicked => { Shell.dl-pick-folder(); } }
+                                    }
                                 }
                                 if Shell.settings-tab == 1: VerticalLayout {
                                     SettingRow {
@@ -3000,6 +4012,7 @@ component SettingsPage inherits Rectangle {
                                     SettingRow { title: "Ana sayfa önerileri"; desc: "Yüklü sağlayıcıların ana sayfa bölümlerini gösterir. Açıkken eklenti motoru uygulama açılışında arka planda başlar."; Toggle { on: Shell.home-recs; toggled => { Shell.set-flag("home-recs", !Shell.home-recs); } } }
                                     SettingRow { title: "Yalıtım"; desc: Shell.sandbox-degraded ? "Eklenti motoru AppContainer içinde, ancak süreç azaltma ilkesi uygulanamadı." : "Eklenti motoru ayrı bir JVM sürecinde, AppContainer yalıtımında çalışır; bayt kodu doğrulaması açıktır."; TsIcon { d: Ti.shield; size: 20px; color: Shell.sandbox-degraded ? Ts.danger : Ts.ok; } }
                                     SettingRow { title: "Depo ve eklenti yönetimi"; Btn { label: "Eklentiler"; clicked => { Shell.page = "plugins"; Shell.navigated("plugins"); } } }
+                                    SettingRow { title: "Stremio eklentileri ve TorBox"; desc: "TorBox hesabı, Stremio eklentileriyle aynı yerde yönetilir."; Btn { label: "Aç"; clicked => { Shell.plugin-repo = ""; Shell.plugin-kind = 1; Shell.page = "plugins"; Shell.navigated("plugins"); Shell.torbox-check(); } } }
                                 }
                                 if Shell.settings-tab == 5: VerticalLayout {
                                     SettingRow { title: "Hareketi azalt"; desc: "Uygulama hareketleri Windows ayarından bağımsızdır. Geçişleri ve vurguları kapatır."; Toggle { on: Ts.reduce-motion; toggled => { Shell.set-flag("reduce-motion", !Ts.reduce-motion); } } }
@@ -3007,9 +4020,31 @@ component SettingsPage inherits Rectangle {
                                     SettingRow { title: "Görsel önbelleği"; desc: "Kapak ve arka plan görselleri diskte saklanır (en fazla 300 MB). Şu an: " + Shell.cache-size; Btn { label: "Temizle"; clicked => { Shell.clear-cache(); } } }
                                 }
                                 if Shell.settings-tab == 6: VerticalLayout {
-                                    SettingRow { title: "Telemetri yok"; desc: "TurkoStream kullanım verisi toplamaz ve hiçbir yere göndermez. Ağ istekleri yalnızca sizin eklediğiniz depolara, eklentilerin sağlayıcılarına, görsellere, OpenSubtitles aramasına ve izin verdiğiniz çeviri hizmetlerine gider."; }
+                                    SettingRow { title: "Telemetri yok"; desc: "TurkoStream kullanım verisi toplamaz ve hiçbir yere göndermez. Ağ istekleri yalnızca sizin eklediğiniz depolara, eklentilerin sağlayıcılarına, görsellere, Stremio eklentilerinize, TorBox hesabınıza, OpenSubtitles aramasına ve izin verdiğiniz çeviri hizmetlerine gider. Discord durumu yalnızca siz açarsanız paylaşılır. Cihazlar arası eşitleme de yalnızca siz açarsanız çalışır, sunucuya şifreli gider. Birlikte İzle yalnızca siz lobi kurar ya da katılırsanız bağlanır: ad, oynayan içerik, konum ve açık kaynak adresi lobidekilere uçtan uca şifreli gider."; }
+                                    SettingRow { title: "Birlikte İzle"; desc: "Lobide görünen ad boşsa profil adı kullanılır. Doğrudan bağlantı kurulamazsa herkese açık aktarma sunucuları içeriği görmeden iletir. İsterseniz kendi iroh-relay adresinizi yazın."; }
+                                    VerticalLayout {
+                                        padding-bottom: 16px;
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            party-name := Field { text: Shell.party-name; placeholder: "Lobide görünen ad"; accepted => { Shell.party-save(party-name.text, party-relay.text); } }
+                                            party-relay := Field { text: Shell.party-relay; placeholder: "https:// aktarma sunucusu (isteğe bağlı)"; accepted => { Shell.party-save(party-name.text, party-relay.text); } }
+                                            Btn { h: 40px; label: "Kaydet"; kind: "primary"; enabled: party-name.text != Shell.party-name || party-relay.text != Shell.party-relay; clicked => { Shell.party-save(party-name.text, party-relay.text); } }
+                                        }
+                                    }
+                                    SettingRow { title: "Discord'da göster"; desc: "Oynattığınız içeriğin adını, bölümünü, kalan süresini ve herkese açık afişini bu bilgisayardaki Discord'a bildirir. Dosya yolu, kaynak adresi, eklenti adı ve anahtar gönderilmez."; Toggle { on: Shell.discord-rpc; toggled => { Shell.set-flag("discord-rpc", !Shell.discord-rpc); } } }
+                                    if Shell.discord-rpc: VerticalLayout {
+                                        spacing: 10px; padding-top: 12px; padding-bottom: 16px;
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            discord-id := Field { text: Shell.discord-app-id; placeholder: "Discord Application ID"; accepted(t) => { Shell.discord-save(t); } }
+                                            Btn { label: "Kaydet"; kind: "primary"; enabled: discord-id.text != Shell.discord-app-id; clicked => { Shell.discord-save(discord-id.text); } }
+                                            Btn { label: "Uygulama oluştur"; clicked => { Shell.discord-app-page(); } }
+                                        }
+                                        Text { text: Shell.discord-status; color: Ts.text-2; font-size: Ts.type-secondary; wrap: word-wrap; }
+                                    }
                                     SettingRow { title: "İzleme geçmişini temizle"; desc: "İzlemeye devam et ve izlendi işaretleri silinir."; Btn { label: "Temizle"; kind: "danger"; clicked => { Shell.clear-history(); } } }
                                 }
+                                if Shell.settings-tab == 10: SyncSettings {}
                                 if Shell.settings-tab == 9: VerticalLayout {
                                     SettingRow {
                                         title: "TurkoStream " + Shell.version;
@@ -3028,6 +4063,16 @@ component SettingsPage inherits Rectangle {
                                         spacing: 10px;
                                         Btn { label: "Kaydet"; kind: "primary"; enabled: token.text != ""; clicked => { Shell.tmdb-save(token.text); token.text = ""; } }
                                         Btn { label: "TMDB’yi kapat"; enabled: Shell.tmdb-enabled; clicked => { Shell.tmdb-save(""); token.text = ""; } }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: Ts.space-2; alignment: start; height: 28px;
+                                        Text { text: "Ücretsiz kişisel v3 API Key veya v4 Bearer Token buradan alınır:"; color: Ts.text-2; font-size: Ts.type-secondary; vertical-alignment: center; }
+                                        Action {
+                                            label: "themoviedb.org/settings/api sayfasını tarayıcıda aç";
+                                            width: tmdb-link.preferred-width + Ts.space-4;
+                                            tmdb-link := Text { text: "themoviedb.org/settings/api"; color: Ts.accent; font-size: Ts.type-secondary; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                            activate => { Shell.tmdb-key-page(); }
+                                        }
                                     }
                                     Text { text: Shell.tmdb-status; color: Ts.text; font-size: 13px; wrap: word-wrap; }
                                     Text { text: "This product uses the TMDB API but is not endorsed or certified by TMDB."; wrap: word-wrap; color: Ts.text-2; font-size: 13px; }
@@ -3084,8 +4129,17 @@ export component AppShell inherits Rectangle {
     callback player-setting(string);
     callback key(string, bool, bool, bool);
     public function grab() { fs.focus(); }
+    // The next tab of the bar, for a gamepad's shoulder buttons.
+    public function step-tab(by: int) {
+        root.dismiss();
+        root.go(root.tabs[mod(root.tab + by, root.tabs.length)]);
+    }
+    property <[string]> tabs: ["home", "search", "library", "plugins", "settings"];
+    property <string> tab-page: Shell.page == "detail" ? Shell.detail-from : Shell.page;
+    property <int> tab: root.tab-page == "search" ? 1 : root.tab-page == "library" ? 2 : root.tab-page == "plugins" ? 3 : root.tab-page == "settings" ? 4 : 0;
 
     property <bool> profile-open;
+    property <bool> profile-editing;
     property <string> page: Shell.page;
     property <bool> seen-plugins;
     property <bool> seen-settings;
@@ -3100,13 +4154,17 @@ export component AppShell inherits Rectangle {
     }
     property <length> caption-space: root.fullscreen ? 0px : 138px;
     property <bool> narrow: root.width < 900px;
+    property <bool> mark-only: root.width < 780px;
     changed visible => {
         if (!self.visible) { Shell.chrome-open = false; Shell.pick-open = false; root.profile-open = false; }
     }
     function dismiss() {
         root.profile-open = false;
+        root.profile-editing = false;
         Shell.pick-open = false;
         Shell.search-pick-open = false;
+        Shell.d-sources-show = false;
+        if (Shell.dl-show) { Shell.dl-close(); }
         fs.focus();
     }
 
@@ -3151,7 +4209,8 @@ export component AppShell inherits Rectangle {
             }
             if (e.text == Key.F11) { root.key(Key.F11, false, false, false); return accept; }
             if (e.text == Key.Escape) {
-                if (root.profile-open || Shell.pick-open || Shell.search-pick-open) { root.dismiss(); return accept; }
+                if (root.profile-editing) { root.profile-editing = false; return accept; }
+                if (root.profile-open || Shell.pick-open || Shell.search-pick-open || Shell.d-sources-show || Shell.dl-show) { root.dismiss(); return accept; }
                 if (Shell.page == "detail") { Shell.page = Shell.detail-from; return accept; }
                 if (Shell.page == "plugins" && Shell.plugin-repo != "") { Shell.close-repo(); return accept; }
                 if (Shell.page != "home") { root.go("home"); return accept; }
@@ -3196,14 +4255,17 @@ export component AppShell inherits Rectangle {
         // The outgoing page must never show through a newly selected title,
         // even when the warm path skips the loading state.
         loading := Presence { active: Shell.page == "detail" && Shell.d-loading; timing: Ts.d-detail; }
+        // Fades in with the title and out as its page fades in over it.
+        detail-veil := Presence { active: Shell.page == "detail"; timing: Ts.d-detail; }
         if Shell.page == "detail" && (Shell.d-loading || detail-page.progress < 1): Rectangle {
             background: Ts.bg;
             clip: true;
             if Shell.d-preview.width > 0: Image {
                 width: 100%; height: 100%; image-fit: cover; source: Shell.d-preview;
+                opacity: 0.7 * detail-veil.progress * (1 - detail-page.progress);
                 transform-scale: 1 + (Ts.effects-off ? 0 : 0.025 * loading.progress);
             }
-            Rectangle { background: Ts.loading-shade; }
+            Rectangle { background: Ts.loading-shade; opacity: 1 - detail-page.progress; }
             if loading.mounted: HorizontalLayout {
                 opacity: loading.progress;
                 width: 56px; height: 28px; spacing: 4px; alignment: center;
@@ -3254,7 +4316,8 @@ export component AppShell inherits Rectangle {
         // slot inset by 4px, then the wordmark, which never moves.
         brand-pill := Frost {
             x: 12px; y: 10px;
-            width: (brand.x - self.x) + brand.preferred-width + 18px;
+            // A narrow window keeps the mark alone: its place goes to the tabs.
+            width: root.mark-only ? 48px : (brand.x - self.x) + brand.preferred-width + 18px;
             height: 48px;
             background: Ts.glass-strong;
         }
@@ -3287,6 +4350,7 @@ export component AppShell inherits Rectangle {
             }
         }
         brand := Text {
+            visible: !root.mark-only;
             x: 62px;
             width: self.preferred-width;
             y: brand-pill.y; height: brand-pill.height;
@@ -3294,7 +4358,7 @@ export component AppShell inherits Rectangle {
             font-size: 18px; letter-spacing: -0.3px; color: Ts.text; vertical-alignment: center;
         }
         TopFloatingNav {
-            x: max(brand-pill.x + brand-pill.width + 12px, min((root.width - self.width) / 2, root.width - self.width - root.caption-space - (root.narrow ? 116px : 226px)));
+            x: max(brand-pill.x + brand-pill.width + (root.mark-only ? 8px : 12px), min((root.width - self.width) / 2, root.width - self.width - root.caption-space - (root.narrow ? 116px : 226px) - (Shell.kids ? 0px : party.width + 8px)));
             y: 8px;
             compact: root.width < 1260px;
             go(p) => { root.go(p); }
@@ -3314,6 +4378,12 @@ export component AppShell inherits Rectangle {
                 activate => { Shell.pick-query = ""; Shell.pick-open = true; Shell.open-picks(); }
             }
         }
+        party := Frost {
+            visible: !Shell.kids && (!root.fullscreen || !Shell.chrome-open);
+            width: party-badge.width; height: 40px; y: 14px;
+            x: root.width - self.width - 68px - root.caption-space - (Shell.page == "search" ? 0px : (root.narrow ? 40px : min(148px, root.width / 2 - 204px - root.caption-space)) + 8px);
+            party-badge := PartyBadge { x: 0; compact: root.width < 1500px; }
+        }
         if !root.fullscreen || !Shell.chrome-open: ProfileAvatar {
             x: root.width - 58px - root.caption-space; y: 14px;
             Action { label: Shell.profile-name; activate => { root.profile-open = true; } }
@@ -3321,6 +4391,9 @@ export component AppShell inherits Rectangle {
         if root.profile-open || Shell.pick-open: TouchArea { clicked => { root.dismiss(); } }
         profile-motion := Presence { active: root.profile-open; }
         if profile-motion.mounted: ProfilePopover {
+            max-h: root.height - 84px;
+            open: root.profile-open;
+            editing <=> root.profile-editing;
             transform-origin: { x: self.width - 24px, y: 0px };
             opacity: profile-motion.progress; transform-scale: profile-motion.scale;
             if !profile-motion.active: TouchArea {}
@@ -3333,8 +4406,9 @@ export component AppShell inherits Rectangle {
             opacity: picker-motion.progress; transform-scale: picker-motion.scale;
             if !picker-motion.active: TouchArea {}
             x: root.width - self.width - 16px; y: 68px;
-            width: 380px; height: min(540px, root.height - 84px);
-            title: "Ana sayfayı özelleştir"; reset-label: "Varsayılan";
+            width: 380px; height: min(620px, root.height - 84px);
+            open: Shell.pick-open;
+            home: true; title: "Ana sayfayı özelleştir"; reset-label: "Varsayılan";
             items: Shell.home-picks; count: Shell.pick-count; total: Shell.pick-total;
             query <=> Shell.pick-query;
             edited => { Shell.pick-query-changed(Shell.pick-query); }
@@ -3378,6 +4452,7 @@ export component AppShell inherits Rectangle {
                     background: so-ta.has-hover ? Ts.accent.brighter(0.08) : Ts.accent;
                     so-go := Text { text: "Bu konumu koru ve uyumlu kaynağa geç"; color: Ts.on-accent; font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-alignment: center; }
                     so-ta := TouchArea { clicked => { Shell.seek-offer-accept(); } }
+                    FocusTarget { hit => { Shell.seek-offer-accept(); } }
                 }
                 Rectangle {
                     width: 30px;
@@ -3387,6 +4462,7 @@ export component AppShell inherits Rectangle {
                     background: so-x.has-hover ? Ts.glass : transparent;
                     Text { text: "✕"; color: Ts.text-2; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
                     so-x := TouchArea { clicked => { Shell.seek-offer = ""; } }
+                    FocusTarget { hit => { Shell.seek-offer = ""; } }
                 }
             }
         }

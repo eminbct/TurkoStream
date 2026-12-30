@@ -21,6 +21,14 @@
 //! | RAVU-Lite-AR r4 + CAS  | 0.42    | 0.52    |
 //! | FSRCNNX x2 8 + deband  | 0.71    | 1.28    |
 //! | nlmeans light          | 0.33    | 0.55    |
+//!
+//! Chroma (2026-12-30, same card, bare libmpv, 1834x1032 output, whole frame):
+//!
+//! | set           | 1080p   | 4K SDR  | 4K PQ   |
+//! |---------------|---------|---------|---------|
+//! | none          | 0.22 ms | 0.69 ms | 0.85 ms |
+//! | CfL Lite      | 0.23    | 0.73    | 0.91    |
+//! | CfL           | 0.42    | 1.41    | 1.59    |
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -261,11 +269,25 @@ pub static FSRCNNX: Shader = Shader {
 };
 pub static NLMEANS: Shader =
     Shader { file: "nlmeans_light.glsl", src: include_str!("../../shaders/nlmeans_light.glsl"), compute: false, pass: "Non-local means" };
+/// Chroma upscaling guided by the luma plane (CfL). Hooks CHROMA, so it runs
+/// after the luma upscaler and brings the colour to that size, before CAS.
+pub static CFL: Shader = Shader {
+    file: "CfL_Prediction.glsl",
+    src: include_str!("../../shaders/CfL_Prediction.glsl"),
+    compute: false,
+    pass: "Chroma From Luma Prediction (Smoothing Chroma)",
+};
+pub static CFL_LITE: Shader = Shader {
+    file: "CfL_Prediction_Lite.glsl",
+    src: include_str!("../../shaders/CfL_Prediction_Lite.glsl"),
+    compute: false,
+    pass: "Chroma From Luma Prediction (Downscaling Luma)",
+};
 /// The RCAS pass of FSR 1.1, present only while `rcasEnable=1`.
 const FSR_RCAS_PASS: &str = "Super Resolution v1.1 (RCAS";
 
 #[cfg(test)]
-static ALL_SHADERS: [&Shader; 6] = [&FSR, &FSR_102, &CAS, &RAVU, &FSRCNNX, &NLMEANS];
+static ALL_SHADERS: [&Shader; 8] = [&FSR, &FSR_102, &CAS, &RAVU, &FSRCNNX, &NLMEANS, &CFL, &CFL_LITE];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Upscaler {
@@ -350,7 +372,7 @@ fn ensure_one_shader(dir: &Path, s: &'static Shader) -> std::io::Result<()> {
 }
 
 /// Write only the shaders actually used by `plan`, skipping any already verified
-/// this session (avoids writing/reading all 7 embedded shaders on first use).
+/// this session (avoids writing/reading every embedded shader on first use).
 pub fn ensure_plan_shaders(dir: &Path, plan: &Plan, installed: &mut HashSet<&'static str>) -> std::io::Result<()> {
     if plan.shaders.iter().all(|s| installed.contains(s.file) && dir.join(s.file).is_file()) {
         return Ok(());
@@ -419,6 +441,14 @@ pub struct Frame {
     pub hdr: bool,
     /// Motion (frame generation) is in the chain.
     pub motion: bool,
+    /// The colour planes are smaller than the luma plane (4:2:0, 4:2:2).
+    pub subsampled: bool,
+}
+
+/// `video-params/hw-pixelformat` (or `pixelformat` without hwdec) names a format
+/// with half-width colour planes.
+pub fn chroma_subsampled(format: &str) -> bool {
+    ["420", "422", "nv12", "nv21", "nv16", "p010", "p012", "p016", "p210", "p212", "p216"].iter().any(|f| format.contains(f))
 }
 
 impl Frame {
@@ -443,6 +473,8 @@ impl Frame {
 pub struct Caps {
     pub compute_broken: bool,
     pub shaders_broken: bool,
+    /// The newest and least important shader is the first suspect.
+    pub chroma_broken: bool,
 }
 
 /// Result of `Plan::check_passes` (file names, for the log/panel).
@@ -454,7 +486,7 @@ pub struct PassCheck {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
-    /// In hook order: denoise, upscaler, sharpening.
+    /// In hook order: denoise, upscaler, chroma, sharpening.
     pub shaders: Vec<&'static Shader>,
     pub upscaler: Option<Upscaler>,
     pub cas: Option<f32>,
@@ -472,6 +504,10 @@ impl Plan {
 
     pub fn uses_compute(&self) -> bool {
         self.shaders.iter().any(|s| s.compute)
+    }
+
+    pub fn has_chroma(&self) -> bool {
+        self.has(&CFL) || self.has(&CFL_LITE)
     }
 
     /// `glsl-shader-opts`: CAS strength, and FSR 1.1 in LUMA mode (chroma
@@ -531,6 +567,11 @@ impl Plan {
         if self.upscaler == Some(Upscaler::Fsr) && (self.rcas.is_some() || self.has(&FSR_102)) {
             parts.push("RCAS");
         }
+        if self.has(&CFL) {
+            parts.push("CfL");
+        } else if self.has(&CFL_LITE) {
+            parts.push("CfL Lite");
+        }
         if self.cas.is_some() {
             parts.push("CAS");
         }
@@ -559,8 +600,37 @@ pub fn smart_start(f: &Frame) -> Tier {
     }
 }
 
-/// Decide the picture pipeline. `smart_tier` is only read for the `Smart` profile.
-pub fn plan(s: &VisionSettings, f: &Frame, caps: Caps, smart_tier: Tier) -> Plan {
+/// The chroma upscaler for `profile` while the load governor stands at `load`.
+/// Original and Performance never pay for it. `Smart` moves its whole chain with
+/// `load`; Balanced and Quality keep theirs and give up only this.
+fn chroma(profile: Profile, f: &Frame, caps: Caps, load: Tier) -> Option<&'static Shader> {
+    if !f.subsampled || caps.compute_broken || caps.shaders_broken || caps.chroma_broken {
+        return None;
+    }
+    match (profile, load) {
+        (Profile::Original | Profile::Performance, _) | (_, Tier::Performance | Tier::Minimal) => None,
+        (Profile::Quality, Tier::Quality) => Some(&CFL),
+        _ => Some(&CFL_LITE),
+    }
+}
+
+/// The load governor `profile` needs, if any: `Smart` for its whole chain,
+/// Balanced and Quality for the chroma step alone.
+pub fn governor(s: &VisionSettings, f: &Frame, caps: Caps) -> Option<Governor> {
+    if !s.enabled || !f.known() {
+        return None;
+    }
+    let profile = Profile::parse(&s.profile);
+    if profile == Profile::Smart {
+        return Some(Governor::new(smart_start(f)));
+    }
+    let start = profile.tier()?;
+    chroma(profile, f, caps, start).map(|_| Governor::for_chroma(start))
+}
+
+/// Decide the picture pipeline. `load` is the governor's tier (`Quality` without
+/// one): the whole tier of `Smart`, only the chroma step of the other profiles.
+pub fn plan(s: &VisionSettings, f: &Frame, caps: Caps, load: Tier) -> Plan {
     let mut p = Plan::default();
     let profile = Profile::parse(&s.profile);
     // Unknown frame (no `video-params` yet): planning now would compile
@@ -568,7 +638,7 @@ pub fn plan(s: &VisionSettings, f: &Frame, caps: Caps, smart_tier: Tier) -> Plan
     if !s.enabled || profile == Profile::Original || !f.known() {
         return p;
     }
-    let tier = profile.tier().unwrap_or(smart_tier);
+    let tier = profile.tier().unwrap_or(load);
 
     // Upscaler: only when the picture is really being enlarged.
     let wanted = match s.upscaler.as_str() {
@@ -617,6 +687,7 @@ pub fn plan(s: &VisionSettings, f: &Frame, caps: Caps, smart_tier: Tier) -> Plan
         p.shaders.push(u.shader(caps));
     }
     p.upscaler = up;
+    p.shaders.extend(chroma(profile, f, caps, load));
 
     // The user's explicit strength is honoured everywhere (FSR's RCAS too);
     // "auto" follows the tier and the scale.
@@ -867,6 +938,8 @@ pub fn render_ms_from_passes(json: &str) -> Option<f64> {
 pub struct Governor {
     pub tier: Tier,
     start: Tier,
+    /// The lightest tier it may reach.
+    floor: Tier,
     bad: u32,
     good: u32,
     since_change: u32,
@@ -882,7 +955,23 @@ const UPGRADE_PROBATION: u32 = 15;
 
 impl Governor {
     pub const fn new(start: Tier) -> Self {
-        Self { tier: start, start, bad: 0, good: 0, since_change: 0, upgraded_at: None, upgrade_locked: false, ticks: 0 }
+        Self {
+            tier: start,
+            start,
+            floor: Tier::Minimal,
+            bad: 0,
+            good: 0,
+            since_change: 0,
+            upgraded_at: None,
+            upgrade_locked: false,
+            ticks: 0,
+        }
+    }
+
+    /// For a profile the user picked: only the chroma step moves, so it ends at
+    /// the tier without one and never counts as `exhausted` (Motion is not asked).
+    const fn for_chroma(start: Tier) -> Self {
+        Self { floor: Tier::Performance, ..Self::new(start) }
     }
 
     /// Discard in-flight overload streak after buffering, seek, or Motion filter
@@ -930,7 +1019,7 @@ impl Governor {
         }
 
         if self.bad >= 2 && self.since_change >= 2 {
-            let next = self.tier.lighter()?;
+            let next = self.tier.lighter().filter(|t| *t <= self.floor)?;
             if self.upgraded_at.is_some_and(|t| self.ticks - t <= UPGRADE_PROBATION) {
                 self.upgrade_locked = true;
             }
@@ -961,10 +1050,10 @@ mod tests {
         VisionSettings { enabled: true, profile: profile.into(), ..VisionSettings::default() }
     }
 
-    const SD: Frame = Frame { src_w: 854, src_h: 480, out_w: 1920, out_h: 1080, fps: 24.0, hdr: false, motion: false };
-    const HD: Frame = Frame { src_w: 1280, src_h: 720, out_w: 1920, out_h: 1080, fps: 30.0, hdr: false, motion: false };
-    const FHD: Frame = Frame { src_w: 1920, src_h: 1080, out_w: 1920, out_h: 1080, fps: 60.0, hdr: false, motion: false };
-    const UHD_HDR: Frame = Frame { src_w: 3840, src_h: 2160, out_w: 1920, out_h: 1080, fps: 24.0, hdr: true, motion: false };
+    const SD: Frame = Frame { src_w: 854, src_h: 480, out_w: 1920, out_h: 1080, fps: 24.0, hdr: false, motion: false, subsampled: true };
+    const HD: Frame = Frame { src_w: 1280, src_h: 720, out_w: 1920, out_h: 1080, fps: 30.0, hdr: false, motion: false, subsampled: true };
+    const FHD: Frame = Frame { src_w: 1920, src_h: 1080, out_w: 1920, out_h: 1080, fps: 60.0, hdr: false, motion: false, subsampled: true };
+    const UHD_HDR: Frame = Frame { src_w: 3840, src_h: 2160, out_w: 1920, out_h: 1080, fps: 24.0, hdr: true, motion: false, subsampled: true };
 
     fn names(p: &Plan) -> Vec<&'static str> {
         p.shaders.iter().map(|s| s.file).collect()
@@ -995,19 +1084,19 @@ mod tests {
         assert!(!perf.deband);
 
         let bal = plan(&on("balanced"), &SD, Caps::default(), Tier::Quality);
-        assert_eq!(names(&bal), ["ravu-lite-ar-r4.hook", "CAS.glsl"]);
+        assert_eq!(names(&bal), ["ravu-lite-ar-r4.hook", "CfL_Prediction_Lite.glsl", "CAS.glsl"]);
         assert_eq!(bal.shader_opts(), "CAS/Sharpness=0.25");
         assert!(bal.deband);
 
         let hq = plan(&on("quality"), &HD, Caps::default(), Tier::Quality);
-        assert_eq!(names(&hq), ["FSRCNNX_x2_8-0-4-1.glsl", "CAS.glsl"]);
+        assert_eq!(names(&hq), ["FSRCNNX_x2_8-0-4-1.glsl", "CfL_Prediction.glsl", "CAS.glsl"]);
         assert_eq!(hq.shader_opts(), "CAS/Sharpness=0.25");
-        assert_eq!(hq.label(), "FSRCNNX x2 + CAS + Deband");
+        assert_eq!(hq.label(), "FSRCNNX x2 + CfL + CAS + Deband");
 
         // Forcing FSR with a sharpness level still adds no CAS, and maps to RCAS stops.
         let forced = VisionSettings { upscaler: "fsr".into(), sharpness: "high".into(), ..on("quality") };
         let fp = plan(&forced, &SD, Caps::default(), Tier::Quality);
-        assert_eq!(names(&fp), ["FSR.glsl"]);
+        assert_eq!(names(&fp), ["FSR.glsl", "CfL_Prediction.glsl"]);
         assert_eq!(fp.rcas, Some(0.2));
         assert_eq!(fp.shader_opts(), "FSR/UpscaleMode=1,FSR/rcasEnable=1,FSR/Sharpness=0.2");
     }
@@ -1041,15 +1130,15 @@ mod tests {
         assert!(plan(&on("quality"), &Frame::default(), Caps::default(), Tier::Quality).is_noop());
 
         // 4K SDR -> 1080p downscale: auto sharpening is off (no pre-downscale aliasing).
-        let uhd_sdr = Frame { src_w: 3840, src_h: 2160, out_w: 1920, out_h: 1080, fps: 24.0, hdr: false, motion: false };
+        let uhd_sdr = Frame { src_w: 3840, src_h: 2160, out_w: 1920, out_h: 1080, fps: 24.0, hdr: false, motion: false, subsampled: true };
         let down = plan(&on("quality"), &uhd_sdr, Caps::default(), Tier::Quality);
         assert_eq!(down.cas, None);
-        assert!(down.shaders.is_empty());
+        assert_eq!(names(&down), ["CfL_Prediction.glsl"]);
         assert!(down.deband);
         // Explicit user override on downscale is still respected (CAS runs at POSTKERNEL).
         let down_manual = plan(&VisionSettings { sharpness: "low".into(), ..on("quality") }, &uhd_sdr, Caps::default(), Tier::Quality);
         assert_eq!(down_manual.cas, Some(0.25));
-        assert_eq!(names(&down_manual), ["CAS.glsl"]);
+        assert_eq!(names(&down_manual), ["CfL_Prediction.glsl", "CAS.glsl"]);
 
         // Monotonicity at 1:1 (1080p -> 1080p): Balanced never sharpens harder than Quality.
         let q1 = plan(&on("quality"), &FHD, Caps::default(), Tier::Quality);
@@ -1059,19 +1148,21 @@ mod tests {
         assert_eq!(p1.cas, None);
 
         // Exact 1.3x boundary falls back to FSR so FSRCNNX's strict `> 1.3` WHEN never idles.
-        let border = Frame { src_w: 1280, src_h: 720, out_w: 1664, out_h: 936, fps: 24.0, hdr: false, motion: false };
+        let border = Frame { src_w: 1280, src_h: 720, out_w: 1664, out_h: 936, fps: 24.0, hdr: false, motion: false, subsampled: true };
         assert_eq!(plan(&on("quality"), &border, Caps::default(), Tier::Quality).upscaler, Some(Upscaler::Fsr));
     }
 
     #[test]
     fn check_passes_detects_missing_and_unexpected_passes() {
         let p = plan(&on("quality"), &HD, Caps::default(), Tier::Quality);
+        let cfl = "Chroma From Luma Prediction (Smoothing Chroma)".to_owned();
         let ok = vec![
             "feature map 1".into(),
+            cfl.clone(),
             "FidelityFX Contrast Adaptive Sharpening (CAS) v1.2 (RGB, output resolution)".into(),
         ];
         assert_eq!(p.check_passes(&ok), PassCheck::default());
-        assert_eq!(p.check_passes(&["feature map 1".into()]).missing, vec!["CAS.glsl"]);
+        assert_eq!(p.check_passes(&["feature map 1".into(), cfl]).missing, vec!["CAS.glsl"]);
 
         let fsr_off = plan(&VisionSettings { upscaler: "fsr".into(), sharpness: "off".into(), ..on("performance") }, &HD, Caps::default(), Tier::Quality);
         let with_rcas = vec![
@@ -1125,7 +1216,7 @@ mod tests {
 
     #[test]
     fn broken_compute_or_shaders_fall_back_safely() {
-        let caps = Caps { compute_broken: true, shaders_broken: false };
+        let caps = Caps { compute_broken: true, ..Caps::default() };
         let p = plan(&on("balanced"), &SD, caps, Tier::Quality);
         assert_eq!(p.upscaler, Some(Upscaler::Fsr));
         assert!(!p.uses_compute());
@@ -1133,7 +1224,7 @@ mod tests {
         assert_eq!(p.shader_opts(), "", "1.0.2 has no options");
         assert_eq!(p.label(), "AMD FSR 1.0.2 + RCAS + Deband");
 
-        let caps = Caps { compute_broken: true, shaders_broken: true };
+        let caps = Caps { compute_broken: true, shaders_broken: true, ..Caps::default() };
         let p = plan(&VisionSettings { denoise: true, ..on("quality") }, &SD, caps, Tier::Quality);
         assert!(p.shaders.is_empty());
         assert!(p.deband, "deband is built into libplacebo, not a user shader");
@@ -1153,6 +1244,69 @@ mod tests {
     fn denoise_runs_first_and_not_twice() {
         let p = plan(&VisionSettings { denoise: true, ..on("quality") }, &SD, Caps::default(), Tier::Quality);
         assert_eq!(names(&p)[0], "nlmeans_light.glsl");
+    }
+
+    #[test]
+    fn chroma_follows_the_profile_at_every_size() {
+        let uhd = Frame { hdr: false, ..UHD_HDR };
+        for f in [SD, HD, FHD, uhd, UHD_HDR] {
+            let cfl = |profile: &str, caps: Caps| -> Vec<&str> {
+                names(&plan(&on(profile), &f, caps, Tier::Quality)).into_iter().filter(|n| n.starts_with("CfL")).collect()
+            };
+            assert!(cfl("original", Caps::default()).is_empty());
+            assert!(cfl("performance", Caps::default()).is_empty());
+            assert_eq!(cfl("balanced", Caps::default()), ["CfL_Prediction_Lite.glsl"]);
+            assert_eq!(cfl("smart", Caps::default()), ["CfL_Prediction_Lite.glsl"]);
+            assert_eq!(cfl("quality", Caps::default()), ["CfL_Prediction.glsl"]);
+            for caps in [
+                Caps { compute_broken: true, ..Caps::default() },
+                Caps { chroma_broken: true, ..Caps::default() },
+                Caps { shaders_broken: true, ..Caps::default() },
+            ] {
+                assert!(cfl("quality", caps).is_empty() && cfl("smart", caps).is_empty() && cfl("balanced", caps).is_empty());
+            }
+            // Nothing to upscale in 4:4:4 and RGB: its passes would not run.
+            assert!(!plan(&on("quality"), &Frame { subsampled: false, ..f }, Caps::default(), Tier::Quality).has_chroma());
+        }
+        // At native size: colour first, then the output-resolution sharpening.
+        assert_eq!(names(&plan(&on("quality"), &FHD, Caps::default(), Tier::Quality)), ["CfL_Prediction.glsl", "CAS.glsl"]);
+        // Losing it takes nothing else away.
+        let caps = Caps { chroma_broken: true, ..Caps::default() };
+        assert_eq!(names(&plan(&on("quality"), &HD, caps, Tier::Quality)), ["FSRCNNX_x2_8-0-4-1.glsl", "CAS.glsl"]);
+
+        for f in ["nv12", "p010", "yuv420p", "yuv420p10", "yuv422p10"] {
+            assert!(chroma_subsampled(f), "{f}");
+        }
+        for f in ["", "d3d11", "yuv444p", "yuv444p10", "gbrp", "rgb24", "bgra", "gray"] {
+            assert!(!chroma_subsampled(f), "{f}");
+        }
+    }
+
+    #[test]
+    fn a_picked_profile_gives_up_only_its_chroma_step_under_load() {
+        let (q, bad) = (on("quality"), sample(28.0, 0, 0));
+        let mut g = governor(&q, &HD, Caps::default()).unwrap();
+        let chain = |g: &Governor| names(&plan(&q, &HD, Caps::default(), g.tier));
+        assert_eq!(chain(&g), ["FSRCNNX_x2_8-0-4-1.glsl", "CfL_Prediction.glsl", "CAS.glsl"]);
+        g.tick(&bad, &bad);
+        g.tick(&bad, &bad);
+        assert_eq!(chain(&g), ["FSRCNNX_x2_8-0-4-1.glsl", "CfL_Prediction_Lite.glsl", "CAS.glsl"]);
+        g.tick(&bad, &bad);
+        g.tick(&bad, &bad);
+        assert_eq!(chain(&g), ["FSRCNNX_x2_8-0-4-1.glsl", "CAS.glsl"]);
+        for _ in 0..10 {
+            assert_eq!(g.tick(&bad, &bad), None, "nothing left to give");
+        }
+        assert!(!g.exhausted(), "Motion is not asked on behalf of a picked profile");
+
+        assert_eq!(governor(&on("balanced"), &HD, Caps::default()).unwrap().tier, Tier::Balanced);
+        assert_eq!(governor(&on("smart"), &HD, Caps::default()).unwrap().floor, Tier::Minimal);
+        // No chroma step, no sampling timer.
+        for p in ["original", "performance"] {
+            assert!(governor(&on(p), &HD, Caps::default()).is_none());
+        }
+        assert!(governor(&q, &Frame { subsampled: false, ..HD }, Caps::default()).is_none());
+        assert!(governor(&q, &HD, Caps { compute_broken: true, ..Caps::default() }).is_none());
     }
 
     #[test]
@@ -1180,7 +1334,7 @@ mod tests {
     fn shader_list_uses_platform_separator_and_shaders_are_embedded() {
         let p = plan(&on("balanced"), &SD, Caps::default(), Tier::Quality);
         let list = shader_list(Path::new("C:/x/shaders"), &p).unwrap();
-        assert_eq!(list.matches(LIST_SEP).count(), 1);
+        assert_eq!(list.matches(LIST_SEP).count(), 2);
         assert!(list.ends_with("CAS.glsl"));
         let bad = format!("C:/a{LIST_SEP}b");
         assert_eq!(shader_list(Path::new(&bad), &p), None);
@@ -1255,9 +1409,9 @@ mod tests {
 
     #[test]
     fn motion_skips_auto_cas_only_at_native_scale() {
-        let native = Frame { src_w: 1920, src_h: 1080, out_w: 1920, out_h: 1080, fps: 47.952, hdr: false, motion: true };
+        let native = Frame { src_w: 1920, src_h: 1080, out_w: 1920, out_h: 1080, fps: 47.952, hdr: false, motion: true, subsampled: true };
         let p = plan(&on("quality"), &native, Caps::default(), Tier::Quality);
-        assert!(p.cas.is_none() && p.shaders.is_empty(), "auto CAS at 1:1 under Motion");
+        assert!(p.cas.is_none() && names(&p) == ["CfL_Prediction.glsl"], "auto CAS at 1:1 under Motion");
         let p = plan(&on("quality"), &Frame { motion: false, ..native }, Caps::default(), Tier::Quality);
         assert!(p.cas.is_some(), "without Motion the 1:1 CAS stays");
         let explicit = VisionSettings { sharpness: "medium".into(), ..on("quality") };
@@ -1524,7 +1678,7 @@ mod tests {
 
         // 1. 720p -> 1080p: FSR RCAS off/low/medium/high + Original vs Quality (FSRCNNX+CAS+Deband)
         load(&src_720);
-        let f720 = Frame { src_w: 1280, src_h: 720, out_w: 1920, out_h: 1080, fps: 24.0, hdr: false, motion: false };
+        let f720 = Frame { src_w: 1280, src_h: 720, out_w: 1920, out_h: 1080, fps: 24.0, hdr: false, motion: false, subsampled: true };
         let (orig720, w, h, _, ms_orig) = capture("orig_720", &Plan::default());
         let mk_fsr = |sh: &str| plan(&VisionSettings { upscaler: "fsr".into(), sharpness: sh.into(), ..on("performance") }, &f720, Caps::default(), Tier::Quality);
         let (fsr_off, _, _, _, _) = capture("fsr_off", &mk_fsr("off"));
@@ -1550,7 +1704,7 @@ mod tests {
 
         // 2. 1080p RGB24 -> 1080p: POSTKERNEL CAS must execute and change pixels
         load(&src_rgb);
-        let frgb = Frame { src_w: 1920, src_h: 1080, out_w: 1920, out_h: 1080, fps: 24.0, hdr: false, motion: false };
+        let frgb = Frame { src_w: 1920, src_h: 1080, out_w: 1920, out_h: 1080, fps: 24.0, hdr: false, motion: false, subsampled: false };
         let (orig_rgb, _, _, _, _) = capture("orig_rgb", &Plan::default());
         let (cas_rgb, _, _, _, _) = capture("cas_rgb", &plan(&on("quality"), &frgb, Caps::default(), Tier::Quality));
         let d_rgb = mad(&cas_rgb, &orig_rgb);
@@ -1559,10 +1713,11 @@ mod tests {
 
         // 3. 4K SDR -> 1080p: auto plan must not run CAS
         load(&src_4k);
-        let f4k = Frame { src_w: 3840, src_h: 2160, out_w: 1920, out_h: 1080, fps: 24.0, hdr: false, motion: false };
+        let f4k = Frame { src_w: 3840, src_h: 2160, out_w: 1920, out_h: 1080, fps: 24.0, hdr: false, motion: false, subsampled: true };
         let p4k = plan(&on("quality"), &f4k, Caps::default(), Tier::Quality);
-        assert!(p4k.shaders.is_empty() && p4k.cas.is_none());
+        assert!(names(&p4k) == ["CfL_Prediction.glsl"] && p4k.cas.is_none());
         let (_, _, _, descs4k, _) = capture("down_4k", &p4k);
+        capture("down_4k_lite", &plan(&on("balanced"), &f4k, Caps::default(), Tier::Quality));
         assert!(!descs4k.iter().any(|d| d.contains("Contrast Adaptive Sharpening")), "CAS ran on 4K downscale: {descs4k:?}");
 
         let _ = std::fs::remove_dir_all(&root);

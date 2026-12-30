@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use serde::Deserialize;
 
 use crate::error::{LogErr, MpvError};
@@ -60,6 +62,20 @@ fn needs_demuxer_refresh_seek(embedded: bool, remote: bool, seekable: bool) -> b
     embedded && remote && seekable
 }
 
+/// The track the user sees as the second subtitle (`secondary-sid`), 0 for
+/// none. While set, the hidden pins of `bridge::subtitle::live` leave that mpv
+/// slot alone (`bridge::subtitle::dual`).
+static USER_SECONDARY: AtomicI64 = AtomicI64::new(0);
+
+pub(crate) fn user_secondary() -> Option<i64> {
+    Some(USER_SECONDARY.load(Ordering::SeqCst)).filter(|id| *id > 0)
+}
+
+/// Returns the track that was shown before.
+pub(crate) fn set_user_secondary(id: Option<i64>) -> Option<i64> {
+    Some(USER_SECONDARY.swap(id.unwrap_or(0), Ordering::SeqCst)).filter(|id| *id > 0)
+}
+
 // mpv marks both sid and secondary-sid selected. Only sid owns the UI,
 // replacement checks and manual sync. Demuxer pins use the explicit ids.
 pub(crate) fn primary_subtitle(tracks: &mut [TrackInfo], sid: Option<i64>) {
@@ -102,20 +118,29 @@ impl TracksService {
         } else {
             if mpv.get::<i64>("secondary-sid").ok() == Some(id) {
                 let _ = mpv.set::<&str>("secondary-sid", "no");
+                if user_secondary() == Some(id) {
+                    set_user_secondary(None);
+                }
             }
-            let embedded = Self::get_all(mpv)
-                .iter()
-                .any(|t| t.track_type == "sub" && t.id == id && !t.external);
             mpv.set::<&str>("sid", &id.to_string())?;
             mpv.set::<&str>("sub-visibility", "yes")?;
-            let remote = mpv.get::<bool>("demuxer-via-network").unwrap_or(false);
-            let seekable = mpv.get::<bool>("seekable").unwrap_or(false);
-            if needs_demuxer_refresh_seek(embedded, remote, seekable) {
-                crate::bridge::motion::note_seek();
-                mpv.command(&["seek", "0", "relative+exact"])
-                    .log_err("refresh embedded subtitle demuxer");
-            }
+            Self::refresh_after_pick(mpv, id);
             Ok(())
+        }
+    }
+
+    /// A remote embedded subtitle that was just selected has no packets before
+    /// the read position: have mpv read them.
+    pub fn refresh_after_pick(mpv: &MpvPlayer, id: i64) {
+        let embedded = Self::get_all(mpv)
+            .iter()
+            .any(|t| t.track_type == "sub" && t.id == id && !t.external);
+        let remote = mpv.get::<bool>("demuxer-via-network").unwrap_or(false);
+        let seekable = mpv.get::<bool>("seekable").unwrap_or(false);
+        if needs_demuxer_refresh_seek(embedded, remote, seekable) {
+            crate::bridge::motion::note_seek();
+            mpv.command(&["seek", "0", "relative+exact"])
+                .log_err("refresh embedded subtitle demuxer");
         }
     }
 

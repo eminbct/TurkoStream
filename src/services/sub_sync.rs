@@ -18,6 +18,8 @@ use rustfft::{num_complex::Complex, FftPlanner};
 use crate::services::fusion::sync::{self, Pcm, Source, FRAME, RATE};
 use crate::services::subtitle_extract::SubDoc;
 
+mod steps;
+
 /// Standard cinema / PAL / NTSC subtitle speed ratios (reuses Fusion's set).
 pub const FPS_RATES: [f64; 7] = [
     1.0,
@@ -628,6 +630,10 @@ pub async fn sync_standalone_subtitle_with(
         }
         let from_cache = next.is_some();
         let Some(t0) = next.or_else(|| probe.next()) else {
+            if probe.narrow() {
+                tracing::info!(starts = ?probe.planned(), "sub_sync: shifts found, narrowing down a cut");
+                continue;
+            }
             // Planned windows used up without a sure answer: a couple more
             // at a time, first around the playing position, then spread.
             if let (true, Some(n)) = (probe.can_extend(), near) {
@@ -775,6 +781,13 @@ impl WindowRead {
 /// Windows added per round while the ones read leave no verified answer.
 const EXTRA_WINDOWS: usize = 2;
 const EXTRA_ROUNDS: usize = 4;
+/// As far as it goes while the windows already share more than chance gives
+/// (`steps::promising`): a subtitle in parts needs a few windows per part.
+const HOPEFUL_ROUNDS: usize = 8;
+/// Reads that place the cuts of a piecewise answer, and the stretch without
+/// a window that is short enough to leave as it is.
+const NARROW_WINDOWS: usize = 6;
+const NARROW_S: f64 = 150.0;
 
 /// How long a run on a line without spare bandwidth follows the playback for
 /// audio the player already has.
@@ -1307,6 +1320,10 @@ impl<'a> Evidence<'a> {
     /// dense or noisy dialogue rarely gives one window a clear peak, but the
     /// right lag is the one all of them share.
     fn solve_now(&self) -> SyncPlan {
+        let steps = steps::solve(&self.windows);
+        if let Some(steps) = steps.as_ref().filter(|s| s.clear()) {
+            return SyncPlan::Piecewise { segments: steps.segments(self.cues) };
+        }
         let plan = self.solve_each();
         if self.windows.len() < 3 || matches!(plan, SyncPlan::Piecewise { .. }) {
             return plan;
@@ -1323,13 +1340,23 @@ impl<'a> Evidence<'a> {
         }
         tracing::info!(?j, "sub_sync: joint answer");
         if !j.clear(&self.windows, JOINT_GAP_LAST) {
-            return plan;
+            // Every window weighs the same here, and the answer is held
+            // against what the same windows give by chance.
+            return match steps.and_then(|s| s.single()) {
+                Some(offset_s) => SyncPlan::Offset { offset_s, matched: self.windows.len(), max_error_s: AFFINE_TOLERANCE_S },
+                None => plan,
+            };
         }
         if j.rate == 1.0 {
             SyncPlan::Offset { offset_s: j.shift_s, matched: j.windows, max_error_s: AFFINE_TOLERANCE_S }
         } else {
             SyncPlan::Affine { rate: j.rate, offset_s: j.shift_s, matched: j.windows, max_error_s: AFFINE_TOLERANCE_S }
         }
+    }
+
+    /// The shifts of a subtitle made for another cut, when the windows show one.
+    fn steps(&self) -> Option<steps::Steps> {
+        steps::solve(&self.windows).filter(steps::Steps::clear)
     }
 
     fn solve_each(&self) -> SyncPlan {
@@ -1371,6 +1398,8 @@ pub struct Probe<'a> {
     /// `(rate, shift)` the first clear window showed, for planning on the video timeline.
     map: Option<(f64, f64)>,
     rounds: usize,
+    /// Windows read to find where a cut lies.
+    narrowed: usize,
 }
 
 impl<'a> Probe<'a> {
@@ -1401,6 +1430,7 @@ impl<'a> Probe<'a> {
             replanned: None,
             map: None,
             rounds: 0,
+            narrowed: 0,
         })
     }
 
@@ -1426,7 +1456,7 @@ impl<'a> Probe<'a> {
 
     /// A window with dialogue the player holds now, apart from those tried.
     pub fn next_cached(&mut self, ranges: &[(f64, f64)]) -> Option<f64> {
-        if self.tried.len() >= MAX_WINDOWS + EXTRA_ROUNDS * EXTRA_WINDOWS {
+        if self.tried.len() >= MAX_WINDOWS + self.rounds.max(EXTRA_ROUNDS) * EXTRA_WINDOWS {
             return None;
         }
         let mut taken = self.avoid.clone();
@@ -1484,7 +1514,7 @@ impl<'a> Probe<'a> {
             }
         }
         let left = MAX_WINDOWS.saturating_sub(heard.len());
-        self.rounds = heard.len().saturating_sub(MAX_WINDOWS).div_ceil(EXTRA_WINDOWS).min(EXTRA_ROUNDS);
+        self.rounds = heard.len().saturating_sub(MAX_WINDOWS).div_ceil(EXTRA_WINDOWS).min(HOPEFUL_ROUNDS);
         self.queue = if left == 0 { Default::default() } else {
             plan_more(&self.moved(), self.duration_s, &self.avoid, self.reach, &self.tried, left, self.win_s).into()
         };
@@ -1493,14 +1523,20 @@ impl<'a> Probe<'a> {
     }
 
     pub fn can_extend(&self) -> bool {
-        self.rounds < EXTRA_ROUNDS && self.evidence.voiced() > 0
+        self.evidence.voiced() > 0
+            && (self.rounds < EXTRA_ROUNDS || (self.rounds < HOPEFUL_ROUNDS && steps::promising(&self.evidence.windows)))
     }
 
     /// Nothing more to gain from another window.
     pub fn decided(&self) -> bool {
         match self.solve_now() {
             plan @ SyncPlan::Piecewise { .. } => plan.verified(),
-            plan => plan.verified() && (self.evidence.voiced() < 3 || joint(&self.evidence.windows, self.duration_s).is_some_and(|j| j.gap >= JOINT_GAP)),
+            plan => {
+                plan.verified()
+                    && (self.evidence.voiced() < 3
+                        || joint(&self.evidence.windows, self.duration_s).is_some_and(|j| j.gap >= JOINT_GAP)
+                        || steps::solve(&self.evidence.windows).is_some_and(|s| s.single().is_some()))
+            }
         }
     }
 
@@ -1509,7 +1545,7 @@ impl<'a> Probe<'a> {
         self.evidence.solve_now()
     }
 
-    /// Low-confidence rescue, `EXTRA_ROUNDS` times: up to `count` more windows around `near`
+    /// Low-confidence rescue, `EXTRA_ROUNDS` times (`HOPEFUL_ROUNDS` when it pays): up to `count` more windows around `near`
     /// (the playing position: dialogue the viewer is on, and on a from-start
     /// host a cheaper read than a far one), independent of those already read.
     /// `false`: used up, no voiced evidence yet (a source that read
@@ -1533,6 +1569,45 @@ impl<'a> Probe<'a> {
         self.evidence.expect_more(next.len());
         self.queue = next.into();
         true
+    }
+
+    /// The shifts are known, but a cut could lie anywhere in minutes of
+    /// film: one more window inside the widest such stretch. `false`: every
+    /// cut is close enough, or the reads for it are used up.
+    pub fn narrow(&mut self) -> bool {
+        if self.narrowed >= NARROW_WINDOWS {
+            return false;
+        }
+        let Some(steps) = self.evidence.steps() else { return false };
+        for (from, to) in steps.open() {
+            if to - from < NARROW_S {
+                break;
+            }
+            let shift = steps.parts.iter().rev().find(|p| p.from < to - 1.0).map_or(0.0, |p| p.shift_s);
+            let moved: Vec<(f64, f64)> = self.cues.iter().map(|&(a, b)| (a + shift, b + shift)).collect();
+            let (mid, half) = ((from + to - self.win_s) * 0.5, (to - from - self.win_s) * 0.5);
+            let mut best: Option<(f64, f64)> = None;
+            let mut t = from + 1.0;
+            while t + self.win_s < to {
+                let free = !self.avoid.iter().any(|&(x, y)| t < y && t + self.win_s > x)
+                    && self.tried.iter().all(|r| (r - t).abs() >= self.win_s + 1.0);
+                let (covered, lines, _) = rhythm(&moved, t, t + self.win_s);
+                if free && covered >= 8.0 && lines >= 5 {
+                    let q = covered * (1.0 - 0.8 * (t - mid).abs() / half);
+                    if best.is_none_or(|b| q > b.1) {
+                        best = Some((t, q));
+                    }
+                }
+                t += PLAN_STEP_S;
+            }
+            if let Some((t, _)) = best {
+                self.narrowed += 1;
+                self.evidence.expect_more(1);
+                self.queue.push_back(t);
+                return true;
+            }
+        }
+        false
     }
 
     /// Record a window that failed to read (`WindowRead::Failed`).
@@ -3352,6 +3427,86 @@ mod tests {
         });
         std::fs::write(dir.join("rows.txt"), rows.join("\n")).unwrap();
         println!("rows={}", rows.len());
+    }
+
+    /// The films of `vad_bench` with subtitles of another cut: how much of
+    /// the dialogue ends up in place, and how often another film's subtitle
+    /// is given one. Prints one row per case; `KS_CUTBENCH=<folder>`.
+    #[test]
+    #[ignore = "needs KS_CUTBENCH"]
+    fn cut_bench() {
+        let dir = std::path::PathBuf::from(std::env::var("KS_CUTBENCH").expect("KS_CUTBENCH"));
+        let floats = |p: std::path::PathBuf| -> Vec<f32> { std::fs::read(p).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()?.file_name().into_string().ok()?.strip_suffix(".sil.f32").map(str::to_owned)).collect();
+        names.sort();
+        let subs: Vec<Vec<(f64, f64)>> = names.iter().map(|n| dialogue_spans(&crate::services::subtitle_extract::extract_doc_from_file(&dir.join(format!("{n}.srt")).to_string_lossy(), "", true).unwrap())).collect();
+        // (share of the film, shift from there on: video time = subtitle time + shift)
+        let cuts: [&[(f64, f64)]; 9] = [
+            &[(0.0, -5.9), (0.25, -3.2), (0.5, -0.7), (0.75, -0.3)],
+            &[(0.0, 0.0), (0.5, 12.0)],
+            &[(0.0, 2.0), (0.33, -28.0), (0.66, -61.0)],
+            &[(0.0, 1.0), (0.4, 6.0), (0.7, 3.0)],
+            &[(0.0, 0.0), (0.2, -3.0)],
+            &[(0.0, -20.0), (0.8, -12.0)],
+            &[(0.0, 4.0), (0.3, 1.5), (0.45, 9.0), (0.6, 14.0), (0.85, 8.0)],
+            &[(0.0, 0.0)],
+            &[(0.0, -9.0)],
+        ];
+        let rows: Vec<String> = std::thread::scope(|sc| {
+            let jobs: Vec<_> = (0..names.len()).flat_map(|i| [0, 1].map(|half| (i, half))).map(|(i, half)| {
+                let (dir, subs, names, cuts) = (&dir, &subs, &names, &cuts);
+                sc.spawn(move || {
+                    let sil = floats(dir.join(format!("{}.sil.f32", names[i])));
+                    let dur = sil.len() as f64 / 100.0;
+                    let solve = |cues: &[(f64, f64)]| -> (SyncPlan, usize, String) {
+                        let Some(mut p) = Probe::new_with(cues, dur, &[], Reach::Full, WIN_S, &[]) else { return (SyncPlan::unchanged(UnverifiedReason::NoReference, ""), 0, "-".into()) };
+                        let mut early = None;
+                        loop {
+                            let Some(t) = p.next() else {
+                                if p.narrow() || (p.can_extend() && !p.decided() && p.extend(dur * 0.1, EXTRA_WINDOWS)) { continue; }
+                                break;
+                            };
+                            let a = (t * 100.0) as usize;
+                            early = p.feed(Some((t, sil[a..(a + (WIN_S * 100.0) as usize).min(sil.len())].to_vec())));
+                            if early.is_some() { break; }
+                        }
+                        let s = steps::solve(&p.evidence.windows).map_or("-".into(), |s| {
+                            format!("odds={:.2} gain={:.2} part={:.2} lead={:.2} parts={}", s.odds, s.gain, s.parts.iter().map(|p| p.z).fold(f32::MAX, f32::min), s.parts.iter().map(|p| p.lead).fold(f32::MAX, f32::min), s.parts.len())
+                        });
+                        let n = p.tried().len();
+                        (early.unwrap_or_else(|| p.finish()), n, s)
+                    };
+                    let mut rows = Vec::new();
+                    if half == 0 {
+                        for (c, cut) in cuts.iter().enumerate() {
+                            let shift = |t: f64| cut.iter().rev().find(|p| p.0 * dur <= t).unwrap().1;
+                            // A line inside material the other cut lacks is not in its subtitle.
+                            let mut own: Vec<(f64, f64, f64)> = subs[i].iter().filter(|q| !cut.windows(2).any(|w| w[1].1 > w[0].1 && q.1 > w[1].0 * dur && q.0 < w[1].0 * dur + w[1].1 - w[0].1)).map(|&(a, b)| (a - shift(a), b - shift(a), a)).filter(|q| q.0 >= 0.0).collect();
+                            own.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            let moved: Vec<(f64, f64)> = own.iter().map(|q| (q.0, q.1)).collect();
+                            let (plan, n, s) = solve(&moved);
+                            let good = own.iter().filter(|q| (mapped(&plan, q.0) - q.2).abs() <= 0.5).count() as f64 / own.len() as f64;
+                            let before = own.iter().filter(|q| (q.0 - q.2).abs() <= 0.5).count() as f64 / own.len() as f64;
+                            rows.push(format!("RIGHT {} cut{c} before={before:.2} after={good:.2} {} reads={n} {s}", names[i], plan.summary()));
+                        }
+                    } else {
+                        let mut wrong: Vec<Vec<(f64, f64)>> = vec![subs[i].iter().rev().map(|&(a, b)| (dur - b, dur - a)).filter(|c| c.0 >= 0.0).collect()];
+                        for (_, s) in subs.iter().enumerate().filter(|(j, _)| *j != i) {
+                            for d in [0.0, 21.0, -57.0, 180.0, 400.0, -333.0, 755.0] {
+                                wrong.push(s.iter().map(|&(a, b)| (a + d, b + d)).filter(|c| c.0 >= 0.0).collect());
+                            }
+                        }
+                        for w in &wrong {
+                            let (plan, n, s) = solve(w);
+                            rows.push(format!("WRONG {} {} reads={n} {s}", names[i], if plan.verified() { format!("FALSE {}", plan.summary()) } else { "-".into() }));
+                        }
+                    }
+                    rows
+                })
+            }).collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+        });
+        for r in &rows { println!("{r}"); }
     }
 
     #[test]

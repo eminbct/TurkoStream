@@ -27,10 +27,31 @@ impl Default for ProfileSettings {
     }
 }
 
+/// What one profile chose for itself, kept while another one is in use.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProfilePrefs {
+    pub avatar_path: Option<std::path::PathBuf>,
+    pub preferred_audio_lang: String,
+    pub preferred_subtitle_lang: String,
+    pub remembered_sub_lang: String,
+    pub remembered_audio_lang: String,
+    pub secondary_sub_lang: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerSettings {
+    /// Name, colour and picture of the profile in use.
     #[serde(default)]
     pub profile: ProfileSettings,
+    /// Id of the profile in use (`profiles` in `catalog.db`). Empty = none was
+    /// opened yet by a build that has profiles.
+    #[serde(default)]
+    pub active_profile_id: String,
+    /// The choices of the other profiles, by id. Those of the one in use are the
+    /// fields of the same names below.
+    #[serde(default)]
+    pub profile_prefs: std::collections::HashMap<String, ProfilePrefs>,
     /// Current-user DPAPI ciphertext only. Empty disables TMDB.
     #[serde(default)]
     pub tmdb_sealed: Vec<u8>,
@@ -54,6 +75,10 @@ pub struct PlayerSettings {
     pub remembered_sub_lang: String,
     #[serde(default)]
     pub remembered_audio_lang: String,
+    /// Language of the second subtitle shown at the top ("en"), kept from the
+    /// last pick for the next file. Empty = off.
+    #[serde(default)]
+    pub secondary_sub_lang: String,
     #[serde(default)]
     pub volume_boost: bool,
     #[serde(default = "default_true")]
@@ -112,6 +137,23 @@ pub struct PlayerSettings {
     /// customised (the first few providers that have a home page).
     #[serde(default)]
     pub home_providers: Option<Vec<String>>,
+    /// What the home page shows; empty = titles from TMDB or Cinemeta.
+    #[serde(default)]
+    pub home_view: String,
+    /// Whose links those titles play first; empty = automatic.
+    #[serde(default)]
+    pub source_order: String,
+    /// Where those titles are played from: "" = automatic, "addons",
+    /// "plugins", "addon:<id>" or "cs3:<provider>".
+    #[serde(default)]
+    pub discover_source: String,
+    /// The user's own sync server; empty = the official one, once there is one.
+    /// The pairing code is sealed in `catalog.db`, never here.
+    #[serde(default)]
+    pub sync_server: String,
+    /// Account keys and private addon addresses travel in the encrypted vault too.
+    #[serde(default)]
+    pub sync_secrets: bool,
     /// Providers left out of the search, by provider name. Kept as exclusions so
     /// a newly installed provider is searched without another visit here.
     #[serde(default)]
@@ -138,6 +180,21 @@ pub struct PlayerSettings {
     /// Last window position, size, and display state (maximized / fullscreen).
     #[serde(default)]
     pub window: Option<WindowPlacement>,
+    /// Tell Discord what plays (`services::discord_rpc`); off until turned on.
+    #[serde(default)]
+    pub discord_rpc: bool,
+    /// The user's own Discord application id; public, not a secret.
+    #[serde(default)]
+    pub discord_app_id: String,
+    /// Where downloads go; empty: `TurkoStream` in the user's videos.
+    #[serde(default)]
+    pub download_dir: String,
+    /// Name shown to the others in a lobby; empty: the profile's.
+    #[serde(default)]
+    pub party_name: String,
+    /// The user's own iroh relay; empty: the public ones.
+    #[serde(default)]
+    pub party_relay: String,
 }
 
 /// Saved window geometry (in physical pixels for the normal floating bounds)
@@ -315,6 +372,7 @@ impl Default for PlayerSettings {
             preferred_subtitle_lang: String::new(),
             remembered_sub_lang: String::new(),
             remembered_audio_lang: String::new(),
+            secondary_sub_lang: String::new(),
             volume_boost: false,
             apply_embedded_styles: true,
             remember_selections: true,
@@ -325,6 +383,8 @@ impl Default for PlayerSettings {
             reduce_motion: false,
             low_effects: false,
             profile: ProfileSettings::default(),
+            active_profile_id: String::new(),
+            profile_prefs: std::collections::HashMap::new(),
             tmdb_sealed: Vec::new(),
             auto_next: false,
             seek_thumbs: true,
@@ -338,6 +398,11 @@ impl Default for PlayerSettings {
             language_chosen: false,
             controls_hide_secs: default_hide_secs(),
             home_providers: None,
+            home_view: String::new(),
+            source_order: String::new(),
+            discover_source: String::new(),
+            sync_server: String::new(),
+            sync_secrets: false,
             search_off: Vec::new(),
             display_profile: default_profile(),
             custom_color: [0; 4],
@@ -346,11 +411,42 @@ impl Default for PlayerSettings {
             smartskip: Default::default(),
             smart_sub: SmartSubSettings::default(),
             window: None,
+            discord_rpc: false,
+            discord_app_id: String::new(),
+            download_dir: String::new(),
+            party_name: String::new(),
+            party_relay: String::new(),
         }
     }
 }
 
 impl PlayerSettings {
+    /// Puts the language choices and the picture of the profile in use aside and
+    /// takes out those of `id`. A profile used for the first time starts with the
+    /// languages of the one before it, without its picture.
+    pub fn use_profile(&mut self, id: &str) {
+        let old = std::mem::replace(&mut self.active_profile_id, id.to_owned());
+        if old.is_empty() || old == id {
+            return;
+        }
+        let now = ProfilePrefs {
+            avatar_path: self.profile.avatar_path.take(),
+            preferred_audio_lang: self.preferred_audio_lang.clone(),
+            preferred_subtitle_lang: self.preferred_subtitle_lang.clone(),
+            remembered_sub_lang: self.remembered_sub_lang.clone(),
+            remembered_audio_lang: self.remembered_audio_lang.clone(),
+            secondary_sub_lang: self.secondary_sub_lang.clone(),
+        };
+        self.profile_prefs.insert(old, now);
+        let Some(p) = self.profile_prefs.remove(id) else { return };
+        self.profile.avatar_path = p.avatar_path;
+        self.preferred_audio_lang = p.preferred_audio_lang;
+        self.preferred_subtitle_lang = p.preferred_subtitle_lang;
+        self.remembered_sub_lang = p.remembered_sub_lang;
+        self.remembered_audio_lang = p.remembered_audio_lang;
+        self.secondary_sub_lang = p.secondary_sub_lang;
+    }
+
     fn config_path() -> std::path::PathBuf {
         crate::brand::config_dir().join("config.json")
     }
@@ -585,6 +681,26 @@ mod tests {
         settings.profile.avatar_path = Some("avatar.png".into());
         let back: PlayerSettings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert_eq!(back.profile, settings.profile);
+    }
+
+    #[test]
+    fn profiles_keep_their_own_languages_and_picture() {
+        let mut s = PlayerSettings { preferred_subtitle_lang: "tr".into(), ..PlayerSettings::default() };
+        s.profile.avatar_path = Some("a.png".into());
+        // The first profile ever opened takes what is already set.
+        s.use_profile("default");
+        assert_eq!((s.preferred_subtitle_lang.as_str(), s.profile_prefs.len()), ("tr", 0));
+        s.use_profile("p2");
+        assert_eq!((s.preferred_subtitle_lang.as_str(), s.profile.avatar_path.as_ref()), ("tr", None));
+        s.preferred_subtitle_lang = "en".into();
+        s.secondary_sub_lang = "de".into();
+        let mut s: PlayerSettings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        s.use_profile("default");
+        assert_eq!((s.preferred_subtitle_lang.as_str(), s.secondary_sub_lang.as_str()), ("tr", ""));
+        assert_eq!(s.profile.avatar_path, Some("a.png".into()));
+        s.use_profile("p2");
+        assert_eq!((s.preferred_subtitle_lang.as_str(), s.secondary_sub_lang.as_str()), ("en", "de"));
+        assert_eq!(s.active_profile_id, "p2");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 
 slint::slint! {
     #[edition = "1.19"]
-    import { HorizontalScroll, Ts, Presence, ContentTransition } from "../ui/ts.slint";
+    import { HorizontalScroll, Nav, Ts, Presence, ContentTransition } from "../ui/ts.slint";
     import { PosterCard } from "../ui/shell.slint";
     export component RailTest inherits Window {
         in property <length> limit: 1000px;
@@ -31,6 +31,7 @@ slint::slint! {
         in property <bool> scrolling;
         out property <bool> highlighted: poster.hot;
         public function select-poster() { poster.focus(); }
+        public function keys(on: bool) { Nav.shown = on; }
         poster := PosterCard { scrolling: root.scrolling; }
     }
 }
@@ -54,6 +55,9 @@ fn op109_rail_input_and_motion_preferences() {
     let rail = RailTest::new().unwrap();
     rail.window().dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
     rail.invoke_select_poster();
+    // Focus shows only once the keyboard or a gamepad moves it.
+    assert!(!rail.get_highlighted());
+    rail.invoke_keys(true);
     assert!(rail.get_highlighted());
     rail.set_scrolling(true);
     assert!(rail.get_highlighted());

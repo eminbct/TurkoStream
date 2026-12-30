@@ -71,6 +71,14 @@ fn build_shortcuts(custom: &HashMap<String, String>) -> ModelRc<ShortcutRow> {
 }
 
 /// Push persisted settings into the Settings surface.
+/// The languages mpv picks tracks by, from the next file on.
+pub(crate) fn apply_languages(app: &AppState, mpv: &MpvState) {
+    let Ok((audio, sub)) = app.with(|s, _| (s.preferred_audio_lang.clone(), s.preferred_subtitle_lang.clone())) else { return };
+    let Ok(m) = mpv.get() else { return };
+    m.set::<&str>("alang", &crate::util::mpv_lang_list(&audio)).log_err("set alang");
+    m.set::<&str>("slang", &crate::util::mpv_lang_list(&sub)).log_err("set slang");
+}
+
 pub(crate) fn push_settings(ui: &MainWindow, app_state: &Arc<AppState>) {
     let Ok(s) = app_state.with(|s, _| s.clone()) else { return };
     ui.set_ui_language(s.language.clone().into());
@@ -224,6 +232,7 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
         });
     }
     ui.on_open_release_page(crate::update::open_release_page);
+    sh.on_tmdb_key_page(crate::update::open_tmdb_key_page);
 }
 
 fn on_ui(ui: &MainWindow, f: fn(&MainWindow)) -> impl Fn() + 'static {

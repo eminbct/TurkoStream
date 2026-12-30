@@ -31,6 +31,8 @@ pub const LOAD_TIMEOUT: Duration = Duration::from_secs(45);
 const LOAD_PERMITS: usize = 2;
 /// Disjoint RPC id base for engine-side `webReply` declines (never collides with `next_id`).
 const WEB_REPLY_ID_BASE: u64 = 1 << 62;
+/// Id of every `kasCancel`; nobody waits for its answer.
+const CANCEL_ID: u64 = WEB_REPLY_ID_BASE - 1;
 /// Error prefix for every call ended by the engine process going away.
 const DEAD: &str = "motor kapandı";
 /// Any stdout line longer than this is dropped (its tail is skipped unread):
@@ -43,7 +45,20 @@ const MAX_UI_EVENT: usize = 512 << 10;
 const MAX_UI_DEPTH: usize = 48;
 const MAX_UI_NODES: usize = 20_000;
 
-type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+/// Told of each link (`false`) or subtitle (`true`) of a running `loadLinks`
+/// as the plugin finds it, ahead of the final answer that holds them all.
+/// Called on the stdout reader: it must only store and wake.
+pub type LinkSink = Arc<dyn Fn(bool, Value) + Send + Sync>;
+
+struct Waiter {
+    answer: oneshot::Sender<Result<Value, String>>,
+    links: Option<LinkSink>,
+}
+
+type Pending = Arc<StdMutex<HashMap<u64, Waiter>>>;
+/// Calls the engine can stop (`kasCancel`, compat agent `LinkStream`): long
+/// provider work nobody may be waiting for any more.
+const CANCELLABLE: [&str; 4] = ["loadLinks", "search", "load", "mainPage"];
 /// Open UI sessions per engine process (`conn id → session ids`), kept from the
 /// event stream itself so a screen shown before its RPC answer is counted too.
 type Sessions = Arc<StdMutex<HashMap<u64, HashSet<i64>>>>;
@@ -61,17 +76,25 @@ pub struct EngineEvent {
 }
 
 /// An RPC waiting for its answer. Dropping it (answer, timeout, write error,
-/// caller gone) removes the pending entry and ends the in-flight count.
+/// caller gone) removes the pending entry and ends the in-flight count; one
+/// given up on is stopped in the engine too (`cancel`).
 struct Ticket {
     id: u64,
     pending: Pending,
     inflight: Arc<AtomicUsize>,
+    cancel: Option<Arc<Mutex<Option<ChildStdin>>>>,
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        self.pending.lock().unwrap().remove(&self.id);
+        let waiting = self.pending.lock().unwrap().remove(&self.id).is_some();
         self.inflight.fetch_sub(1, Ordering::SeqCst);
+        let Some(stdin) = self.cancel.take().filter(|_| waiting) else { return };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let line = format!("{}\n", json!({ "id": CANCEL_ID, "method": "kasCancel", "params": { "tag": self.id } }));
+        rt.spawn(async move {
+            let _ = write_line(&stdin, line.as_bytes()).await;
+        });
     }
 }
 
@@ -400,8 +423,13 @@ impl Engine {
             let mut rd = BufReader::new(stdout);
             let mut reply_id = WEB_REPLY_ID_BASE;
             while let Some(line) = read_line_lossy(&mut rd).await {
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                let Ok(mut v) = serde_json::from_str::<Value>(&line) else { continue };
                 let Some(id) = v.get("id").and_then(Value::as_u64) else {
+                    if let Some((tag, sub, item)) = found_link(&mut v) {
+                        let sink = pd.lock().unwrap().get(&tag).and_then(|w| w.links.clone());
+                        if let Some(sink) = sink { sink(sub, item); }
+                        continue;
+                    }
                     if let Some(params) = web_decline(&v) {
                         let op = v.get("op").and_then(Value::as_str).unwrap_or("");
                         let host = v.get("url").and_then(Value::as_str).and_then(url_host);
@@ -425,8 +453,8 @@ impl Engine {
                     Some(e) if !e.is_null() => Err(e.get("message").and_then(Value::as_str).map_or_else(|| e.to_string(), str::to_string)),
                     _ => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
                 };
-                if let Some(tx) = pd.lock().unwrap().remove(&id) {
-                    let _ = tx.send(res);
+                if let Some(w) = pd.lock().unwrap().remove(&id) {
+                    let _ = w.answer.send(res);
                 }
             }
             al.store(false, Ordering::SeqCst);
@@ -438,8 +466,8 @@ impl Engine {
             }
             tokio::time::sleep(Duration::from_millis(200)).await; // let stderr drain
             let why = eb.lock().unwrap().clone();
-            for (_, tx) in pd.lock().unwrap().drain() {
-                let _ = tx.send(Err(format!("{DEAD}: {}", why.trim())));
+            for (_, w) in pd.lock().unwrap().drain() {
+                let _ = w.answer.send(Err(format!("{DEAD}: {}", why.trim())));
             }
         });
 
@@ -481,6 +509,11 @@ impl Engine {
 
     /// One RPC. Starts the JVM if needed; `plugin` (if any) is loaded first.
     pub async fn call(self: &Arc<Self>, plugin: Option<&Path>, method: &str, params: Value) -> Result<Value, String> {
+        self.call_with(plugin, method, params, None).await
+    }
+
+    /// [`Self::call`], with `links` told of each link as it is found.
+    pub async fn call_with(self: &Arc<Self>, plugin: Option<&Path>, method: &str, params: Value, links: Option<LinkSink>) -> Result<Value, String> {
         self.touch();
         let mut tries = 0;
         let (_ticket, rx) = loop {
@@ -491,7 +524,7 @@ impl Engine {
             let conn = self.live(&mut guard)?;
             // The engine may have restarted since the load (another plugin hung).
             if plugin.is_none_or(|pl| conn.loaded.contains_key(pl)) {
-                break self.send(conn, method, params).await?;
+                break self.send_with(conn, method, params, links).await?;
             }
             tries += 1;
             if tries == 2 {
@@ -513,11 +546,15 @@ impl Engine {
     /// One RPC to engine process `cid` only: a UI session lives in one
     /// process, so after a restart its actions must fail, not reach another.
     pub async fn call_on(self: &Arc<Self>, cid: u64, method: &str, params: Value) -> Result<Value, String> {
+        self.call_on_with(cid, method, params, None).await
+    }
+
+    pub async fn call_on_with(self: &Arc<Self>, cid: u64, method: &str, params: Value, links: Option<LinkSink>) -> Result<Value, String> {
         self.touch();
         let (_ticket, rx) = {
             let mut guard = self.conn.lock().await;
             let conn = guard.as_mut().filter(|c| c.id == cid && c.alive.load(Ordering::SeqCst)).ok_or_else(|| format!("{DEAD}: oturum kapandı"))?;
-            self.send(conn, method, params).await?
+            self.send_with(conn, method, params, links).await?
         };
         let out = Self::wait(rx, CALL_TIMEOUT).await;
         self.touch();
@@ -768,12 +805,18 @@ impl Engine {
     }
 
     async fn send(&self, conn: &mut Conn, method: &str, params: Value) -> Result<(Ticket, Answer), String> {
+        self.send_with(conn, method, params, None).await
+    }
+
+    async fn send_with(&self, conn: &mut Conn, method: &str, mut params: Value, links: Option<LinkSink>) -> Result<(Ticket, Answer), String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        conn.pending.lock().unwrap().insert(id, tx);
+        let (answer, rx) = oneshot::channel();
+        let cancel = CANCELLABLE.contains(&method).then(|| conn.stdin.clone());
+        if cancel.is_some() && params.is_object() { params["kasTag"] = json!(id); }
+        conn.pending.lock().unwrap().insert(id, Waiter { answer, links });
         self.inflight.fetch_add(1, Ordering::SeqCst);
         // From here on the ticket's drop undoes both, also on a write error.
-        let ticket = Ticket { id, pending: conn.pending.clone(), inflight: self.inflight.clone() };
+        let ticket = Ticket { id, pending: conn.pending.clone(), inflight: self.inflight.clone(), cancel };
         let line = format!("{}\n", json!({ "id": id, "method": method, "params": params }));
         write_line(&conn.stdin, line.as_bytes()).await?;
         Ok((ticket, rx))
@@ -893,6 +936,17 @@ async fn gated<T>(
 ) -> Result<T, tokio::time::error::Elapsed> {
     let _permit = sem.acquire().await.expect("load semaphore closed");
     tokio::time::timeout(limit, fut).await
+}
+
+/// A `kasLink` / `kasSub` line: the call it belongs to, whether it is a
+/// subtitle, and the item as the final answer will hold it.
+fn found_link(v: &mut Value) -> Option<(u64, bool, Value)> {
+    let sub = match v.get("event")?.as_str()? {
+        "kasLink" => false,
+        "kasSub" => true,
+        _ => return None,
+    };
+    Some((v.get("tag")?.as_u64()?, sub, v.get_mut("item")?.take()))
 }
 
 /// Returns `webReply` params to immediately decline an engine `webRequest` event
@@ -1058,12 +1112,22 @@ mod tests {
     }
 
     #[test]
+    fn found_links_are_told_from_ui_events() {
+        let mut v = json!({ "event": "kasSub", "tag": 7, "item": { "lang": "tr" } });
+        assert_eq!(found_link(&mut v), Some((7, true, json!({ "lang": "tr" }))));
+        let mut v = json!({ "event": "kasLink", "tag": 8, "item": { "url": "u" } });
+        assert_eq!(found_link(&mut v), Some((8, false, json!({ "url": "u" }))));
+        assert_eq!(found_link(&mut json!({ "event": "ui", "session": 1 })), None);
+        assert_eq!(found_link(&mut json!({ "event": "kasLink", "item": {} })), None);
+    }
+
+    #[test]
     fn ticket_drop_clears_pending_and_inflight() {
         let pending: Pending = Arc::default();
         let inflight = Arc::new(AtomicUsize::new(1));
         let (tx, _rx) = oneshot::channel();
-        pending.lock().unwrap().insert(9, tx);
-        drop(Ticket { id: 9, pending: pending.clone(), inflight: inflight.clone() });
+        pending.lock().unwrap().insert(9, Waiter { answer: tx, links: None });
+        drop(Ticket { id: 9, pending: pending.clone(), inflight: inflight.clone(), cancel: None });
         assert!(pending.lock().unwrap().is_empty());
         assert_eq!(inflight.load(Ordering::SeqCst), 0);
     }

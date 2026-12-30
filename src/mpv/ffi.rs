@@ -33,6 +33,8 @@ pub struct MpvFfi {
     pub observe_property: unsafe extern "C" fn(MpvHandle, u64, *const c_char, c_int) -> c_int,
     pub wait_event: unsafe extern "C" fn(MpvHandle, c_double) -> *mut MpvEvent,
     pub wakeup: unsafe extern "C" fn(MpvHandle),
+    pub hook_add: unsafe extern "C" fn(MpvHandle, u64, *const c_char, c_int) -> c_int,
+    pub hook_continue: unsafe extern "C" fn(MpvHandle, u64) -> c_int,
     // Log messages as events: Vision listens at error level for libplacebo
     // rejecting a user shader, and only while it has shaders loaded.
     pub request_log_messages: unsafe extern "C" fn(MpvHandle, *const c_char) -> c_int,
@@ -80,18 +82,13 @@ pub(crate) const LIB_CANDIDATES: &[&str] = &[
     "media/standard/libmpv-2.dll", "libmpv-2.dll", "binaries/libmpv-2.dll",
 ];
 #[cfg(windows)]
-const STANDARD: &str = "88504ee5560942a955405e99dfb5971368e4cf851321f36565bf2a667271db1b";
+pub(crate) const STANDARD: &str = "2955580b1d90a3942d07c3b3e201869e9ed3b5c26805f1980359fc89377aeb0b";
 #[cfg(windows)]
-const VSSCRIPT_SHA256: &str = "97c095603191daf0b3d4faf0f393fc2b267f0d1d8f3e09cb764f5162104dc775";
+const RIFE_MODEL_SHA256: &str = "272865839c49405985e58851e9ffaf49024c0d9509e14db5138dbd6403c9befb";
+/// `media/rife/rife.dll`, the engine behind libmpv's `rife` filter.
+/// Both DLLs come from the media build repository, see `THIRD_PARTY.md`.
 #[cfg(windows)]
-const LIBVAPOURSYNTH_SHA256: &str = "7085e291aa73fb60515b22fe87d0b76fa5b076cd069f2e49aebadf8b93bacb63";
-#[cfg(windows)]
-const SVPFLOW1_SHA256: &str = "ce598857f357c744d6880e428a2a81a6dab49f1bb31c9e6d4e1d7f4ca4ff2d0a";
-#[cfg(windows)]
-const SVPFLOW2_SHA256: &str = "b400f607ce4610c9930a8bd11de519906e6efaffb2e4b02778f2f4619e3fa8fa";
-
-#[cfg(windows)]
-static VS_READY: OnceLock<bool> = OnceLock::new();
+const RIFE_DLL_SHA256: &str = "ab9ea3ecdd3b4f7f03dc2b6ee52be1e6bb3ccf05696906d28825ee980afc9861";
 
 #[cfg(windows)]
 fn strip_verbatim(p: &std::path::Path) -> String {
@@ -99,133 +96,38 @@ fn strip_verbatim(p: &std::path::Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
 }
 
-/// Optional, outside the VapourSynth autoload directory. A missing model
-/// must never prevent the default interpolator from loading.
-pub(crate) fn rife_path() -> Option<String> {
+/// What `vf_rife` loads: absolute paths of files with the pinned hashes.
+#[derive(Debug)]
+pub(crate) struct RifeFiles {
+    pub dll: String,
+    pub model: String,
+    /// Open without write or delete sharing: nobody can put other files in
+    /// their place between this check and libmpv loading them.
+    _held: [std::fs::File; 2],
+}
+
+/// `media/rife` beside the exe, checked once. `None`: not there, or not ours.
+pub(crate) fn rife_files() -> Option<&'static RifeFiles> {
     #[cfg(windows)]
     {
-        let exe = std::env::current_exe().ok()?;
-        for root in exe.ancestors().skip(1).take(if cfg!(test) { 4 } else { 1 }) {
-            let root = root.canonicalize().ok()?;
-            let dll = "media/vapoursynth/rife/rife.dll";
-            if !root.join(dll).is_file() { continue; }
-            let _dll = verified_file(&root, dll, "36a25b471be88e6f915320c818022dc8657dd9beac22a8c3158bd7f4260cc410")?;
-            let model = "media/vapoursynth/rife/models/rife-v4.25-lite_ensembleFalse/flownet";
-            let _bin = verified_file(&root, &format!("{model}.bin"), "350a15e464bea5ad378e06c0fb43996e90a0d35653d5a6ef6bc980d832538fb7")?;
-            let _param = verified_file(&root, &format!("{model}.param"), "f750ec6723f05a800c8fb07ac0bf3537e741b6ff7fe61b3894e407bd10373a63")?;
-            return Some(strip_verbatim(&root.join(dll)));
-        }
+        static FILES: OnceLock<Option<RifeFiles>> = OnceLock::new();
+        FILES
+            .get_or_init(|| {
+                let root = std::env::current_exe().ok()?.parent()?.canonicalize().ok()?;
+                verify_rife(&root, RIFE_DLL_SHA256, RIFE_MODEL_SHA256)
+            })
+            .as_ref()
     }
+    #[cfg(not(windows))]
     None
 }
 
 #[cfg(windows)]
-fn verify_vapoursynth_root(root: &std::path::Path) -> Option<std::path::PathBuf> {
-    let vs_dir = root.join("media/vapoursynth");
-    if !vs_dir.join("python3.dll").is_file() || !vs_dir.join("python.exe").is_file() {
-        return None;
-    }
-    let vsscript_rel = if vs_dir.join("Lib/site-packages/vapoursynth/vsscript.dll").is_file() {
-        "media/vapoursynth/Lib/site-packages/vapoursynth/vsscript.dll"
-    } else if vs_dir.join("VSScript.dll").is_file() {
-        "media/vapoursynth/VSScript.dll"
-    } else {
-        return None;
-    };
-    let _vs = verified_file(root, vsscript_rel, VSSCRIPT_SHA256)?;
-    let _core = verified_file(
-        root,
-        "media/vapoursynth/Lib/site-packages/vapoursynth/libvapoursynth.dll",
-        LIBVAPOURSYNTH_SHA256,
-    )?;
-    let _svp1 = verified_file(
-        root,
-        "media/vapoursynth/Lib/site-packages/vapoursynth/plugins/svpflow1_vs.dll",
-        SVPFLOW1_SHA256,
-    )?;
-    let _svp2 = verified_file(
-        root,
-        "media/vapoursynth/Lib/site-packages/vapoursynth/plugins/svpflow2_vs.dll",
-        SVPFLOW2_SHA256,
-    )?;
-    Some(root.join(vsscript_rel))
-}
-
-/// Make the portable runtime's dependency directories loadable even when the
-/// process restricted its DLL search path (`SetDefaultDllDirectories`):
-/// `AddDllDirectory` covers `LOAD_LIBRARY_SEARCH_USER_DIRS`, and the front of
-/// `PATH` covers the legacy search used by `vf_vapoursynth`'s own loads.
-#[cfg(windows)]
-fn harden_vapoursynth_dll_dirs(root: &std::path::Path) {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn AddDllDirectory(dir: *const u16) -> *mut core::ffi::c_void;
-    }
-    let vs = root.join("media/vapoursynth");
-    let dirs = [vs.join("Lib/site-packages/vapoursynth"), vs];
-    let mut path = std::env::var_os("PATH").unwrap_or_default();
-    let mut front = std::ffi::OsString::new();
-    for dir in dirs.iter().filter(|d| d.is_dir()) {
-        let clean = strip_verbatim(dir);
-        let wide: Vec<u16> = std::ffi::OsStr::new(&clean).encode_wide().chain(Some(0)).collect();
-        // SAFETY: `wide` is a NUL-terminated absolute path that outlives the call.
-        if unsafe { AddDllDirectory(wide.as_ptr()) }.is_null() {
-            tracing::debug!(dir = %clean, "motion: AddDllDirectory failed");
-        }
-        front.push(&clean);
-        front.push(";");
-    }
-    front.push(&path);
-    path = front;
-    std::env::set_var("PATH", path);
-}
-
-/// Locate, verify, and configure the isolated portable VapourSynth + Open-SVPFlow
-/// runtime under `media/vapoursynth/`. Sets `VSSCRIPT_PATH` and clears global
-/// Python overrides so `libmpv`'s `vf_vapoursynth` bridge never depends on a
-/// system Python/VapourSynth installation.
-pub fn init_vapoursynth_env() -> bool {
-    #[cfg(windows)]
-    {
-        *VS_READY.get_or_init(|| {
-            let Ok(exe) = std::env::current_exe() else { return false };
-            let Some(exe_dir) = exe.parent().and_then(|p| p.canonicalize().ok()) else { return false };
-            #[cfg_attr(not(any(debug_assertions, test)), allow(unused_mut))]
-            let mut candidates = vec![exe_dir.clone()];
-            #[cfg(any(debug_assertions, test))]
-            {
-                let mut cur = exe_dir.as_path();
-                for _ in 0..4 {
-                    if let Some(parent) = cur.parent() {
-                        candidates.push(parent.to_path_buf());
-                        cur = parent;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            for root in candidates {
-                if let Some(vsscript) = verify_vapoursynth_root(&root) {
-                    let clean = strip_verbatim(&vsscript);
-                    harden_vapoursynth_dll_dirs(&root);
-                    std::env::set_var("VSSCRIPT_PATH", &clean);
-                    std::env::set_var("PYTHONNOUSERSITE", "1");
-                    std::env::set_var("PYTHONUTF8", "1");
-                    std::env::remove_var("PYTHONPATH");
-                    std::env::remove_var("PYTHONHOME");
-                    tracing::info!("motion: isolated VapourSynth + Open-SVPFlow runtime verified");
-                    return true;
-                }
-            }
-            tracing::debug!("motion: portable VapourSynth + Open-SVPFlow runtime not found");
-            false
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+fn verify_rife(root: &std::path::Path, dll_sha256: &str, model_sha256: &str) -> Option<RifeFiles> {
+    const DLL: &str = r"media\rife\rife.dll";
+    const MODEL: &str = r"media\rife\models\rife-4.25.lite-exits.gguf";
+    let held = [verified_file(root, DLL, dll_sha256)?, verified_file(root, MODEL, model_sha256)?];
+    Some(RifeFiles { dll: strip_verbatim(&root.join(DLL)), model: strip_verbatim(&root.join(MODEL)), _held: held })
 }
 
 #[cfg(windows)]
@@ -251,7 +153,6 @@ impl MpvFfi {
         if let Some(ffi) = FFI.get() { return Ok(ffi.clone()); }
         let _guard = START.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(ffi) = FFI.get() { return Ok(ffi.clone()); }
-        let _ = init_vapoursynth_env();
         #[cfg(windows)]
         let lib = LIB_CANDIDATES.iter().find_map(|name| Self::pinned(name, STANDARD));
         #[cfg(unix)]
@@ -291,6 +192,8 @@ impl MpvFfi {
                 get_property_string: *lib.get(b"mpv_get_property_string").map_err(|e| MpvError::symbol("mpv_get_property_string", e))?,
                 observe_property: *lib.get(b"mpv_observe_property").map_err(|e| MpvError::symbol("mpv_observe_property", e))?,
                 wait_event: *lib.get(b"mpv_wait_event").map_err(|e| MpvError::symbol("mpv_wait_event", e))?,
+                hook_add: *lib.get(b"mpv_hook_add").map_err(|e| MpvError::symbol("mpv_hook_add", e))?,
+                hook_continue: *lib.get(b"mpv_hook_continue").map_err(|e| MpvError::symbol("mpv_hook_continue", e))?,
                 wakeup: *lib.get(b"mpv_wakeup").map_err(|e| MpvError::symbol("mpv_wakeup", e))?,
                 request_log_messages: *lib.get(b"mpv_request_log_messages").map_err(|e| MpvError::symbol("mpv_request_log_messages", e))?,
                 free: *lib.get(b"mpv_free").map_err(|e| MpvError::symbol("mpv_free", e))?,
@@ -331,16 +234,42 @@ mod tests {
     }
 
     #[test]
-    fn vapoursynth_root_rejects_missing_or_tampered_files() {
-        let dir = std::env::temp_dir().join(format!("ks-vs-{}-{:?}", std::process::id(), std::thread::current().id()));
-        std::fs::create_dir_all(dir.join("media/vapoursynth/Lib/site-packages/vapoursynth/plugins")).unwrap();
-        let root = dir.canonicalize().unwrap();
-        assert!(verify_vapoursynth_root(&root).is_none());
-        std::fs::write(root.join("media/vapoursynth/python3.dll"), b"stub").unwrap();
-        std::fs::write(root.join("media/vapoursynth/python.exe"), b"stub").unwrap();
-        std::fs::write(root.join("media/vapoursynth/Lib/site-packages/vapoursynth/vsscript.dll"), b"bad").unwrap();
-        assert!(verify_vapoursynth_root(&root).is_none(), "tampered vsscript.dll must be rejected");
-        assert_eq!(strip_verbatim(std::path::Path::new(r"\\?\C:\foo\vsscript.dll")), r"C:\foo\vsscript.dll");
+    fn rife_files_needs_both_files_unlinked_and_unchanged() {
+        const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let dir = std::env::temp_dir().join(format!("ks-rife-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let real = dir.join("real/media/rife");
+        std::fs::create_dir_all(real.join("models")).unwrap();
+        let root = dir.join("real").canonicalize().unwrap();
+        let (dll, model) = (real.join("rife.dll"), real.join("models/rife-4.25.lite-exits.gguf"));
+        let check = |root: &std::path::Path| verify_rife(root, ABC, ABC);
+        assert!(check(&root).is_none(), "nothing there");
+        std::fs::write(&dll, b"abc").unwrap();
+        assert!(check(&root).is_none(), "no model");
+        std::fs::write(&model, b"abd").unwrap();
+        assert!(check(&root).is_none(), "another model");
+        std::fs::write(&model, b"abc").unwrap();
+        assert!(verify_rife(&root, "", ABC).is_none(), "no build is pinned");
+
+        let ok = check(&root).expect("both are ours");
+        for (path, file) in [(&ok.dll, &dll), (&ok.model, &model)] {
+            assert!(!path.starts_with(r"\\?\") && std::path::Path::new(path).is_absolute() && !path.contains('/'), "{path}");
+            assert_eq!(std::fs::read(path).unwrap(), b"abc");
+            // Held: neither changed nor replaced while the app runs.
+            assert!(std::fs::write(file, b"evil").is_err() && std::fs::remove_file(file).is_err());
+        }
+        drop(ok);
+        std::fs::write(&dll, b"evil").unwrap();
+        assert!(check(&root).is_none(), "tampered");
+        std::fs::write(&dll, b"abc").unwrap();
+
+        // The right files, reached through a directory junction.
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(other.join("media")).arg(dir.join("real").join("media")).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(other.join("media/rife/rife.dll").is_file());
+        assert!(check(&other.canonicalize().unwrap()).is_none(), "a junction");
+        std::fs::remove_dir(other.join("media")).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

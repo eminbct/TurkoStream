@@ -27,6 +27,8 @@ Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 [Files]
 Source: "{#StageDir}\plugins\*.cs3"; DestDir: "{localappdata}\TurkoStream\plugins"; Flags: ignoreversion
 Source: "{#StageDir}\install-repos.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall
+Source: "{#StageDir}\merge-repos.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
+Source: "{#StageDir}\vcruntime140.dll"; DestDir: "{tmp}"; Flags: deleteafterinstall
 Source: "{#StageDir}\catalog.db"; DestDir: "{tmp}"; Flags: deleteafterinstall
 Source: "{#StageDir}\repos.json"; DestDir: "{tmp}"; Flags: deleteafterinstall
 

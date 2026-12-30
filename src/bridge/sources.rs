@@ -130,7 +130,7 @@ pub fn twin_numbers(links: &[Value]) -> Vec<(usize, usize)> {
         .enumerate()
         .map(|(i, l)| {
             let t = title_of(l);
-            let mut group: Vec<(String, usize)> = links.iter().enumerate().filter(|(_, o)| title_of(o) == t).map(|(j, o)| (s(o, "url"), j)).collect();
+            let mut group: Vec<(String, usize)> = links.iter().enumerate().filter(|(_, o)| title_of(o) == t).map(|(j, o)| (link_id(o), j)).collect();
             group.sort();
             let n = group.iter().position(|(_, j)| *j == i).map_or(1, |p| p + 1);
             (n, group.len())
@@ -162,6 +162,87 @@ pub fn next_manual(cur: Option<&str>) -> Option<&'static str> {
     match cur {
         None | Some("") => Some(CYCLE[0]),
         Some(c) => CYCLE.iter().position(|x| *x == c).and_then(|p| CYCLE.get(p + 1).copied()),
+    }
+}
+
+/// A link of an online source (`catalog::remote`): its address is asked for
+/// when it plays, and never by a probe.
+pub fn is_lazy(l: &Value) -> bool {
+    l.get("lazy").is_some_and(Value::is_string)
+}
+
+/// The debrid service does not hold the file; playing it would mean a download.
+pub fn not_cached(l: &Value) -> bool {
+    l.get("cache").and_then(Value::as_str) == Some("missing")
+}
+
+/// How sure it is that the link plays at once: 0 it does (or it is an ordinary
+/// link), 1 the addon does not say, 2 it does not.
+fn cache_rank(l: &Value) -> u8 {
+    match l.get("cache").and_then(Value::as_str) {
+        Some("missing") => 2,
+        Some("unknown") => 1,
+        _ => 0,
+    }
+}
+
+/// The words a link of an addon is judged by: the file name and the addon's own
+/// lines, since the file of a season pack is often called just `S01E01.mkv`.
+fn release_words(l: &Value) -> Vec<String> {
+    let name = s(l, "name").to_lowercase();
+    // "film.ts" is a container, "Film.2024.TS.x264.mkv" a recording.
+    let name = name.strip_suffix(".ts").unwrap_or(&name);
+    format!("{name} {}", s(l, "about").to_lowercase())
+        .split(|c: char| !(c.is_alphanumeric() || c == '+')).filter(|w| !w.is_empty()).map(str::to_owned).collect()
+}
+
+/// Filmed in a cinema, a screener or a 3D picture: plays only when nothing
+/// else is there.
+fn unwanted(l: &Value) -> bool {
+    const WORDS: [&str; 22] = [
+        "cam", "camrip", "hdcam", "hqcam", "ts", "hdts", "tsrip", "telesync", "tc", "hdtc", "telecine",
+        "scr", "screener", "dvdscr", "bdscr", "webscr", "predvd", "3d", "hsbs", "htab", "sbs", "hou",
+    ];
+    is_lazy(l) && release_words(l).iter().any(|w| WORDS.contains(&w.as_str()))
+}
+
+pub fn is_remux(l: &Value) -> bool {
+    release_words(l).iter().any(|w| w == "remux" || w == "bdremux")
+}
+
+/// How far a link of an addon is from one that simply plays: 0 is a WEB-DL or
+/// BluRay encode (in 4K with HDR) of a moderate size. A Remux is not worse to
+/// look at, but it needs a much faster line. Ordinary links are all 0.
+fn effort(l: &Value) -> u8 {
+    const GB: u64 = 1 << 30;
+    if !is_lazy(l) { return 0; }
+    let words = release_words(l);
+    let has = |w: &[&str]| words.iter().any(|x| w.contains(&x.as_str()));
+    let pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
+    let size = l.get("size").and_then(Value::as_u64).unwrap_or(0);
+    let uhd = res_class(height(l)) == 5;
+    let mut out = 0;
+    if has(&["remux", "bdremux"]) { out += 5; } else if size > 40 * GB { out += 4; }
+    if has(&["upscaled", "upscale", "aiupscale"]) || pair("ai", "enhanced") { out += 8; }
+    if has(&["av1"]) { out += 2; }
+    let good = has(&["webdl", "bluray", "bdrip", "brrip", "remux", "bdremux"]) || pair("web", "dl") || pair("blu", "ray");
+    if !good { out += 1; }
+    if uhd && !has(&["hdr", "hdr10", "hdr10+", "hdr10plus"]) { out += 1; }
+    if uhd && (1..2 * GB).contains(&size) { out += 2; }
+    out
+}
+
+/// The place of the link's addon in the user's list.
+fn addon_rank(l: &Value) -> u64 {
+    l.get("rank").and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// What a link is recognized by while its list lives. A lazy link keeps its
+/// name when its address becomes known.
+pub fn link_id(l: &Value) -> String {
+    match l.get("lazy").and_then(Value::as_str) {
+        Some(key) => format!("lazy:{key}"),
+        None => s(l, "url"),
     }
 }
 
@@ -204,6 +285,12 @@ pub(super) fn family(l: &Value, audio: Option<&str>) -> String {
     digest((source, variant, s(l, "type"), audio, height(l)))
 }
 
+/// The place of the addon when the user wants their own order of the addons
+/// to decide, not the quality.
+fn lead_rank(l: &Value) -> u64 {
+    if l["lead"] == true { addon_rank(l) } else { 0 }
+}
+
 pub(super) fn ranked(links: &[Value], labels: &[Option<(String, bool)>], pref: Option<&str>,
     pinned: Option<&crate::services::settings::SourcePref>, last: Option<&str>, ranged: &[Option<bool>], bad: &[bool]) -> Vec<usize> {
     let audio = |i: usize| labels.get(i).and_then(Option::as_ref).map(|v| v.0.as_str());
@@ -216,7 +303,8 @@ pub(super) fn ranked(links: &[Value], labels: &[Option<(String, bool)>], pref: O
         let success = last.is_some_and(|v| v == family(l, audio(i)));
         let seek = seek_score(ranged, i);
         // For proven seekable sources, prefer resolution over passive history.
-        std::cmp::Reverse((!bad.get(i).copied().unwrap_or(false), seek, pin, seek != 2 && success, height(l), success))
+        let ease = std::cmp::Reverse((effort(l), addon_rank(l)));
+        std::cmp::Reverse((!not_cached(l), !unwanted(l), std::cmp::Reverse(cache_rank(l)), !bad.get(i).copied().unwrap_or(false), seek, pin, std::cmp::Reverse(lead_rank(l)), seek != 2 && success, height(l), ease, success))
     });
     indices
 }
@@ -230,6 +318,10 @@ pub fn host_of(l: &Value) -> String {
 /// host (without credentials), falling back to `l["source"]` only when the URL
 /// carries no host.
 pub fn failed_host_of(l: &Value) -> String {
+    // One dead source says nothing about the addon or the service behind it.
+    if is_lazy(l) {
+        return link_id(l);
+    }
     let url = s(l, "url");
     let url = url.trim();
     let url_host = if url.contains("://") {
@@ -248,6 +340,11 @@ pub fn height_of(l: &Value) -> i64 {
 /// How long a host that failed (refused, cut, 403) goes after the others.
 const HOST_TTL: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
+/// The same after an answer about one file (403 quota, 404, 410): the host
+/// itself works, so other titles on it are not held back for long.
+const REFUSED_TTL: std::time::Duration = std::time::Duration::from_secs(2 * 60);
+
+/// Host and the moment it is asked first again.
 static FAILED_HOSTS: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
 fn failed_hosts() -> std::sync::MutexGuard<'static, Vec<(String, std::time::Instant)>> {
@@ -261,9 +358,24 @@ pub fn note_host_failed(host: &str) {
     if host.is_empty() {
         return;
     }
+    hold_host(host, HOST_TTL);
+}
+
+/// [`note_host_failed`] by what the server said, when it said something.
+pub fn note_host_fault(host: &str, fault: Option<crate::services::stream_caps::Fault>) {
+    use crate::services::stream_caps::Fault;
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return;
+    }
+    hold_host(host, if matches!(fault, Some(Fault::Http(401 | 403 | 404 | 410))) { REFUSED_TTL } else { HOST_TTL });
+}
+
+fn hold_host(host: String, ttl: std::time::Duration) {
+    let now = std::time::Instant::now();
     let mut v = failed_hosts();
-    v.retain(|(h, at)| h != &host && at.elapsed() < HOST_TTL);
-    v.push((host, std::time::Instant::now()));
+    v.retain(|(h, until)| h != &host && *until > now);
+    v.push((host, now + ttl));
 }
 
 /// The user picked this host by hand: it is not held back any more.
@@ -274,7 +386,7 @@ pub fn note_host_ok(host: &str) {
 
 pub fn host_failed_recently(host: &str) -> bool {
     let host = host.trim().to_ascii_lowercase();
-    !host.is_empty() && failed_hosts().iter().any(|(h, at)| h == &host && at.elapsed() < HOST_TTL)
+    !host.is_empty() && failed_hosts().iter().any(|(h, until)| h == &host && *until > std::time::Instant::now())
 }
 
 /// [`host_failed_recently`] per link.
@@ -370,7 +482,7 @@ pub fn tags_of(l: &Value) -> Vec<String> {
     } else if has("hdrip") || text.contains("hd-rip") || text.contains("hd.rip") {
         out.push("HDRip".into());
     }
-    if has("remux") || has("bdremux") {
+    if has("remux") || has("bdremux") || (is_lazy(l) && is_remux(l)) {
         out.push("Remux".into());
     }
     if has("dv") || has("dovi") || text.contains("dolby vision") || text.contains("dolby.vision") {
@@ -414,10 +526,21 @@ pub fn tags_of(l: &Value) -> Vec<String> {
     } else if has("multi") {
         out.push("Multi".into());
     }
-    if let Some(size) = size_of(&name_src) {
+    let given = l.get("size").and_then(Value::as_u64).and_then(size_text);
+    // An addon gives the size of the file; a size in the name can be the pack's.
+    if let Some(size) = if is_lazy(l) { given.or_else(|| size_of(&name_src)) } else { size_of(&name_src).or(given) } {
         out.push(size);
     }
     out
+}
+
+fn size_text(bytes: u64) -> Option<String> {
+    let mb = bytes as f64 / f64::from(1 << 20);
+    match mb {
+        m if m >= 1024.0 => Some(format!("{:.1} GB", m / 1024.0)),
+        m if m >= 1.0 => Some(format!("{m:.0} MB")),
+        _ => None,
+    }
 }
 
 /// `2.54 GB` / `700 MB` as the provider wrote it.
@@ -566,6 +689,28 @@ pub fn display_title(l: &Value, show_title: Option<&str>) -> String {
     if src.is_empty() { title_of(l) } else { src }
 }
 
+/// The row of a link of an addon or TorBox: its title without what stands on
+/// its own (resolution, colour range, size), then the range and the size.
+pub fn facts(l: &Value) -> (String, String, String) {
+    let (mut rest, mut range, mut size) = (Vec::new(), Vec::new(), String::new());
+    for t in tags_of(l) {
+        match t.as_str() {
+            "DV" | "HDR" | "HDR10+" => range.push(t),
+            "SDR" => {}
+            _ if t.ends_with(" GB") || t.ends_with(" MB") => size = t,
+            _ if height(l) > 0 && (t == "4K" || t.strip_suffix('p').is_some_and(|n| n.parse::<u16>().is_ok())) => {}
+            _ => rest.push(t),
+        }
+    }
+    let title = if rest.is_empty() { s(l, "source") } else { rest.join(" · ") };
+    (title, range.join(" · "), size)
+}
+
+/// Known to be in the TorBox cache: it starts at once.
+pub fn is_cached(l: &Value) -> bool {
+    is_lazy(l) && l["cache"] == "ready"
+}
+
 /// The second line of a source row: audio label, the server the source names
 /// ("Download", "FSLv2", "PixelDrain", "10Gbps"; wrapper sites left out)
 /// unless the title already says it, and a stream type other than video.
@@ -619,6 +764,33 @@ pub struct Row {
     pub mirrors: usize,
     /// This row is another host of the file `Some(row idx)` stands for.
     pub mirror_of: Option<usize>,
+    /// Why the row is among the suggested ones; empty = it is not.
+    pub pick: &'static str,
+    /// Left out of the short list (shown with "all").
+    pub folded: bool,
+}
+
+/// A list of online sources longer than this is shown as its suggestions.
+const SHORT_LIST: usize = 6;
+
+/// The few links of `sorted` worth offering first: the one that plays by
+/// itself, the Remux beside it, a second one like the first, and a lighter one.
+fn suggestions(links: &[Value], sorted: &[usize], ok: impl Fn(usize) -> bool) -> Vec<(usize, &'static str)> {
+    let mut names = std::collections::HashSet::new();
+    let mut fit: Vec<usize> = sorted.iter().copied()
+        .filter(|&i| is_lazy(&links[i]) && ok(i) && !not_cached(&links[i]) && !unwanted(&links[i]))
+        .filter(|&i| mirror_key(&links[i], None).is_none_or(|k| names.insert(k)))
+        .collect();
+    if fit.iter().any(|&i| is_cached(&links[i])) { fit.retain(|&i| is_cached(&links[i])); }
+    let Some(&first) = fit.first() else { return Vec::new() };
+    let class = |i: usize| res_class(height(&links[i]));
+    let mut out = vec![(first, "En uyumlu")];
+    if !is_remux(&links[first]) {
+        out.extend(fit.iter().find(|&&i| class(i) == class(first) && is_remux(&links[i])).map(|&i| (i, "En yüksek kalite")));
+    }
+    out.extend(fit.iter().find(|&&i| i != first && class(i) == class(first) && !is_remux(&links[i])).map(|&i| (i, "Yedek")));
+    out.extend(fit.iter().find(|&&i| class(i) < class(first) && !is_remux(&links[i])).map(|&i| (i, "Daha az veri")));
+    out
 }
 
 fn res_name(h: i64) -> String {
@@ -629,18 +801,48 @@ fn res_name(h: i64) -> String {
     }
 }
 
+const NOT_CACHED: i64 = -1;
+const UNWANTED: i64 = -2;
+const SUGGESTED: i64 = -3;
+
 /// Health and seek class precede resolution. Keep mirror metadata for folding.
 pub fn order(links: &[Value], labels: &[Option<(String, bool)>], failed: &[bool], ranged: &[Option<bool>]) -> Vec<Row> {
     let mut idx: Vec<usize> = (0..links.len()).collect();
     let ok = |i: usize| !failed.get(i).copied().unwrap_or(false);
-    idx.sort_by_key(|i| (std::cmp::Reverse(ok(*i)), std::cmp::Reverse(seek_score(ranged, *i)), std::cmp::Reverse(height(&links[*i])), *i));
+    // Having been opened once does not move an online source up its list.
+    let seek = |i: usize| if is_lazy(&links[i]) { 1 } else { seek_score(ranged, i) };
+    idx.sort_by_cached_key(|&i| {
+        let l = &links[i];
+        (not_cached(l), unwanted(l), std::cmp::Reverse(ok(i)), std::cmp::Reverse(seek(i)), lead_rank(l), std::cmp::Reverse(height(l)), cache_rank(l), effort(l), addon_rank(l), i)
+    });
+    let picks = suggestions(links, &idx, ok);
+    let pick_of = |i: usize| picks.iter().find(|p| p.0 == i).map_or("", |p| p.1);
+    if !picks.is_empty() {
+        idx.retain(|&i| pick_of(i).is_empty());
+        idx.splice(0..0, picks.iter().map(|p| p.0));
+    }
+    let fold = !picks.is_empty() && links.len() > SHORT_LIST;
     let many_res = idx.iter().map(|i| height(&links[*i])).collect::<std::collections::HashSet<_>>().len() > 1;
     let mut rows: Vec<Row> = Vec::with_capacity(idx.len());
     let mut reps: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut last_h = None;
     for i in idx {
-        let h = height(&links[i]);
-        let header = if many_res && last_h != Some(h) { res_name(h) } else { String::new() };
+        // What is not cached is listed last, under one heading of its own.
+        let pick = pick_of(i);
+        let h = match &links[i] {
+            _ if !pick.is_empty() => SUGGESTED,
+            l if not_cached(l) => NOT_CACHED,
+            l if unwanted(l) => UNWANTED,
+            l => height(l),
+        };
+        let header = match h {
+            _ if last_h == Some(h) => String::new(),
+            SUGGESTED => "Önerilen".to_owned(),
+            NOT_CACHED => "Önbellekte yok".to_owned(),
+            UNWANTED => "Sinema çekimi veya 3D".to_owned(),
+            _ if many_res => res_name(h),
+            _ => String::new(),
+        };
         last_h = Some(h);
         let label = labels.get(i).and_then(Option::as_ref).map(|(a, _)| a.as_str());
         let mirror_of = mirror_key(&links[i], label).and_then(|k| match reps.get(&k) {
@@ -655,7 +857,7 @@ pub fn order(links: &[Value], labels: &[Option<(String, bool)>], failed: &[bool]
                 row.mirrors += 1;
             }
         }
-        rows.push(Row { idx: i, header, mirrors: 0, mirror_of });
+        rows.push(Row { idx: i, header, mirrors: 0, mirror_of, pick, folded: fold && pick.is_empty() });
     }
     // Other hosts of a file sit right under it.
     rows
@@ -677,34 +879,63 @@ pub(super) fn fallback_ranked(links: &[Value], labels: &[Option<(String, bool)>]
     let (h, lab) = (height(cur), label(current));
     let key = mirror_key(cur, lab);
     (0..links.len())
-        .filter(|i| *i != current && !failed.get(*i).copied().unwrap_or(false))
+        .filter(|i| *i != current && !failed.get(*i).copied().unwrap_or(false) && !not_cached(&links[*i]))
         .filter(|i| label(*i) == lab)
         .filter(|i| pos <= 30.0 || ranged.get(*i).copied().flatten() != Some(false))
         .min_by_key(|i| {
             let same = key.is_some() && mirror_key(&links[*i], label(*i)) == key;
-            (bad.get(*i).copied().unwrap_or(false), std::cmp::Reverse(seek_score(ranged, *i)), order.iter().position(|v| v == i).unwrap_or(usize::MAX), !same, height(&links[*i]) != h, std::cmp::Reverse(height(&links[*i])), *i)
+            (unwanted(&links[*i]), bad.get(*i).copied().unwrap_or(false), cache_rank(&links[*i]), std::cmp::Reverse(seek_score(ranged, *i)), order.iter().position(|v| v == i).unwrap_or(usize::MAX), !same, lead_rank(&links[*i]), height(&links[*i]) != h, std::cmp::Reverse(height(&links[*i])), effort(&links[*i]), addon_rank(&links[*i]), *i)
         })
 }
 
 /// A source that keeps starving the buffer: the link to move to, and whether
 /// it is certainly the same file (same release name and height, so playback
 /// continues unchanged). Only another healthy host, same audio label, never a
-/// lower resolution. `None` = nothing better to offer.
+/// lower resolution: the same file first, then the same class, then a higher
+/// one. `None` = nothing better to offer.
 pub fn slow_alternative(links: &[Value], labels: &[Option<(String, bool)>], current: usize, failed: &[bool], ranged: &[Option<bool>], pos: f64, bad: &[bool]) -> Option<(usize, bool)> {
-    let i = fallback_with(links, labels, current, failed, ranged, pos, bad)?;
-    if bad.get(i).copied().unwrap_or(false) || failed_host_of(&links[i]) == failed_host_of(links.get(current)?) {
-        return None;
-    }
+    let cur = links.get(current)?;
     let label = |k: usize| labels.get(k).and_then(Option::as_ref).map(|(a, _)| a.as_str());
-    let key = mirror_key(&links[current], label(current));
-    let same = key.is_some() && mirror_key(&links[i], label(i)) == key;
-    Some((i, same))
+    let (key, host, class) = (mirror_key(cur, label(current)), failed_host_of(cur), res_class(height(cur)));
+    let same = |i: usize| key.is_some() && mirror_key(&links[i], label(i)) == key;
+    // Leaving for a lazy link is not offered: whether it is faster cannot be
+    // known without opening it.
+    let usable = |i: usize| !is_lazy(&links[i]) && !failed.get(i).copied().unwrap_or(false) && !bad.get(i).copied().unwrap_or(false) && failed_host_of(&links[i]) != host;
+    let pick = |fits: &dyn Fn(usize) -> bool| {
+        let out: Vec<bool> = (0..links.len()).map(|i| !usable(i) || !fits(i)).collect();
+        fallback_with(links, labels, current, &out, ranged, pos, bad)
+    };
+    let i = pick(&same)
+        .or_else(|| pick(&|i| res_class(height(&links[i])) == class))
+        .or_else(|| pick(&|i| res_class(height(&links[i])) > class))?;
+    Some((i, same(i)))
+}
+
+/// Resolution class of a reported height. Cropped pictures count as what they
+/// are sold as (3840x1600 is 4K, 1920x800 is 1080p); 0 = unknown.
+fn res_class(h: i64) -> u8 {
+    match h {
+        1500.. => 5,
+        1100.. => 4,
+        740.. => 3,
+        500.. => 2,
+        1.. => 1,
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_users_own_addon_order_beats_quality_only_when_asked() {
+        let mk = |rank: u64, q: i64, lead: bool| json!({ "name": format!("Film {q}p"), "url": format!("https://a{rank}.example/{q}.mkv"), "quality": q, "rank": rank, "lead": lead });
+        let first = |lead: bool| ranked(&[mk(1, 2160, lead), mk(0, 1080, lead)], &[None, None], None, None, None, &[], &[])[0];
+        assert_eq!(first(false), 0, "kalite önce");
+        assert_eq!(first(true), 1, "ilk addon önce");
+    }
 
     #[test]
     fn slow_alternative_is_another_healthy_host_and_flags_the_same_file() {
@@ -717,6 +948,21 @@ mod tests {
         // A different release is offered, never as the same file.
         let (i, same) = slow_alternative(&[links[0].clone(), links[2].clone()], &[], 0, &[], &[], 600.0, &[false; 2]).unwrap();
         assert_eq!((i, same), (1, false));
+    }
+
+    #[test]
+    fn slow_alternative_never_lowers_the_resolution() {
+        let mk = |n: &str, src: &str, q: i64| json!({ "name": format!("{src} {n}"), "source": src, "url": format!("https://{src}.example/v.mkv"), "quality": q });
+        let links = vec![mk("Film.2160p.A", "slow", 2160), mk("Film.C", "mega", 674), mk("Film.2160p.B", "other", 1600), mk("Film.D", "nameless", 0)];
+        // The known-seekable 674p link must not win over the unknown 4K one.
+        let ranged = [Some(true), Some(true), None, Some(true)];
+        assert_eq!(slow_alternative(&links, &[], 0, &[], &ranged, 600.0, &[]), Some((2, false)));
+        assert_eq!(slow_alternative(&[links[0].clone(), links[1].clone(), links[3].clone()], &[], 0, &[], &[], 600.0, &[]), None);
+        // From a small picture a larger one is only the last resort.
+        assert_eq!(slow_alternative(&[links[1].clone(), links[0].clone(), mk("Film.720p", "third", 720)], &[], 0, &[], &[Some(true), Some(true), None], 600.0, &[]), Some((2, false)));
+        // A mirror on the slow host itself does not hide the next candidate.
+        let twin = mk("Film.2160p.A", "slow", 2160);
+        assert_eq!(slow_alternative(&[links[0].clone(), twin, links[2].clone()], &[], 0, &[], &[], 600.0, &[]), Some((2, false)));
     }
 
 
@@ -948,6 +1194,58 @@ mod tests {
         let bare_fsl = m("HubCloud • FSLv2 • 27.8 GB", "HDHub4u", 2160);
         assert_eq!(display_title(&bare_fsl, None), "FSLv2 · 27.8 GB");
         assert_eq!(display_detail(&bare_fsl, None), "");
+    }
+
+    fn online(name: &str, q: i64, gb: u64, cache: &str, rank: u64) -> Value {
+        json!({ "lazy": name, "url": format!("lazy:{name}"), "name": name, "source": "A", "quality": q, "size": gb << 30, "cache": cache, "rank": rank })
+    }
+
+    #[test]
+    fn the_cached_4k_that_simply_plays_is_first() {
+        let l = vec![
+            online("Film.2024.2160p.HDCAM.x264.mkv", 2160, 5, "ready", 0),
+            online("Film.2024.2160p.BluRay.REMUX.DV.HDR.HEVC.mkv", 2160, 70, "ready", 0),
+            online("Film.2024.1080p.WEB-DL.x264.mkv", 1080, 6, "ready", 0),
+            online("Film.2024.2160p.WEB-DL.HDR.HEVC-late.mkv", 2160, 18, "ready", 1),
+            online("Film.2024.2160p.WEB-DL.HDR.HEVC-gone.mkv", 2160, 18, "missing", 0),
+            online("Film.2024.2160p.WEB-DL.HDR.HEVC-first.mkv", 2160, 20, "ready", 0),
+            online("Film.2024.3D.HSBS.2160p.BluRay.HDR.mkv", 2160, 20, "ready", 0),
+            online("Film.2024.720p.WEB-DL.x264.mkv", 720, 2, "ready", 0),
+        ];
+        let none = vec![None; l.len()];
+        let play = ranked(&l, &none, None, None, None, &[], &[]);
+        assert_eq!(play[..4], [5, 3, 1, 2], "the user's first addon, then the next; the Remux after them");
+        assert_eq!(play[7], 4, "not cached is never before the others: {play:?}");
+
+        let rows = order(&l, &none, &[false; 8], &[]);
+        let top: Vec<_> = rows.iter().take_while(|r| !r.pick.is_empty()).map(|r| (r.idx, r.pick)).collect();
+        assert_eq!(top, [(5, "En uyumlu"), (1, "En yüksek kalite"), (3, "Yedek"), (2, "Daha az veri")]);
+        assert_eq!(rows[0].header, "Önerilen");
+        assert!(rows[..4].iter().all(|r| !r.folded) && rows[4..].iter().all(|r| r.folded));
+        assert_eq!(rows.iter().map(|r| r.idx).collect::<std::collections::HashSet<_>>().len(), 8, "nothing is lost");
+        // What failed is not suggested, and the next one takes its place.
+        let mut failed = [false; 8];
+        failed[5] = true;
+        assert_eq!(order(&l, &none, &failed, &[])[0].idx, 3);
+
+        // No 4K: the 1080p. Only a recording: still something to play.
+        assert_eq!(ranked(&[l[7].clone(), l[2].clone(), l[0].clone()], &none[..3], None, None, None, &[], &[]), [1, 0, 2]);
+        assert_eq!(ranked(&l[..1], &none[..1], None, None, None, &[], &[]), [0]);
+    }
+
+    #[test]
+    fn recordings_and_remuxes_are_told_by_whole_words() {
+        let bare = |n: &str| online(n, 1080, 4, "ready", 0);
+        for n in ["Film.2024.HDTS.x264", "Film 2024 TS 1080p.mkv", "Film.DVDSCR.mkv"] { assert!(unwanted(&bare(n)), "{n}"); }
+        for n in ["film.ts", "Camelot.S01E01.WEB-DL.mkv", "Tsotsi.2005.BluRay.mkv"] { assert!(!unwanted(&bare(n)), "{n}"); }
+        // The file of a pack says nothing, the addon's own lines do.
+        let mut pack = bare("S01E01.mkv");
+        pack["about"] = "Show S01 2160p BluRay REMUX 💾 400 GB".into();
+        assert!(is_remux(&pack));
+        assert_eq!(facts(&pack), ("Remux".into(), String::new(), "4.0 GB".into()));
+        // The ordinary sources of a plugin are left as they were.
+        assert!(!unwanted(&m("Film CAM", "X", 1080)));
+        assert_eq!(effort(&m("Film REMUX", "X", 2160)), 0);
     }
 
     #[test]

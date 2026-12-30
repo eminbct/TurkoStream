@@ -1,4 +1,4 @@
-import { Ts, NoticePresence, ContentTransition } from "ts.slint";
+import { Ts, NoticePresence, ContentTransition, FocusTarget } from "ts.slint";
 import { Theme } from "theme.slint";
 import { Ic, AppIcon } from "icons.slint";
 import { CtrlButton, HSlider, MenuItem, MenuSurface, Switch, SettingToggleRow, SettingNavRow, SettingSliderRow, TextButton, VScroll, RailItem } from "widgets.slint";
@@ -226,6 +226,7 @@ export component SettingsPanel inherits Rectangle {
                                     for p in root.eq-presets: TouchArea {
                                         height: 26px; width: 52px;
                                         clicked => { root.eq-preset = p; root.set-eq-preset(p); }
+                                        FocusTarget { radius: Theme.radius-sm; hit => { root.eq-preset = p; root.set-eq-preset(p); } }
                                         Rectangle {
                                             background: root.eq-preset == p ? Theme.accent : (parent.has-hover ? Theme.hover-strong : Theme.hover);
                                             border-radius: Theme.radius-sm;
@@ -273,7 +274,7 @@ export component SettingsPanel inherits Rectangle {
                                     Text { text: @tr("Text Color"); color: #ffffffe6; font-size: 13px; }
                                     Text { text: PlayerState.sub-color-hex; color: #ffffffb3; font-size: Ts.type-secondary; }
                                 }
-                                VerticalLayout { alignment: center; Rectangle { width: 32px; height: 24px; border-radius: 4px; background: PlayerState.sub-color; border-width: 1px; border-color: #ffffff59; TouchArea { clicked => { root.pick-color("text"); PlayerState.cp-show = true; } } } }
+                                VerticalLayout { alignment: center; Rectangle { width: 32px; height: 24px; border-radius: 4px; background: PlayerState.sub-color; border-width: 1px; border-color: #ffffff59; TouchArea { clicked => { root.pick-color("text"); PlayerState.cp-show = true; } FocusTarget { radius: 4px; hit => { root.pick-color("text"); PlayerState.cp-show = true; } } } } }
                             }
                             HorizontalLayout {
                                 padding-left: Theme.pad; padding-right: Theme.pad; spacing: Theme.gap; height: 50px;
@@ -283,7 +284,7 @@ export component SettingsPanel inherits Rectangle {
                                     Text { text: @tr("Border Color"); color: #ffffffe6; font-size: 13px; }
                                     Text { text: PlayerState.sub-border-color-hex; color: #ffffffb3; font-size: Ts.type-secondary; }
                                 }
-                                VerticalLayout { alignment: center; Rectangle { width: 32px; height: 24px; border-radius: 4px; background: PlayerState.sub-border-color; border-width: 1px; border-color: #ffffff59; TouchArea { clicked => { root.pick-color("border"); PlayerState.cp-show = true; } } } }
+                                VerticalLayout { alignment: center; Rectangle { width: 32px; height: 24px; border-radius: 4px; background: PlayerState.sub-border-color; border-width: 1px; border-color: #ffffff59; TouchArea { clicked => { root.pick-color("border"); PlayerState.cp-show = true; } FocusTarget { radius: 4px; hit => { root.pick-color("border"); PlayerState.cp-show = true; } } } } }
                             }
                             SettingSliderRow { icon: Ic.line-weight; title: @tr("Border Size"); value: "\{PlayerState.sub-border-size}"; svalue: PlayerState.sub-border-size; minimum: 0; maximum: 10; changed(v) => { PlayerState.sub-border-size = round(v); root.apply-sub-style(); } }
                             SettingSliderRow { icon: Ic.contrast; title: @tr("Shadow"); value: "\{PlayerState.sub-shadow}"; svalue: PlayerState.sub-shadow; minimum: 0; maximum: 10; changed(v) => { PlayerState.sub-shadow = round(v); root.apply-sub-style(); } }
@@ -298,6 +299,7 @@ export component SettingsPanel inherits Rectangle {
                                     ka := TouchArea {
                                         width: 110px; height: 26px;
                                         clicked => { PlayerState.rebinding-action = s.action; }
+                                        FocusTarget { radius: Theme.radius-sm; hit => { PlayerState.rebinding-action = s.action; } }
                                         Rectangle {
                                             background: PlayerState.rebinding-action == s.action ? Theme.accent.with-alpha(0.25) : (ka.has-hover ? Theme.hover-strong : #ffffff10);
                                             border-radius: Theme.radius-sm;
@@ -309,6 +311,7 @@ export component SettingsPanel inherits Rectangle {
                             HorizontalLayout {
                                 padding: 16px;
                                 rsa := TouchArea { height: 30px; clicked => { root.reset-shortcuts(); root.sc-reset-done = true; }
+                                    FocusTarget { radius: Theme.radius-sm; hit => { root.reset-shortcuts(); root.sc-reset-done = true; } }
                                     Rectangle {
                                         background: rsa.pressed ? #ffffff1f : (rsa.has-hover ? #ffffff14 : #ffffff0a);
                                         border-radius: Theme.radius-sm;

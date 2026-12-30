@@ -1,0 +1,16 @@
+name = "turkostream-sync"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# Request logs would hold vault addresses.
+[observability]
+enabled = false
+
+# SQLite Durable Objects are part of the free plan and need no card.
+[[durable_objects.bindings]]
+name = "VAULTS"
+class_name = "VaultObject"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["VaultObject"]

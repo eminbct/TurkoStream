@@ -1,5 +1,5 @@
 import { Shell } from "shell.slint";
-import { ContentTransition } from "ts.slint";
+import { ContentTransition, Ts, FocusTarget } from "ts.slint";
 import { Theme } from "theme.slint";
 import { Ic, AppIcon } from "icons.slint";
 import { CtrlButton, MenuItem, MenuSep, SidePanel, Stepper, SettingNavRow, SettingToggleRow, SettingSliderRow, VScroll, RowHover, ColorPicker, UnderlineInput } from "widgets.slint";
@@ -15,6 +15,7 @@ export component SubtitlePanel inherits SidePanel {
     panel-width: 360px;
     callback reset-sub-style();
     callback select-sub(int);
+    callback select-secondary-sub(int);
     callback load-external-sub();
     callback do-search();
     callback apply-sub-style();
@@ -40,6 +41,7 @@ export component SubtitlePanel inherits SidePanel {
         : PlayerState.sub-page == "color" ? (PlayerState.cp-target == "border" ? @tr("Border") : @tr("Text"))
         : PlayerState.sub-page == "search" || PlayerState.sub-page == "searchLang" ? @tr("Search Online")
         : PlayerState.sub-page == "subfont" ? @tr("Font")
+        : PlayerState.sub-page == "secondary" ? "İkincil altyazı (üst)"
         : "Altyazılar";
     close => { PlayerState.active-panel = ""; }
     // Sub-pages get a back arrow in the header; Style also gets a Reset action.
@@ -123,6 +125,7 @@ export component SubtitlePanel inherits SidePanel {
         MenuSep {}
         // Fixed from here down, whatever the track list does above.
         VerticalLayout {
+            MenuItem { icon: Ic.subtitles; label: "İkincil altyazı (üst)"; value-hint: PlayerState.sub2-label; arrow: true; clicked => { PlayerState.sub-page = "secondary"; } }
             MenuItem { icon: Ic.arrow-insert; label: @tr("Open local subtitle"); clicked => { root.load-external-sub(); } }
             MenuItem { icon: Ic.search; label: @tr("Search online..."); arrow: true; clicked => { PlayerState.sub-page = "search"; root.do-search(); } }
             MenuItem { icon: Ic.refresh; label: @tr("Sync with audio"); clicked => { root.sync-sub(); } }
@@ -138,6 +141,33 @@ export component SubtitlePanel inherits SidePanel {
         }
     }
 
+    if PlayerState.sub-page == "secondary": VerticalLayout {
+        opacity: 0.25 + 0.75 * section.progress;
+        VScroll {
+            max-height: Theme.row-h * 8;
+            VerticalLayout {
+                MenuItem {
+                    show-check: true; checked: !PlayerState.sub2-active; active: !PlayerState.sub2-active;
+                    label: "Kapalı"; clicked => { root.select-secondary-sub(-1); }
+                }
+                for t in PlayerState.panel-sub2-tracks: MenuItem {
+                    show-check: true; checked: t.selected; active: t.selected;
+                    label: t.label; clicked => { root.select-secondary-sub(t.id); }
+                }
+            }
+        }
+        HorizontalLayout {
+            padding-left: Theme.pad; padding-right: Theme.pad;
+            padding-top: Ts.space-2; padding-bottom: Ts.space-3;
+            Text {
+                text: PlayerState.sub2-bitmap
+                    ? "Yalnız metin altyazılar seçilebilir. Görüntü tabanlı olanlar (PGS, VobSub) üstte gösterilemez."
+                    : "Seçtiğiniz dil sonraki videolarda da üstte açılır.";
+                wrap: word-wrap; color: #ffffffb3; font-size: 12px;
+            }
+        }
+    }
+
     if PlayerState.sub-page == "style": VScroll {
         opacity: 0.25 + 0.75 * section.progress;
         max-height: 365px;
@@ -149,10 +179,10 @@ export component SubtitlePanel inherits SidePanel {
             HorizontalLayout {
                 padding-left: Theme.pad; padding-right: Theme.pad; spacing: 8px; height: 50px;
                 VerticalLayout { alignment: center; Text { text: @tr("Text"); color: #ffffffe6; font-size: 13px; } }
-                VerticalLayout { alignment: center; Rectangle { width: 32px; height: 24px; border-radius: 4px; background: PlayerState.sub-color; border-width: 1px; border-color: #ffffff59; TouchArea { clicked => { root.pick-color("text"); PlayerState.sub-page = "color"; } } } }
+                VerticalLayout { alignment: center; Rectangle { width: 32px; height: 24px; border-radius: 4px; background: PlayerState.sub-color; border-width: 1px; border-color: #ffffff59; TouchArea { clicked => { root.pick-color("text"); PlayerState.sub-page = "color"; } FocusTarget { radius: 4px; hit => { root.pick-color("text"); PlayerState.sub-page = "color"; } } } } }
                 Rectangle { width: 24px; }
                 VerticalLayout { alignment: center; Text { text: @tr("Border"); color: #ffffffe6; font-size: 13px; } }
-                VerticalLayout { alignment: center; Rectangle { width: 32px; height: 24px; border-radius: 4px; background: PlayerState.sub-border-color; border-width: 1px; border-color: #ffffff59; TouchArea { clicked => { root.pick-color("border"); PlayerState.sub-page = "color"; } } } }
+                VerticalLayout { alignment: center; Rectangle { width: 32px; height: 24px; border-radius: 4px; background: PlayerState.sub-border-color; border-width: 1px; border-color: #ffffff59; TouchArea { clicked => { root.pick-color("border"); PlayerState.sub-page = "color"; } FocusTarget { radius: 4px; hit => { root.pick-color("border"); PlayerState.sub-page = "color"; } } } } }
                 Rectangle { horizontal-stretch: 1; }
             }
             SettingSliderRow { icon: Ic.line-weight; title: @tr("Border Size"); value: "\{PlayerState.sub-border-size}"; svalue: PlayerState.sub-border-size; minimum: 0; maximum: 10; changed(v) => { PlayerState.sub-border-size = round(v); root.apply-sub-style(); } }
@@ -215,6 +245,7 @@ export component SubtitlePanel inherits SidePanel {
                     searchbtn := TouchArea {
                         width: 26px; height: 26px;
                         clicked => { root.do-search(); }
+                        FocusTarget { gap: 0px; hit => { root.do-search(); } }
                         Rectangle {
                             background: searchbtn.has-hover ? #ffffff2e : transparent;
                             border-radius: self.height / 2;
@@ -233,6 +264,7 @@ export component SubtitlePanel inherits SidePanel {
                 for r[i] in PlayerState.search-results: Rectangle {
                     height: rrow.preferred-height + 10px;
                     ra := TouchArea { clicked => { if (PlayerState.downloading-index < 0) { root.download-sub(i); } } }
+                    FocusTarget { radius: Ts.r-md; gap: -4px; hit => { ra.clicked(); } }
                     RowHover { fill: ra.has-hover ? Theme.hover : transparent; }
                     rrow := HorizontalLayout {
                         padding-left: Theme.pad; padding-right: Theme.pad;

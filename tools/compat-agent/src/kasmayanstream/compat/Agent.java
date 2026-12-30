@@ -20,6 +20,7 @@ import org.objectweb.asm.Type;
  * The engine's {@code Mappers.link} answer gets the link's separate audio tracks ({@link AudioTracks}).
  * {@code Engine.execute} first asks {@link Settings} (native extension settings), and
  * {@code FilePreferences.persist} writes through {@link Settings#store} (no secrets on disk).
+ * {@code Engine.loadLinks} collects into {@link LinkStream} lists, so the app hears of each link at once.
  */
 public final class Agent implements ClassFileTransformer {
     private static final byte[] NEEDLE = "java/util/regex/Pattern".getBytes(StandardCharsets.ISO_8859_1);
@@ -31,6 +32,7 @@ public final class Agent implements ClassFileTransformer {
     private static final String LINK_DESC = "(Lcom/lagradost/cloudstream3/utils/ExtractorLink;)Ljava/util/Map;";
     private static final String ENGINE = "dev/akash/cs3engine/Engine";
     private static final String EXEC_DESC = "(Ljava/lang/String;Lcom/fasterxml/jackson/databind/JsonNode;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;";
+    private static final String LINKS_DESC = "(Lcom/lagradost/cloudstream3/MainAPI;Ljava/lang/String;JLjava/io/File;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;";
     private static final String PREFS = "dev/akash/cs3engine/stubs/FilePreferences";
     private static final String DEX2JAR = "dev/akash/cs3engine/jvm/Dex2Jar";
     private static final String OKHTTP_BUILDER = "okhttp3/OkHttpClient$Builder";
@@ -83,10 +85,11 @@ public final class Agent implements ClassFileTransformer {
                 public MethodVisitor visitMethod(int access, String n, String d, String sig, String[] ex) {
                     boolean link = mappers && "link".equals(n) && LINK_DESC.equals(d);
                     boolean exec = engine && "execute".equals(n) && EXEC_DESC.equals(d);
+                    boolean links = engine && "loadLinks".equals(n) && LINKS_DESC.equals(d);
                     boolean persist = prefs && "persist".equals(n);
                     boolean okhttpInit = okhttpBuilder && "<init>".equals(n) && "()V".equals(d);
                     return new MethodVisitor(Opcodes.ASM9, super.visitMethod(access, n, d, sig, ex)) {
-                        // execute: `Object r = Settings.handle(this, method, params); if (r != null) return r;`
+                        // execute: `Object r = Settings.handle(this, method, params, continuation); if (r != null) return r;`
                         // A coroutine resume re-enters with null arguments: handle gives null.
                         @Override
                         public void visitCode() {
@@ -97,7 +100,8 @@ public final class Agent implements ClassFileTransformer {
                             super.visitVarInsn(Opcodes.ALOAD, 0);
                             super.visitVarInsn(Opcodes.ALOAD, 1);
                             super.visitVarInsn(Opcodes.ALOAD, 2);
-                            super.visitMethodInsn(Opcodes.INVOKESTATIC, "kasmayanstream/compat/Settings", "handle", "(Ljava/lang/Object;Ljava/lang/String;Lcom/fasterxml/jackson/databind/JsonNode;)Ljava/lang/Object;", false);
+                            super.visitVarInsn(Opcodes.ALOAD, 3);
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, "kasmayanstream/compat/Settings", "handle", "(Ljava/lang/Object;Ljava/lang/String;Lcom/fasterxml/jackson/databind/JsonNode;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", false);
                             super.visitInsn(Opcodes.DUP);
                             super.visitJumpInsn(Opcodes.IFNULL, go);
                             super.visitInsn(Opcodes.ARETURN);
@@ -126,7 +130,7 @@ public final class Agent implements ClassFileTransformer {
 
                         @Override
                         public void visitMaxs(int maxStack, int maxLocals) {
-                            int stack = link ? maxStack + 1 : okhttpInit ? maxStack + 2 : exec ? Math.max(maxStack, 4) : maxStack;
+                            int stack = link || links ? maxStack + 1 : okhttpInit ? maxStack + 2 : exec ? Math.max(maxStack, 4) : maxStack;
                             super.visitMaxs(stack, maxLocals);
                         }
 
@@ -149,7 +153,12 @@ public final class Agent implements ClassFileTransformer {
 
                         @Override
                         public void visitMethodInsn(int op, String owner, String mn, String md, boolean itf) {
-                            if (persist && op == Opcodes.INVOKEVIRTUAL && "java/util/Properties".equals(owner) && "store".equals(mn)
+                            if (links && op == Opcodes.INVOKESTATIC && "java/util/Collections".equals(owner) && "synchronizedList".equals(mn)) {
+                                // Both lists are made before the first suspension: local 2 is still `data`.
+                                changed[0] = true;
+                                super.visitVarInsn(Opcodes.ALOAD, 2);
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "kasmayanstream/compat/LinkStream", "list", "(Ljava/util/List;Ljava/lang/String;)Ljava/util/List;", false);
+                            } else if (persist && op == Opcodes.INVOKEVIRTUAL && "java/util/Properties".equals(owner) && "store".equals(mn)
                                     && "(Ljava/io/OutputStream;Ljava/lang/String;)V".equals(md)) {
                                 changed[0] = true;
                                 super.visitMethodInsn(Opcodes.INVOKESTATIC, "kasmayanstream/compat/Settings", "store", "(Ljava/util/Properties;Ljava/io/OutputStream;Ljava/lang/String;)V", false);

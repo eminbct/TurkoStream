@@ -94,7 +94,9 @@ fn no_source_note(tracks: &[TrackInfo]) -> &'static str {
     }
 }
 
+pub(super) mod dual;
 mod flow;
+pub(crate) mod headless;
 mod live;
 mod partial;
 use flow::{Policy, Target, Io};
@@ -159,6 +161,8 @@ pub(crate) struct SubHint {
     pub episode: u32,
     /// Release/file name (`Show.S01E02.1080p.WEB-DL-GRP`).
     pub release: String,
+    /// OpenSubtitles hash and size of a remote file, when its source tells them.
+    pub hash: Option<(String, u64)>,
     pub imdb_id: String,
     pub series: bool,
     pub year: i32,
@@ -172,6 +176,15 @@ pub(crate) fn set_search_hint(h: Option<SubHint>) {
     if let Ok(mut g) = SEARCH_HINT.lock() {
         *g = h;
     }
+}
+
+/// The hash of the playing file: read from a local one, told by the source for
+/// a remote one (never read over the network).
+async fn file_hash(path: String, hint: &SubHint) -> Option<(String, u64)> {
+    if path.is_empty() || path.contains("://") {
+        return hint.hash.clone();
+    }
+    tokio::task::spawn_blocking(move || services::opensubtitles::compute_hash(&path).ok()).await.ok().flatten()
 }
 
 fn search_hint() -> Option<SubHint> {
@@ -433,6 +446,7 @@ fn caption_layout(ui: &MainWindow, m: &MpvPlayer, app: &Arc<AppState>) {
     ui.set_sub_active(selected.is_some() && visible);
     let pos = caption_position(saved, ui.get_caption_limit(), text && visible);
     m.set("sub-pos", f64::from(pos)).log_err("caption layout");
+    dual::place(m, ui.get_caption_top());
     tracing::debug!(visible, selected = selected.is_some(), text,
         tr = selected.is_some_and(|t| util::same_language(&t.lang, "tr")),
         time = m.get::<f64>("time-pos").unwrap_or_default(),
@@ -480,6 +494,7 @@ fn independent(all:&[TrackInfo])->Vec<TrackInfo> {
 
 pub(super) fn tracks_changed(ui: &MainWindow, ms: &Arc<MpvState>, app: &Arc<AppState>) {
     let Ok(m) = ms.get() else { return };
+    dual::sync(m, app);
     caption_layout(ui, m, app);
     if let Some(s) = AUTO_SESSION.get().filter(|s| !s.manual && LATE.get() < 4) {
         if s.reconsider(&sources(m), span_bad_for(m.get::<f64>("duration").unwrap_or_default())) {
@@ -890,11 +905,13 @@ async fn remote_embedded_cache_dump(
     tracks: &[TrackInfo],
     chosen: &[f64],
 ) -> Option<(Vec<f64>, Vec<(f64, f64)>)> {
+    // Reads the buffered part again: never with a short buffer.
+    if playback::may_read(mpv, Helper::Fusion) {
+        live::pin_wanted_reference(mpv, video_path);
+    }
     let sid = mpv.get::<i64>("sid").ok();
-    let cur_ff = mpv.get::<i64>("current-tracks/sub/ff-index").ok();
     let sec_sid = mpv.get::<i64>("secondary-sid").ok();
-    let sec_vis = mpv.get::<bool>("secondary-sub-visibility").unwrap_or(true);
-    if !live::track_in_demuxer_cache_with_secondary(t, sid, cur_ff, sec_sid, sec_vis) {
+    if !live::demuxed_now(mpv, t) {
         return None;
     }
     let sub_ordinal = live::embedded_sub_ordinal(tracks, t, &[sid, sec_sid])?;
@@ -951,9 +968,7 @@ async fn remote_embedded_cache_dump(
             let dir = services::smartskip::stream::TempDir::new("sub-ref").ok()?;
             let alive = || {
                 m.get_property_string("path").ok().as_deref() == Some(expected_path.as_str())
-                    && (m.get::<i64>("sid").ok() == Some(id)
-                        || (m.get::<i64>("secondary-sid").ok() == Some(id)
-                            && !m.get::<bool>("secondary-sub-visibility").unwrap_or(true)))
+                    && (m.get::<i64>("sid").ok() == Some(id) || live::secondary_held(&m, id))
             };
             let path = services::smartskip::stream::dump_slice(&m, &dir.0, a, b, &alive).ok()?;
             Some((dir, path))
@@ -1958,6 +1973,7 @@ pub(crate) fn push_sub_settings_ui(ui: &MainWindow, app_state: &Arc<AppState>) {
 
 pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>) {
     push_sub_settings_ui(ui, app_state);
+    dual::wire(ui, mpv_state, app_state);
     ui.on_caption_layout({
         let (w, ms, app) = (ui.as_weak(), mpv_state.clone(), app_state.clone());
         move || if let (Some(ui), Ok(m)) = (w.upgrade(), ms.get()) {
@@ -2066,13 +2082,7 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
             let w = ui.as_weak();
             let generation = next_search_generation();
             spawn_file_task(async move {
-                let file_hash = match path {
-                    Some(p) => tokio::task::spawn_blocking(move || services::opensubtitles::compute_hash(&p).ok())
-                        .await
-                        .ok()
-                        .flatten(),
-                    None => None,
-                };
+                let file_hash = file_hash(path.unwrap_or_default(), &hint).await;
                 let res = services::opensubtitles::search(file_hash, &query, &lang, &fit).await;
                 let _ = slint::invoke_from_event_loop(move || {
                     if SEARCH_GENERATION.with(Cell::get) != generation {

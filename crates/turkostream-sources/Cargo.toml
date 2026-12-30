@@ -1,0 +1,20 @@
+[package]
+name = "turkostream-sources"
+version = "0.1.0"
+edition = "2021"
+description = "TurkoStream: online source clients (Stremio addons, TorBox). No UI, no Windows, no database."
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+urlencoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["sync"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tracing-subscriber = "0.3"

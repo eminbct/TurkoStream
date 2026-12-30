@@ -1,0 +1,22 @@
+[package]
+name = "turkostream-party"
+version = "0.1.0"
+edition = "2021"
+description = "TurkoStream: watch together over peer-to-peer QUIC. No UI, no Windows, no player."
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+getrandom = "0.3"
+url = "2"
+# Peer-to-peer QUIC with NAT traversal and a relay to fall back on. Without its port mapper: the router is left as it is.
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "io-util"] }
+turkostream-sources = { path = "../turkostream-sources" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }

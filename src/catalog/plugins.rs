@@ -98,6 +98,12 @@ pub struct PluginManager {
 
 type FileStamp = (PathBuf, u64, Option<std::time::SystemTime>);
 
+/// A Stremio addon's manifest, which no CloudStream repository looks like.
+fn is_stremio_manifest(v: &Value) -> bool {
+    let list = |k: &str| v.get(k).is_some_and(Value::is_array);
+    list("resources") && list("types") && !list("pluginLists") && !list("plugins")
+}
+
 impl PluginManager {
     /// TurkoStream: plugins live under the app data dir (not `~/.cloudstream_desktop`);
     /// TLS verification is on (upstream disabled it).
@@ -255,14 +261,20 @@ impl PluginManager {
                     }
                 }
                 Err(e) => {
-                    last_error = format!("Network error: {}", e);
+                    last_error = format!("Network error: {}", e.without_url());
                 }
             }
         }
 
         let (val, working_url) = successful_val.ok_or_else(|| {
-            anyhow!("Could not access repository at {}: {}", clean_url, last_error)
+            // The host is enough: the path may carry a key.
+            let host = reqwest::Url::parse(&clean_url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+            anyhow!("Could not access repository at {}: {}", host, last_error)
         })?;
+        // Its address may hold a debrid key and a repository's is kept as it is.
+        if is_stremio_manifest(&val) {
+            return Err(anyhow!("Bu bir Stremio eklentisi. Eklentiler > Stremio bölümünden ekleyin."));
+        }
 
         let mut raw_plugin_values = Vec::new();
 
@@ -688,6 +700,44 @@ mod delete_tests {
             file_size: None,
             file_hash: hash,
             status: Some("available".into()),
+        }
+    }
+
+    /// A Stremio address may carry a debrid key: it is not taken for an empty
+    /// repository and saved, and no error repeats it.
+    #[tokio::test]
+    async fn a_stremio_addon_is_not_a_repository_and_its_address_stays_out_of_errors() {
+        use std::io::Write;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut s in server.incoming().flatten() {
+                let mut b = [0; 2048];
+                let n = s.read(&mut b).unwrap_or(0);
+                let (code, body) = if String::from_utf8_lossy(&b[..n]).contains("/gone/") {
+                    ("403 Forbidden", "{}")
+                } else {
+                    ("200 OK", r#"{"id":"a.b","name":"Addon","version":"1.0.0","resources":["stream"],"types":["movie"],"catalogs":[]}"#)
+                };
+                let _ = write!(s, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("ts-repo-{}-{}", std::process::id(), base.rsplit(':').next().unwrap()));
+        let pm = PluginManager::new(dir.clone());
+        let refused = |u: String| {
+            let pm = &pm;
+            async move { pm.fetch_repository(&u).await.unwrap_err().to_string() }
+        };
+        let e = refused(format!("{base}/realdebrid=SECRETKEY/manifest.json")).await;
+        assert!(e.contains("Stremio") && !e.contains("SECRETKEY"), "{e}");
+        let e = refused(format!("{base}/gone/SECRETKEY/manifest.json")).await;
+        assert!(e.contains("403") && !e.contains("SECRETKEY"), "{e}");
+        let e = refused("http://127.0.0.1:1/SECRETKEY/manifest.json".into()).await;
+        assert!(!e.contains("SECRETKEY"), "{e}");
+        let _ = fs::remove_dir_all(dir);
+
+        for repo in [r#"{"name":"R","pluginLists":["x"]}"#, r#"{"name":"R","plugins":[]}"#, "[]", r#"{"name":"R"}"#] {
+            assert!(!is_stremio_manifest(&serde_json::from_str(repo).unwrap()), "{repo}");
         }
     }
 

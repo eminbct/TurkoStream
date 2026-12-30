@@ -306,6 +306,18 @@ pub struct WatchHistoryItem {
     pub is_completed: bool,
 }
 
+/// Someone using this installation. History and favourites are kept per profile;
+/// plugins, addons and their keys belong to the device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    /// `#RRGGBB`.
+    pub avatar_color: String,
+    pub kids: bool,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchlistItem {
     pub id: Option<i64>,

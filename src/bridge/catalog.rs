@@ -33,15 +33,22 @@ use crate::engine::Engine;
 use crate::error::LogErr;
 use crate::state::{set_pending_resume, AppState, MpvState};
 mod detail_cache;
+mod profiles;
 mod source_choice;
 mod pipeline;
 pub(crate) use pipeline::stage as playback_stage;
+mod remote;
+mod remote_ui;
+mod discover;
 pub(crate) use source_choice::progress as source_progress;
 use source_choice::ranged_of;
 #[cfg(windows)]
 pub(crate) mod scroll_trace;
+pub(crate) mod downloads;
 pub(crate) mod dub_next;
-mod home_cache;
+pub(crate) mod home_cache;
+pub(crate) mod party;
+pub(crate) mod sync;
 pub(crate) mod plugin_settings;
 #[path = "plugin_share.rs"]
 mod plugin_share;
@@ -54,8 +61,13 @@ const HOME_SECTIONS: usize = 3;
 /// A provider that has not answered a listing/search by then is shown as failed;
 /// the engine's own limit (for link extraction) is much longer.
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Providers searched at once.
+/// Providers searched at once. One still unanswered after `SEARCH_HOLD` only
+/// waits for its site and no longer counts.
 const SEARCH_PARALLEL: usize = 16;
+const SEARCH_HOLD: Duration = Duration::from_millis(1500);
+/// Answers of a query kept for the next time it is asked, and how many.
+const SEARCH_KEEP: Duration = Duration::from_secs(10 * 60);
+const SEARCH_KEPT: usize = 400;
 /// After this long a search that has results reads as usable, even though the
 /// slowest providers are still being waited for.
 const SEARCH_SOFT: Duration = Duration::from_secs(6);
@@ -167,6 +179,11 @@ struct Detail {
     /// a season-per-card provider's season, the year a label carries. What
     /// Audio Fusion, SmartSkip and the subtitle search ask about.
     canon: crate::bridge::media_id::Title,
+    /// Its episodes are files on this disk (`downloads`), not a provider's.
+    offline: bool,
+    /// What a lobby plays, on another member's word (`party`): one episode,
+    /// no page of its own.
+    shared: Option<Arc<turkostream_party::LoadMedia>>,
 }
 
 impl Detail {
@@ -208,15 +225,15 @@ impl Detail {
         if !self.series {
             return (0, 0);
         }
-        let e = &self.eps[i];
-        (e.season, e.num)
+        // An index kept from another title may lie past the end of this one.
+        self.eps.get(i).map_or((0, 0), |e| (e.season, e.num))
     }
     fn season_label(&self, s: i64) -> String {
         episodes::season_label(s, &self.season_names)
     }
     fn ep_label(&self, i: usize) -> String {
         let (s, n) = self.ep_key(i);
-        let name = &self.eps[i].name;
+        let name = self.eps.get(i).map_or("", |e| e.name.as_str());
         let s = if s > 0 { format!("S{s}") } else { self.season_label(s) };
         if name.is_empty() { format!("{s} · B{n}") } else { format!("{s} · B{n} — {name}") }
     }
@@ -251,6 +268,8 @@ struct Playing {
     start_order: Vec<usize>,
     /// The show's title, left out of source names (display only).
     show: String,
+    /// Who started it: progress is saved for this profile.
+    profile: String,
 }
 
 impl Playing {
@@ -363,6 +382,8 @@ struct St {
     play_task: Option<tokio::task::AbortHandle>,
     late_task: Option<tokio::task::AbortHandle>,
     warm: Option<pipeline::Warm>,
+    /// Addons or accounts changed since the home page was built.
+    home_stale: bool,
     detail_ready: Option<std::time::Instant>,
     // One shared lookup per season, even when several visible stills miss together.
     still_lookup: HashMap<i64, Arc<tokio::sync::OnceCell<Option<metadata::Record>>>>,
@@ -413,6 +434,7 @@ struct St {
     resolving: bool,
     /// Query of the search still running (a repeated Enter must not re-ask every provider).
     search_busy: Option<String>,
+    search_memory: SearchMemory,
     /// Validated `load` answers, newest last: (provider, url, stored at, answer).
     detail_cache: Vec<(String, String, std::time::Instant, Arc<Value>)>,
 }
@@ -430,6 +452,24 @@ impl St {
         let answer = hit.3.clone();
         self.detail_cache.push(hit); // promote without extending the TTL
         Some(answer)
+    }
+
+    /// `d` becomes the open title; the one before it is handed back. What was
+    /// in the player points into that one's episodes, so it goes with it.
+    fn swap_detail(&mut self, d: Detail) -> Detail {
+        self.playing = None;
+        self.detail_gen += 1;
+        self.detail_ready = None;
+        std::mem::replace(&mut self.detail, d)
+    }
+
+    /// The player's title and its episode, in one step: an episode is never
+    /// there beside the list of another title.
+    fn put_playing(&mut self, d: &Detail, p: Playing) {
+        let (now, i) = (&self.detail, p.detail_ep);
+        let same = now.item.provider == d.item.provider && now.item.url == d.item.url && i < now.eps.len() && now.ep_key(i) == d.ep_key(i);
+        if !same { self.swap_detail(d.clone()); }
+        self.playing = Some(p);
     }
 }
 
@@ -475,6 +515,10 @@ pub struct Ctx {
     health_gate: tokio::sync::RwLock<()>,
     health_running: AtomicBool,
     repo_fetched: Mutex<HashMap<String, std::time::Instant>>,
+    /// Stremio addons and TorBox.
+    remote: Arc<remote::Remote>,
+    /// The home page of its own titles and where they are played from.
+    discover: discover::Discover,
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -620,17 +664,23 @@ fn item_of(v: &Value, provider: &str) -> Option<Item> {
 
 impl Ctx {
     fn new() -> Result<Arc<Self>, String> {
-        let dir = app_data_dir();
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Self::at(&app_data_dir())
+    }
+
+    fn at(dir: &Path) -> Result<Arc<Self>, String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let db = Database::new(dir.join("catalog.db")).map_err(|e| e.to_string())?;
         Ok(Arc::new(Self {
-            engine: Engine::new(&dir),
-            pm: PluginManager::new(dir.clone()),
-            db: Database::new(dir.join("catalog.db")).map_err(|e| e.to_string())?,
+            engine: Engine::new(dir),
+            remote: Arc::new(remote::Remote::new(db.clone())),
+            discover: discover::Discover::default(),
+            pm: PluginManager::new(dir.to_path_buf()),
+            db,
             st: Mutex::new(St::default()),
             prov_lock: tokio::sync::Mutex::new(()),
             loads_done: tokio::sync::Notify::new(),
             ui: Mutex::new(None),
-            health: Mutex::new(health::load_store(&dir)),
+            health: Mutex::new(health::load_store(dir)),
             health_gate: tokio::sync::RwLock::new(()),
             health_running: AtomicBool::new(false),
             repo_fetched: Default::default(),
@@ -786,6 +836,17 @@ impl Ctx {
     /// `home` providers (when known); every other plugin loads in the background
     /// and joins through `providers_grew`.
     async fn providers_for(self: &Arc<Self>, home: Option<&[String]>) -> Vec<Prov> {
+        if home.is_some_and(|h| h.len() == 1 && h[0] == discover::NAME) { return vec![discover::prov()]; }
+        // Addons and TorBox are known without asking anyone. A home made only
+        // of them does not wait for the plugins.
+        let extra = self.remote.provs();
+        let own = home.is_some_and(|h| !h.is_empty() && h.iter().all(|n| extra.iter().any(|p| p.name == *n)));
+        let mut all = if own { self.st().providers.clone().unwrap_or_default() } else { self.plugin_provs(home).await };
+        all.extend(extra);
+        all
+    }
+
+    async fn plugin_provs(self: &Arc<Self>, home: Option<&[String]>) -> Vec<Prov> {
         let _g = self.prov_lock.lock().await;
         {
             let st = self.st();
@@ -843,7 +904,7 @@ impl Ctx {
         }
         let repos = self.db.get_repositories().unwrap_or_default();
         let recs: Vec<(InstalledRecord, PathBuf)> = active.iter().map(|i| (i.rec.clone(), i.path.clone())).collect();
-        let mut taken: HashSet<String> = all.iter().flat_map(|i| i.rec.provider_keys.values().cloned()).collect();
+        let mut taken: HashSet<String> = all.iter().flat_map(|i| i.rec.provider_keys.values().cloned()).chain(remote::names()).chain([discover::NAME.to_owned()]).collect();
         let (out, changed, pending) = {
             // Built and stored under one lock: a load ending meanwhile either
             // is in this list or marks it dirty afterwards, never in between.
@@ -859,6 +920,35 @@ impl Ctx {
         }
         tracing::info!(plugins = recs.len(), cached = cache_hits, pending, ms = t0.elapsed().as_millis() as u64, "perf: plugins loaded");
         out
+    }
+
+    fn plugins_loading(&self) -> bool {
+        !self.st().loading.is_empty()
+    }
+
+    /// The providers once another plugin finished loading.
+    async fn grown_plugin_provs(self: &Arc<Self>) -> Vec<Prov> {
+        loop {
+            let woke = self.loads_done.notified();
+            tokio::pin!(woke);
+            woke.as_mut().enable();
+            {
+                let st = self.st();
+                if st.providers_dirty || st.providers.is_none() || st.loading.is_empty() { break; }
+            }
+            woke.await;
+        }
+        self.plugin_provs(None).await
+    }
+
+    /// Plugins that gave no answer are asked again; whether there were any.
+    fn forget_failed_plugins(&self) -> bool {
+        let mut st = self.st();
+        let known = st.infos.len();
+        st.infos.retain(|_, info| info.is_some());
+        let some = st.infos.len() != known;
+        st.providers_dirty |= some;
+        some
     }
 
     /// Ask the engine for one plugin unless its answer is known or on its way.
@@ -914,6 +1004,10 @@ impl Ctx {
     }
 
     async fn prov(self: &Arc<Self>, name: &str) -> Option<Prov> {
+        if remote::names().iter().any(|n| n == name) {
+            return self.remote.prov(name);
+        }
+        if let Some(p) = discover::named_prov(name) { return Some(p); }
         if let Some(p) = self.st().providers.as_ref().and_then(|ps| ps.iter().find(|p| p.name == name)).cloned() {
             return Some(p);
         }
@@ -1773,8 +1867,8 @@ async fn restore_cached_rows(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, gen: u64, ins
     let Some(snap) = tokio::task::spawn_blocking(|| home_cache::read(&home_cache::path(), home_cache::now_secs())).await.ok().flatten() else {
         return false;
     };
-    let live: HashSet<&String> = insts.iter().filter(|i| i.rec.enabled).flat_map(|i| i.rec.provider_keys.values()).collect();
-    let sel = ctx.st().home_sel.clone();
+    let live: HashSet<String> = insts.iter().filter(|i| i.rec.enabled).flat_map(|i| i.rec.provider_keys.values().cloned()).chain(ctx.remote.provs().into_iter().map(|p| p.name)).chain([discover::NAME.to_owned()]).collect();
+    let sel = home_scope(ctx);
     let rows: Vec<home_cache::CRow> = snap.rows.into_iter().filter(|r| live.contains(&r.provider) && sel.as_ref().map_or(true, |s| s.contains(&r.provider))).collect();
     if rows.is_empty() {
         return false;
@@ -1943,7 +2037,13 @@ fn load_home(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, recs: bool) {
         })
         .await
         .unwrap_or_default();
-        if !insts.iter().any(|i| i.rec.enabled) {
+        // Nothing of the chosen kind is installed.
+        let blank = match ctx.discover.view() {
+            discover::View::Discover => None,
+            discover::View::CloudStream => (!insts.iter().any(|i| i.rec.enabled)).then_some(0),
+            discover::View::Stremio => ctx.remote.provs().is_empty().then_some(6),
+        };
+        if let Some(state) = blank {
             ctx.st().hero_key = None;
             let ctx2 = ctx.clone();
             ui_do(&w, move |ui| {
@@ -1951,7 +2051,7 @@ fn load_home(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, recs: bool) {
                     return;
                 }
                 let sh = ui.global::<Shell>();
-                sh.set_home_state(0);
+                sh.set_home_state(state);
                 sh.set_hero_show(false);
                 sh.set_hero_pending(false);
                 clear_home_rows(&sh);
@@ -1960,9 +2060,10 @@ fn load_home(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, recs: bool) {
         }
         // First frame: last session's rows, before any plugin is loaded.
         let rows = restore_cached_rows(&ctx, &w, gen, &insts);
-        let sel = ctx.st().home_sel.clone();
+        let sel = home_scope(&ctx);
         let enabled = insts.iter().filter(|i| i.rec.enabled)
-            .flat_map(|i| i.rec.provider_keys.values()).filter(|p| sel.as_ref().map_or(true, |v| v.contains(p))).cloned().collect();
+            .flat_map(|i| i.rec.provider_keys.values().cloned()).chain(ctx.remote.provs().into_iter().map(|p| p.name)).chain([discover::NAME.to_owned()])
+            .filter(|p| sel.as_ref().is_none_or(|v| v.contains(p))).collect();
         let needs_restore = ctx.st().hero_key.is_none();
         let (restored, cached_shown, all) = tokio::join!(rows, async {
             needs_restore && restore_cached_hero(&ctx, &w, gen, &enabled).await
@@ -2047,13 +2148,20 @@ fn load_home(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, recs: bool) {
     });
 }
 
+/// The providers of the chosen home page (`Discover::scope`).
+fn home_scope(ctx: &Ctx) -> Option<Vec<String>> {
+    let sel = ctx.st().home_sel.clone();
+    ctx.discover.scope(sel.as_deref())
+}
+
 /// The providers the home screen draws from, with their position among all
-/// providers (the order rows keep). Only providers that have a home page.
+/// providers (the order rows keep). Only providers that have a home page; by
+/// default the first `.cs3` ones.
 fn effective_home(all: &[Prov], sel: &Option<Vec<String>>) -> Vec<(usize, Prov)> {
     let main = all.iter().cloned().enumerate().filter(|(_, p)| p.has_main);
     match sel {
         Some(list) => main.filter(|(_, p)| list.iter().any(|n| n == &p.name)).collect(),
-        None => main.take(HOME_PROVIDERS).collect(),
+        None => main.filter(|(_, p)| !remote::handles(p)).take(HOME_PROVIDERS).collect(),
     }
 }
 
@@ -2133,7 +2241,7 @@ fn providers_grew(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, path: PathBuf) {
             }
             let (gen, jobs, hero_done) = {
                 let mut st = ctx2.st();
-                let sel = st.home_sel.clone();
+                let sel = ctx2.discover.scope(st.home_sel.as_deref());
                 let new: Vec<(usize, Prov)> = effective_home(&all, &sel).into_iter().filter(|(_, p)| p.path == path && !st.home_provs.contains(&p.name)).collect();
                 for (_, p) in &new {
                     st.home_provs.insert(p.name.clone());
@@ -2257,7 +2365,7 @@ fn spawn_home_job(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, gen: u64, pi: usize, si:
 fn refresh_picks(ctx: &Arc<Ctx>, w: &Weak<MainWindow>) {
     let (ctx, w) = (ctx.clone(), w.clone());
     runtime().spawn(async move {
-        let all = ctx.providers().await;
+        let all = ctx.plugin_provs(None).await;
         ui_do(&w, move |ui| {
             // Read the selection here, on the UI thread, so a slower earlier
             // refresh can never draw an older choice over a newer one.
@@ -2335,7 +2443,7 @@ fn change_home_sel(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, app: &Arc<AppState>, ed
 fn change_home_sel_with(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, app: &Arc<AppState>, edit: impl FnOnce(&[Prov], &mut Vec<String>) + Send + 'static) {
     let (ctx, w, app) = (ctx.clone(), w.clone(), app.clone());
     runtime().spawn(async move {
-        let all = ctx.providers().await;
+        let all = ctx.plugin_provs(None).await;
         let ctx2 = ctx.clone();
         let w2 = w.clone();
         ui_do(&w, move |ui| {
@@ -2345,7 +2453,9 @@ fn change_home_sel_with(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, app: &Arc<AppState
                 ctx2.st().home_only.clear();
                 ui.global::<Shell>().set_home_only("".into());
             }
-            if sel.is_some() && before == after {
+            // Choosing providers is choosing their page.
+            let switched = discover::show(&ctx2, &app, ui, discover::View::CloudStream);
+            if sel.is_some() && before == after && !switched {
                 refresh_picks(&ctx2, &w2);
                 return;
             }
@@ -2449,7 +2559,7 @@ impl HeroCache {
 }
 
 fn hero_cache_path() -> PathBuf {
-    crate::brand::data_dir().join("hero.json")
+    crate::brand::data_dir().join(if metadata::kids::on() { "hero-kids.json" } else { "hero.json" })
 }
 
 /// Read and parse `hero.json`; missing, incomplete, or corrupt files yield `None`.
@@ -2687,7 +2797,10 @@ fn load_hero(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, gen: u64, keys: Vec<i32>, p: 
                     (!cand.is_empty()).then(|| (*pi, pname.clone(), cand))
                 })
         };
-        let prov = next.as_ref().and_then(|(_, pname, _)| ctx.st().providers.as_ref().and_then(|v| v.iter().find(|x| &x.name == pname).cloned()));
+        let prov = next.as_ref().and_then(|(_, pname, _)| {
+            let plugin = ctx.st().providers.as_ref().and_then(|v| v.iter().find(|x| &x.name == pname).cloned());
+            plugin.or_else(|| ctx.remote.prov(pname)).or_else(|| discover::named_prov(pname))
+        });
         if let (Some((_, _, cand)), Some(prov)) = (next, prov) {
             tracing::debug!(provider = %p.name, "hero: filling from {}", prov.name);
             load_hero(&ctx, &w, gen, cand, prov, hero_done);
@@ -2973,6 +3086,8 @@ enum History {
     Flush(tokio::sync::oneshot::Sender<()>),
     Favorite(WatchlistItem, bool),
     RemoveWatched(Option<String>),
+    /// Switch to this profile, after what was asked before it.
+    Profile(String, Arc<AppState>, Arc<MpvState>),
     Load,
     Add(String),
     Remove(String),
@@ -3014,6 +3129,21 @@ fn history_worker(ctx: Arc<Ctx>, w: Weak<MainWindow>) -> tokio::sync::mpsc::Unbo
                         refresh_continue(&owner, &ui.as_weak());
                         if url.is_none() { ui.global::<Shell>().set_toast("İzleme geçmişi temizlendi".into()); }
                     });
+                    continue;
+                }
+                History::Profile(id, app, mpv) => {
+                    let owner = ctx.clone();
+                    let read = tokio::task::spawn_blocking(move || {
+                        let p = owner.db.use_profile(&id)?;
+                        let likes = owner.db.get_watchlist()?.into_iter().map(|x| x.media_id).collect();
+                        anyhow::Ok((p, likes))
+                    });
+                    let Ok(Ok((p, likes))) = read.await else {
+                        toast(&w, "Profil açılamadı");
+                        continue;
+                    };
+                    let owner = ctx.clone();
+                    ui_do(&w, move |ui| profiles::entered(&owner, &app, &mpv, ui, &p, likes));
                     continue;
                 }
                 History::Load => {}
@@ -3072,7 +3202,8 @@ fn explore(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, tab: i32, local: bool, genre: i
         });
         let ranked: Vec<_> = top.iter().take(10).map(to_key).collect();
         let mut popular: Vec<_> = pop.iter().skip(if fallback { 10 } else { 0 }).map(to_key).collect();
-        if local && genre == 0 {
+        // Nothing is known about the age these are for.
+        if local && genre == 0 && !metadata::kids::on() {
             let items = local_items(&ctx.st(), tab == 1);
             for it in items {
                 if top.iter().chain(&pop).any(|r| r.title.eq_ignore_ascii_case(&it.title)) { continue; }
@@ -3247,6 +3378,72 @@ fn push_results(ctx: &Arc<Ctx>, ui: &MainWindow) {
     RESULTS.with(|slot| *slot.borrow_mut() = Some(model));
 }
 
+/// What earlier searches of this session leave to the next one.
+#[derive(Default)]
+struct SearchMemory {
+    /// (query, provider) with results, oldest first.
+    answers: Vec<(String, String, std::time::Instant, Vec<Item>)>,
+    /// How long a provider's last answer took, and whether it had anything.
+    pace: HashMap<String, (u64, bool)>,
+}
+
+impl SearchMemory {
+    fn answer(&self, q: &str, provider: &str) -> Option<Vec<Item>> {
+        let q = q.to_lowercase();
+        self.answers.iter().find(|a| a.0 == q && a.1 == provider && a.2.elapsed() < SEARCH_KEEP).map(|a| a.3.clone())
+    }
+
+    fn keep(&mut self, q: &str, provider: &str, ms: u64, items: &[Item]) {
+        self.pace.insert(provider.to_owned(), (ms, !items.is_empty()));
+        // An empty answer may be a site that was down.
+        if items.is_empty() { return; }
+        let q = q.to_lowercase();
+        self.answers.retain(|a| (a.0 != q || a.1 != provider) && a.2.elapsed() < SEARCH_KEEP);
+        if self.answers.len() >= SEARCH_KEPT { self.answers.remove(0); }
+        self.answers.push((q, provider.to_owned(), std::time::Instant::now(), items.to_vec()));
+    }
+
+    /// Place in the queue: quick ones that find things, then those not heard
+    /// yet, then the empty and the slow.
+    fn rank(&self, provider: &str) -> (u8, u64) {
+        match self.pace.get(provider) {
+            Some(&(ms, true)) if ms < SEARCH_SOFT.as_millis() as u64 => (0, ms),
+            None => (1, 0),
+            Some(&(ms, _)) => (2, ms),
+        }
+    }
+}
+
+/// One provider's answer: its cards, and 1 (answered) or 2 (failed).
+async fn search_one(ctx: &Arc<Ctx>, p: &Prov, q: &str, permits: &tokio::sync::Semaphore) -> (Vec<Item>, i32) {
+    let queued = tokio::time::Instant::now();
+    let mut permit = permits.acquire().await.ok();
+    let queued_ms = queued.elapsed().as_millis() as u64;
+    let called = tokio::time::Instant::now();
+    let params = p.with(json!({ "query": q, "page": 1 }));
+    let call = tokio::time::timeout(LIST_TIMEOUT, async {
+        if remote::handles(p) {
+            return remote::call(ctx, p, "search", params, None).await;
+        }
+        ctx.engine.call(Some(&p.path), "search", params).await
+    });
+    tokio::pin!(call);
+    let r = tokio::select! {
+        r = &mut call => r,
+        _ = tokio::time::sleep(SEARCH_HOLD) => {
+            permit.take();
+            call.await
+        }
+    };
+    let r = r.ok().and_then(Result::ok);
+    let ms = called.elapsed().as_millis() as u64;
+    let items: Vec<_> = r.as_ref().and_then(|v| v["items"].as_array()).into_iter().flatten()
+        .filter_map(|x| item_of(x, &p.name)).collect();
+    tracing::info!(provider = %p.name, ms, queued_ms, items = items.len(), ok = r.is_some(), "perf: search provider");
+    ctx.st().search_memory.keep(q, &p.name, ms, &items);
+    (items, if r.is_some() { 1 } else { 2 })
+}
+
 impl St {
     fn reset_search(&mut self, q: &str) -> u64 {
         if let Some(task) = self.search_task.take() { task.abort(); }
@@ -3376,20 +3573,21 @@ fn search(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, q: String, live: bool, history: 
         // and RPC tickets. Already dispatched JVM calls may still finish.
         let mut jobs = tokio::task::JoinSet::new();
         let permits = Arc::new(tokio::sync::Semaphore::new(SEARCH_PARALLEL));
-        for (pi, p) in provs.into_iter().enumerate() {
+        // `pi` is the provider's chip; the queue has its own order.
+        let mut queue: Vec<_> = provs.into_iter().enumerate().collect();
+        {
+            let st = ctx.st();
+            queue.sort_by_key(|(_, p)| st.search_memory.rank(&p.name));
+        }
+        for (pi, p) in queue {
             let (ctx, permits, q) = (ctx.clone(), permits.clone(), q.clone());
+            let known = ctx.st().search_memory.answer(&q, &p.name);
             jobs.spawn(async move {
-                let queued = tokio::time::Instant::now();
-                let _permit = permits.acquire().await;
-                let queued_ms = queued.elapsed().as_millis() as u64;
-                let called = tokio::time::Instant::now();
-                let r = tokio::time::timeout(LIST_TIMEOUT, ctx.engine.call(Some(&p.path), "search", p.with(json!({ "query": q, "page": 1 }))))
-                    .await.ok().and_then(Result::ok);
-                let ms = called.elapsed().as_millis() as u64;
-                let items: Vec<_> = r.as_ref().and_then(|v| v["items"].as_array()).into_iter().flatten()
-                    .filter_map(|x| item_of(x, &p.name)).collect();
-                tracing::info!(provider = %p.name, ms, queued_ms, items = items.len(), ok = r.is_some(), "perf: search provider");
-                (pi, items, if r.is_some() { 1 } else { 2 })
+                let (items, state) = match known {
+                    Some(items) => (items, 1),
+                    None => search_one(&ctx, &p, &q, &permits).await,
+                };
+                (pi, items, state)
             });
         }
         // One timer, no polling: the status settles even if nothing else answers.
@@ -3471,6 +3669,54 @@ fn search_filter_hides_providers_and_only_toggles_back() {
     assert_eq!(off, HashSet::from(["a".to_string(), "c".to_string()]));
     only_search_pick(&mut off, &known, "b");
     assert!(off.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn a_search_remembers_answers_and_who_is_quick() {
+    let mut m = SearchMemory::default();
+    let hit = [Item { title: "x".into(), ..Default::default() }];
+    m.keep("Dune", "quick", 200, &hit);
+    m.keep("Dune", "slower", 900, &hit);
+    m.keep("Dune", "empty", 100, &[]);
+    m.keep("Dune", "stuck", 20_000, &hit);
+    assert_eq!(m.answer("dune", "quick").unwrap().len(), 1);
+    assert!(m.answer("dune", "empty").is_none(), "an empty answer is asked again");
+    assert!(m.answer("dune 2", "quick").is_none());
+    let mut order = ["stuck", "empty", "new", "slower", "quick"];
+    order.sort_by_key(|p| m.rank(p));
+    assert_eq!(order, ["quick", "slower", "new", "empty", "stuck"]);
+    for i in 0..SEARCH_KEPT + 5 { m.keep(&i.to_string(), "quick", 200, &hit); }
+    assert!(m.answers.len() <= SEARCH_KEPT && m.answer("dune", "quick").is_none());
+}
+
+/// Live: every installed provider asked for one title, `TURKOSTREAM_LIVE="title|parallel"`.
+#[cfg(test)]
+#[test]
+#[ignore = "live plugins and hosts, in an explicitly isolated verification profile"]
+fn live_search_pace() {
+    let data = PathBuf::from(std::env::var_os("TURKOSTREAM_DATA").unwrap());
+    assert!(data.join("op1011-isolated").is_file() && app_data_dir() == data);
+    let spec = std::env::var("TURKOSTREAM_LIVE").unwrap();
+    let (q, parallel) = spec.split_once('|').unwrap();
+    let ctx = Ctx::new().unwrap();
+    runtime().block_on(async {
+        let provs = ctx.providers().await;
+        for round in 0..2 {
+            let permits = Arc::new(tokio::sync::Semaphore::new(parallel.parse().unwrap()));
+            let started = std::time::Instant::now();
+            let mut queue = provs.clone();
+            queue.sort_by_key(|p| ctx.st().search_memory.rank(&p.name));
+            let mut jobs = tokio::task::JoinSet::new();
+            for p in queue {
+                let (ctx, permits, q) = (ctx.clone(), permits.clone(), if round == 0 { q.to_owned() } else { format!("{q} 2") });
+                jobs.spawn(async move { let (items, _) = search_one(&ctx, &p, &q, &permits).await; (items.len(), started.elapsed().as_millis()) });
+            }
+            let mut hits = Vec::new();
+            while let Some(r) = jobs.join_next().await { let (n, at) = r.unwrap(); if n > 0 { hits.push(at); } }
+            println!("tur={round} paralel={parallel} saglayici={} sonuclu={} ilk={} yarisi={} sonuncu={} bitis={}", provs.len(), hits.len(), hits.first().unwrap_or(&0), hits.get(hits.len() / 2).unwrap_or(&0), hits.last().unwrap_or(&0), started.elapsed().as_millis());
+        }
+    });
 }
 
 #[cfg(test)]
@@ -3688,7 +3934,7 @@ fn push_seasons(ui: &MainWindow, d: &Detail) {
     if regular > 0 {
         info.push(format!("{regular} sezon"));
     }
-    info.push(format!("{} bölüm", d.eps.len()));
+    info.push(format!("{} bölüm", episodes::episode_count(&d.eps)));
     sh.set_d_season_info(info.join(" · ").into());
     let missing = episodes::missing_seasons(&d.seasons);
     sh.set_d_season_warn(
@@ -3783,6 +4029,27 @@ async fn detail_art(url: String, headers: Vec<(String, String)>, width: u32) -> 
     within(3200, async move { images::load_art(url, headers, width, usable_cover).await.ok() }).await.flatten()
 }
 
+/// How long a loaded detail page may stay closed for its banner and title art.
+const ART_WAIT: Duration = Duration::from_millis(800);
+
+/// A page that already has its banner from the hero opens at once, and so does
+/// one opened only to start playing.
+const fn art_wait(from_hero: bool, autoplay: bool) -> Duration {
+    if from_hero || autoplay { Duration::ZERO } else { ART_WAIT }
+}
+
+/// Runs `art` to its end and calls `reveal` once: when the art is there, or
+/// when `cap` is over, whichever comes first.
+async fn reveal_within<T>(cap: Duration, art: impl std::future::Future<Output = T>, reveal: impl Fn()) -> T {
+    tokio::pin!(art);
+    if let Ok(done) = tokio::time::timeout(cap, &mut art).await {
+        reveal();
+        return done;
+    }
+    reveal();
+    art.await
+}
+
 fn cancel_detail(ctx: &Ctx) {
     let mut st = ctx.st();
     if st.detail_task.as_ref().is_some_and(|t| !t.is_finished()) {
@@ -3802,7 +4069,42 @@ fn cancel_detail(ctx: &Ctx) {
     }
 }
 
-fn open_detail(ctx: &Arc<Ctx>, ui: &MainWindow, key: i32, autoplay: bool) {
+fn year_of(it: &Item, d: &Value) -> Option<i64> {
+    d.get("year").and_then(Value::as_i64).filter(|y| *y > 1800).or(it.year)
+}
+
+/// The title of a card, from what its provider answered (`load`).
+fn detail_from(ctx: &Ctx, it: &Item, d: &Value) -> Detail {
+    let or = |k: &str, card: &String| Some(s(d, k)).filter(|x| !x.is_empty()).unwrap_or_else(|| card.clone());
+    let (title, kind) = (or("name", &it.title), or("type", &it.kind));
+    let mut eps = episodes::parse(d);
+    let series = !eps.is_empty() && !is_film(&kind);
+    if eps.is_empty() {
+        eps.push(Ep { season: 0, num: 0, name: String::new(), data: or("dataUrl", &it.url), desc: String::new(), meta: String::new(), still: String::new() });
+    }
+    let canon = crate::bridge::media_id::parse_title(&detail_display_title(&title, &it.title));
+    Detail {
+        original_title: ["originalTitle", "originalName", "original_title", "original_name"]
+            .iter().map(|key| s(d, key)).find(|t| metadata::dub::valid(t)).unwrap_or_default(),
+        poster: or("posterUrl", &it.poster),
+        series,
+        seasons: episodes::seasons(&eps),
+        season_names: episodes::season_names(d),
+        eps: eps.into(),
+        season_idx: 0,
+        history: history_of(ctx, &it.url, &title),
+        ids: sync_ids(d),
+        year: year_of(it, d).and_then(|y| i32::try_from(y).ok()).or(canon.year),
+        anime: matches!(kind.as_str(), "Anime" | "AnimeMovie" | "OVA"),
+        item: Item { kind, ..it.clone() },
+        title,
+        canon,
+        offline: false,
+        shared: None,
+    }
+}
+
+fn open_detail(ctx: &Arc<Ctx>, app: &Arc<AppState>, ui: &MainWindow, key: i32, autoplay: bool) {
     let Some(it) = ctx.item(key) else { return };
     let times = pipeline::Times::detail();
     let sh = ui.global::<Shell>();
@@ -3844,6 +4146,9 @@ fn open_detail(ctx: &Arc<Ctx>, ui: &MainWindow, key: i32, autoplay: bool) {
     sh.set_d_tags(SharedString::new());
     sh.set_d_score(SharedString::new());
     sh.set_d_provider(identity::provider_display(&it.provider).into());
+    sh.set_d_source(if it.provider == discover::NAME { discover::first_label(ctx) } else { String::new() }.into());
+    sh.set_d_sources_show(false);
+    sh.set_d_sources(ModelRc::default());
     sh.set_d_plugin(SharedString::new());
     sh.set_d_repo(SharedString::new());
     sh.set_d_has_backdrop(false);
@@ -3887,7 +4192,7 @@ fn open_detail(ctx: &Arc<Ctx>, ui: &MainWindow, key: i32, autoplay: bool) {
     };
     let win_w = ui.window().size().width;
     let w = ui.as_weak();
-    let ctx = ctx.clone();
+    let (ctx, app) = (ctx.clone(), app.clone());
     let task_owner = ctx.clone();
     let (owner, window) = (ctx.clone(), w.clone());
     runtime().spawn(async move {
@@ -3961,22 +4266,22 @@ fn open_detail(ctx: &Arc<Ctx>, ui: &MainWindow, key: i32, autoplay: bool) {
             disk_store(&p.name, &it.url, &d);
         }
         if from_disk.is_some() { ctx.detail_store(&p.name, &it.url, &d); }
-        let title = Some(s(&d, "name")).filter(|x| !x.is_empty()).unwrap_or(it.title.clone());
-        let poster = Some(s(&d, "posterUrl")).filter(|x| !x.is_empty()).unwrap_or(it.poster.clone());
+        let mut det = detail_from(&ctx, &it, &d);
+        let (poster, series) = (det.poster.clone(), det.series);
         let backdrop = s(&d, "backgroundPosterUrl");
-        let kind = Some(s(&d, "type")).filter(|x| !x.is_empty()).unwrap_or(it.kind.clone());
         let mut meta = Vec::new();
-        let year = d.get("year").and_then(Value::as_i64).filter(|y| *y > 1800).or(it.year);
+        let year = year_of(&it, &d);
         if let Some(y) = year {
             meta.push(y.to_string());
         }
-        if !kind_tr(&kind).is_empty() {
-            meta.push(kind_tr(&kind).to_string());
+        if !kind_tr(&det.item.kind).is_empty() {
+            meta.push(kind_tr(&det.item.kind).to_string());
         }
         if let Some(m) = d.get("duration").and_then(Value::as_i64).filter(|m| *m > 0) {
             meta.push(if m >= 60 { format!("{} sa {} dk", m / 60, m % 60) } else { format!("{m} dk") });
         }
-        if !it.quality.is_empty() { meta.push(it.quality.clone()); }
+        // The rating stands before this line already.
+        if !it.quality.is_empty() && !it.quality.starts_with('★') { meta.push(it.quality.clone()); }
         let cr = s(&d, "contentRating");
         if !cr.is_empty() {
             meta.push(cr);
@@ -3996,42 +4301,15 @@ fn open_detail(ctx: &Arc<Ctx>, ui: &MainWindow, key: i32, autoplay: bool) {
             .map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).take(6).collect())
             .unwrap_or_default();
 
-        let mut eps = episodes::parse(&d);
-        let series = !eps.is_empty() && !is_film(&kind);
-        if eps.is_empty() {
-            let data = Some(s(&d, "dataUrl")).filter(|x| !x.is_empty()).unwrap_or(it.url.clone());
-            eps.push(Ep { season: 0, num: 0, name: String::new(), data, desc: String::new(), meta: String::new(), still: String::new() });
-        }
-        let seasons = episodes::seasons(&eps);
-        let season_names = episodes::season_names(&d);
         tracing::info!(
             provider = %p.name,
-            episodes = eps.len(),
-            seasons = ?seasons,
-            missing = ?episodes::missing_seasons(&seasons),
+            episodes = det.eps.len(),
+            seasons = ?det.seasons,
+            missing = ?episodes::missing_seasons(&det.seasons),
             "detail: episode list"
         );
-
-        let display = detail_display_title(&title, &it.title);
-        let canon = crate::bridge::media_id::parse_title(&display);
-        tracing::info!(provider = %p.name, season = ?canon.season, year = ?canon.year, "detail: identity");
-        let mut det = Detail {
-            original_title: ["originalTitle", "originalName", "original_title", "original_name"]
-                .iter().map(|key| s(&d, key)).find(|t| metadata::dub::valid(t)).unwrap_or_default(),
-            item: Item { kind: kind.clone(), ..it.clone() },
-            title: title.clone(),
-            poster: poster.clone(),
-            series,
-            eps: eps.into(),
-            seasons,
-            season_names,
-            season_idx: 0,
-            history: history_of(&ctx, &it.url, &title),
-            ids: sync_ids(&d),
-            year: year.and_then(|y| i32::try_from(y).ok()).or(canon.year),
-            anime: matches!(kind.as_str(), "Anime" | "AnimeMovie" | "OVA"),
-            canon,
-        };
+        let display = detail_display_title(&det.title, &it.title);
+        tracing::info!(provider = %p.name, season = ?det.canon.season, year = ?det.canon.year, "detail: identity");
         let (target, label) = main_target(&det);
         if det.series {
             let s = det.eps[target].season;
@@ -4048,6 +4326,7 @@ fn open_detail(ctx: &Arc<Ctx>, ui: &MainWindow, key: i32, autoplay: bool) {
         let plot = s(&d, "plot");
         let (pname, pplugin, prepo) = (p.name.clone(), p.plugin.clone(), p.repo.clone());
         let lookup_season = series.then(|| det.eps[target].season);
+        let source = if pname == discover::NAME { Some(discover::label(&ctx, &det).await) } else { None };
         let (owner, name) = (ctx.clone(), display.clone());
         ui_do(&w, move |ui| {
             let sh = ui.global::<Shell>();
@@ -4058,17 +4337,17 @@ fn open_detail(ctx: &Arc<Ctx>, ui: &MainWindow, key: i32, autoplay: bool) {
             sh.set_d_tags(tags.join(" · ").into());
             sh.set_d_score(score.unwrap_or_default().into());
             sh.set_d_provider(identity::provider_display(&pname).into());
+            if let Some(source) = source { sh.set_d_source(source.into()); }
             sh.set_d_plugin(pplugin.into());
             sh.set_d_repo(prepo.into());
             sh.set_d_series(det.series);
             sh.set_d_play_label(label.into());
             push_episodes(ui, &det, -1);
             owner.st().detail_ready = Some(std::time::Instant::now());
-            sh.set_d_loading(false);
             times.mark("detail_ready");
             if autoplay { sh.invoke_play_main(); }
         });
-        if let Some(old) = from_disk { refresh_detail(&ctx, &w, &p, &it, key, gen, old); }
+        if let Some(old) = from_disk { refresh_detail(&ctx, &app, &w, &p, &it, key, gen, old); }
         let headers = it.headers.clone();
         let related: Vec<SharedString> = d["recommendations"].as_array().into_iter().flatten()
             .map(|v| s(v, "name")).filter(|t| !t.is_empty() && !t.contains("://")).take(18).map(Into::into).collect();
@@ -4096,7 +4375,8 @@ fn open_detail(ctx: &Arc<Ctx>, ui: &MainWindow, key: i32, autoplay: bool) {
             if autoplay { return; }
             tokio::time::sleep(Duration::from_millis(450)).await;
             if PREP_GEN.load(Ordering::SeqCst) == intent {
-                let _ = pipeline::warm(&ctx, &p, gen, target, false);
+                let Some(flight) = pipeline::warm(&ctx, &p, gen, target, false) else { return };
+                source_choice::warm(&app, &ctx, gen, target, &flight).await;
             }
         };
         let brand = async {
@@ -4126,54 +4406,82 @@ fn open_detail(ctx: &Arc<Ctx>, ui: &MainWindow, key: i32, autoplay: bool) {
             r
         };
         let poster_url = poster.clone();
-        let (r, primary, cover, _) = tokio::join!(brand,
-            detail_art(backdrop, it.headers.clone(), bw), detail_art(poster, it.headers.clone(), pw), prime);
-        if ctx.st().detail_gen != gen { return; }
-        let (background, poster) = tokio::join!(
-            async { if primary.is_some() { primary } else { detail_art(r.backdrop.clone(), vec![], bw).await } },
-            async {
-                if cover.as_ref().is_some_and(|a| a.width >= pw.min(240)) || r.poster.is_empty() || r.poster == poster_url {
-                    return cover;
-                }
-                let alt = detail_art(r.poster.clone(), vec![], pw).await;
-                if alt.as_ref().map(|a| a.width) > cover.as_ref().map(|a| a.width) { alt } else { cover }
-            }
-        );
-        let horizon = background.as_ref().or(poster.as_ref()).map(|a| Horizons::new(&a.ambient));
-        let mut lines = Vec::new();
-        for (label, names) in [("Oyuncular", r.cast), ("Ekip", r.crew)] {
-            if !names.is_empty() {
-                lines.push(format!("{label}   {}", names.into_iter().take(12).collect::<Vec<_>>().join(" · ")));
-            }
-        }
-        // One event-loop transaction owns every visible field and the reveal.
-        let detail_ctx = ctx.clone();
-        ui_do(&w, move |ui| {
-            if detail_ctx.st().detail_gen != gen || ui.global::<Shell>().get_page() != "detail" {
-                return;
-            }
-            let sh = ui.global::<Shell>();
-            sh.set_d_related(ModelRc::new(VecModel::from(related)));
-            sh.set_d_credits(actors.into());
-            if sh.get_d_score().is_empty() { sh.set_d_score(r.rating.into()); }
-            if sh.get_d_tags().is_empty() { sh.set_d_tags(r.genres.join(" · ").into()); }
-            if !lines.is_empty() { sh.set_d_credits(lines.join("\n\n").into()); }
-            if !r.similar.is_empty() {
-                sh.set_d_related(ModelRc::new(VecModel::from(r.similar.into_iter().map(SharedString::from).collect::<Vec<_>>())));
-            }
-            if let Some(a) = poster {
-                sh.set_d_poster(Image::from_rgba8(a.fit));
-                sh.set_d_has_poster(true);
-            }
-            if let Some(a) = background {
+        // The banner is handed over as soon as it is decoded, so a page opened
+        // by the time limit has it even when the logo is still on its way.
+        let show_banner = &|a: images::Art| {
+            let Horizons(dark, light) = Horizons::new(&a.ambient);
+            let owner = ctx.clone();
+            ui_do(&w, move |ui| {
+                if owner.st().detail_gen != gen { return; }
+                let sh = ui.global::<Shell>();
                 sh.set_d_backdrop(Image::from_rgba8(a.fit));
                 sh.set_d_has_backdrop(true);
-            }
-            if let Some(Horizons(dark, light)) = horizon {
                 sh.set_d_dark(Image::from_rgba8(dark));
                 sh.set_d_light(Image::from_rgba8(light));
+            });
+        };
+        let banner_from = |url: String, headers: Vec<(String, String)>| async move {
+            let art = detail_art(url, headers, bw).await;
+            let found = art.is_some();
+            if let Some(a) = art { show_banner(a); }
+            found
+        };
+        let art = async {
+            let (r, primary, cover) = tokio::join!(brand, banner_from(backdrop, it.headers.clone()), detail_art(poster, it.headers.clone(), pw));
+            if ctx.st().detail_gen != gen { return; }
+            let (banner, poster) = tokio::join!(
+                async { primary || banner_from(r.backdrop.clone(), vec![]).await },
+                async {
+                    if cover.as_ref().is_some_and(|a| a.width >= pw.min(240)) || r.poster.is_empty() || r.poster == poster_url {
+                        return cover;
+                    }
+                    let alt = detail_art(r.poster.clone(), vec![], pw).await;
+                    if alt.as_ref().map(|a| a.width) > cover.as_ref().map(|a| a.width) { alt } else { cover }
+                }
+            );
+            let horizon = poster.as_ref().filter(|_| !banner).map(|a| Horizons::new(&a.ambient));
+            let mut lines = Vec::new();
+            for (label, names) in [("Oyuncular", r.cast), ("Ekip", r.crew)] {
+                if !names.is_empty() {
+                    lines.push(format!("{label}   {}", names.into_iter().take(12).collect::<Vec<_>>().join(" · ")));
+                }
             }
-        });
+            // One event-loop transaction owns the remaining visible fields.
+            let detail_ctx = ctx.clone();
+            ui_do(&w, move |ui| {
+                if detail_ctx.st().detail_gen != gen || ui.global::<Shell>().get_page() != "detail" {
+                    return;
+                }
+                let sh = ui.global::<Shell>();
+                sh.set_d_related(ModelRc::new(VecModel::from(related)));
+                sh.set_d_credits(actors.into());
+                if sh.get_d_score().is_empty() { sh.set_d_score(r.rating.into()); }
+                if sh.get_d_tags().is_empty() { sh.set_d_tags(r.genres.join(" · ").into()); }
+                if !lines.is_empty() { sh.set_d_credits(lines.join("\n\n").into()); }
+                if !r.similar.is_empty() {
+                    sh.set_d_related(ModelRc::new(VecModel::from(r.similar.into_iter().map(SharedString::from).collect::<Vec<_>>())));
+                }
+                if let Some(a) = poster {
+                    sh.set_d_poster(Image::from_rgba8(a.fit));
+                    sh.set_d_has_poster(true);
+                }
+                if let Some(Horizons(dark, light)) = horizon {
+                    sh.set_d_dark(Image::from_rgba8(dark));
+                    sh.set_d_light(Image::from_rgba8(light));
+                }
+            });
+        };
+        let reveal = || {
+            let owner = ctx.clone();
+            ui_do(&w, move |ui| {
+                let sh = ui.global::<Shell>();
+                if owner.st().detail_gen != gen || !sh.get_d_loading() { return; }
+                sh.set_d_loading(false);
+                times.mark("detail_shown");
+            });
+        };
+        // Preparing the stream runs beside the art and never holds it back.
+        tokio::join!(reveal_within(art_wait(hero, autoplay), art, reveal), prime);
     });
     task_owner.st().detail_task = Some(task.abort_handle());
 }
@@ -4190,9 +4498,9 @@ fn disk_store(provider: &str, url: &str, d: &Value) {
 /// A detail shown from disk is loaded again behind it. The caches take the
 /// fresh answer; the page is rebuilt only when its episode list changed and
 /// the person is still on it with nothing starting or playing.
-fn refresh_detail(ctx: &Arc<Ctx>, w: &slint::Weak<MainWindow>, p: &Prov, it: &Item, key: i32, gen: u64, old: (usize, String)) {
+fn refresh_detail(ctx: &Arc<Ctx>, app: &Arc<AppState>, w: &slint::Weak<MainWindow>, p: &Prov, it: &Item, key: i32, gen: u64, old: (usize, String)) {
     let owner = ctx.clone();
-    let (ctx, w, p, it) = (ctx.clone(), w.clone(), p.clone(), it.clone());
+    let (ctx, app, w, p, it) = (ctx.clone(), app.clone(), w.clone(), p.clone(), it.clone());
     let task = runtime().spawn(async move {
         let t = std::time::Instant::now();
         let Ok(d) = pipeline::detail(&ctx, &p, &it.url).await else { return };
@@ -4214,7 +4522,7 @@ fn refresh_detail(ctx: &Arc<Ctx>, w: &slint::Weak<MainWindow>, p: &Prov, it: &It
             };
             if idle && ui.global::<Shell>().get_page() == "detail" {
                 ctx2.st().detail_ready = None;
-                open_detail(&ctx2, ui, key, false);
+                open_detail(&ctx2, &app, ui, key, false);
             }
         });
     });
@@ -4239,7 +4547,7 @@ fn watch_item(it: &Item, title: &str, poster: &str) -> WatchlistItem {
         media_id: it.url.clone(),
         provider_id: it.provider.clone(),
         title: if title.is_empty() { it.title.clone() } else { title.to_string() },
-        poster_url: Some(if poster.is_empty() { it.poster.clone() } else { poster.to_string() }).filter(|p| !p.is_empty()),
+        poster_url: Some(if poster.is_empty() { it.poster.clone() } else { poster.to_string() }).filter(|p| !p.is_empty() && !home_cache::sensitive(p)),
         tv_type: it.kind.clone(),
         status: "plan_to_watch".into(),
         score: None,
@@ -4328,7 +4636,7 @@ fn http_url_ok(u: &str) -> bool {
 fn link_ok(l: &Value) -> bool {
     l.get("drm").is_none_or(|v| !has_drm(v))
         && !l.get("type").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("torrent") || t.eq_ignore_ascii_case("magnet"))
-        && l.get("url").and_then(Value::as_str).is_some_and(http_url_ok)
+        && (sources::is_lazy(l) || l.get("url").and_then(Value::as_str).is_some_and(http_url_ok))
 }
 
 /// Stream for one link. Subtitles are not passed here: they are fetched with
@@ -4374,6 +4682,8 @@ fn skip_ctx(d: &Detail, idx: usize, url: &str) -> crate::bridge::smartskip::Cata
 fn link_url(l: &Value) -> String {
     let raw = s(l, "url");
     let u = raw.trim();
+    // A finished download: mpv is given, and reports, the path as it is.
+    if !u.contains("://") && Path::new(u).is_absolute() { return u.to_owned(); }
     let norm_scheme: std::borrow::Cow<'_, str> = if u.len() >= 8 && u[..8].eq_ignore_ascii_case("https://") {
         if u.starts_with("https://") { u.into() } else { format!("https://{}", &u[8..]).into() }
     } else if u.len() >= 7 && u[..7].eq_ignore_ascii_case("http://") {
@@ -4394,7 +4704,8 @@ pub(crate) fn fusion_links(url: &str) -> Vec<crate::bridge::fusion::LinkInfo> {
     p.links
         .iter()
         .enumerate()
-        .filter(|(i, _)| *i != p.current)
+        // A lazy link has no address until it plays.
+        .filter(|(i, l)| *i != p.current && http_url_ok(&link_url(l)))
         .filter_map(|(i, l)| {
             let ctx = candidate_ctx(l)?;
             let manual = p.labels.get(i).cloned().flatten().filter(|(_, m)| *m).map(|(t, _)| t);
@@ -4892,6 +5203,8 @@ const DUB_CACHE_MAX: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CachedShow {
     item_title: String,
+    /// The provider's page of it, to read again when an episode is missing.
+    url: String,
     /// `(season, episode, data)`; films store a single `(0, 0, data)` entry.
     episodes: Vec<(i64, i64, String)>,
 }
@@ -4984,7 +5297,10 @@ pub(crate) fn dub_query(url: &str) -> Option<DubQuery> {
     let p = st.playing.as_ref().filter(|p| p.url == url)?;
     let d = &st.detail;
     d.eps.get(p.detail_ep)?;
-    Some(query_for(d, p.detail_ep))
+    let mut q = query_for(d, p.detail_ep);
+    // The provider playing, not the page the title was opened from.
+    if let Some(v) = p.links.get(p.current).and_then(discover::via) { q.provider = v.to_owned(); }
+    Some(q)
 }
 
 fn query_for(d: &Detail, idx: usize) -> DubQuery {
@@ -5048,6 +5364,16 @@ fn episode_for(eps: &[episodes::Ep], season: i64, episode: i64) -> Option<&episo
             && ((e.season, e.num) == target || (e.season <= 0 && labels.contains(&Some(target))))
             && !crate::services::fusion::excludes_dub(&e.name, false)
     }).min_by_key(|e| !crate::services::fusion::Lang::of("", &e.name).maybe_turkish())
+}
+
+/// The episodes of one show as `CachedShow` keeps them.
+fn cached_episodes(eps: &[episodes::Ep]) -> Vec<(i64, i64, String)> {
+    eps.iter().filter_map(|e| {
+        let (s, n) = if e.season <= 0 {
+            sxxeyy(&e.name).or_else(|| sxxeyy(&e.data)).unwrap_or((e.season, e.num))
+        } else { (e.season, e.num) };
+        episode_for(std::slice::from_ref(e), s, n).map(|_| (s, n, e.data.clone()))
+    }).collect()
 }
 
 /// At most two search results to `load`. A season-per-card provider's cards
@@ -5383,6 +5709,9 @@ fn warm_names(q: DubQuery) {
     });
 }
 
+/// A found dub waits this long for the others a plugin names with it.
+const DUB_BURST: Duration = Duration::from_millis(300);
+
 /// Shared only by providers searching the same work. A two-language card
 /// can supply the missing local title even if its media server fails.
 #[derive(Default)]
@@ -5422,22 +5751,22 @@ async fn dubs_of(ctx: &Arc<Ctx>, cid: u64, p: &Prov, q: &DubQuery, localized: &D
         };
         let started = std::time::Instant::now();
         if m == "loadLinks" {
-            let mut short = v.clone();
-            short["timeoutMs"] = json!(EARLY_LINKS_MS);
-            let first = pipeline::request(ctx, p, Some(cid), m, short);
-            let answer = tokio::time::timeout(EARLY_LINKS_TIMEOUT, first.result()).await
-                .unwrap_or_else(|_| Err("zaman aşımı".into()));
-            match early_outcome(&answer) {
-                Early::Done => return answer,
-                Early::Partial => {
-                    let links = answer.as_ref().ok().and_then(|v| v["links"].as_array())
-                        .into_iter().flatten().filter(|l| link_ok(l)).cloned().collect::<Vec<_>>();
-                    if collect_dub_links(&p.name, "", &links).iter().any(|l| l.tier() < 3) {
-                        return answer;
-                    }
-                }
-                Early::Retry => (),
-            }
+            // A named dub is enough; the rest of a slow plugin's work is not waited for.
+            let flight = pipeline::request(ctx, p, Some(cid), m, v);
+            let hinted = |links: &[Value], _: Duration, quiet: Duration| {
+                let links = links.iter().filter(|l| link_ok(l)).cloned().collect::<Vec<_>>();
+                if !collect_dub_links(&p.name, "", &links).iter().any(|l| l.tier() < 3) { return pipeline::Enough::No; }
+                let left = DUB_BURST.saturating_sub(quiet);
+                if left.is_zero() { pipeline::Enough::Yes } else { pipeline::Enough::After(left) }
+            };
+            let answer = match tokio::time::timeout(t, flight.enough(hinted)).await {
+                Ok(r) => r,
+                // Out of time: what it did find is still worth trying.
+                Err(_) => Some(flight.so_far()).filter(|v| v["links"].as_array().is_some_and(|a| a.iter().any(link_ok)))
+                    .ok_or_else(|| "zaman aşımı".to_owned()),
+            };
+            tracing::info!(provider = %p.name, method = m, ms = started.elapsed().as_millis() as u64, ok = answer.is_ok(), "fusion: provider RPC");
+            return answer;
         }
         let asked = std::time::Instant::now();
         let ask = |v: Value| async move {
@@ -5446,7 +5775,7 @@ async fn dubs_of(ctx: &Arc<Ctx>, cid: u64, p: &Prov, q: &DubQuery, localized: &D
         };
         let mut result = ask(v.clone()).await;
         if let Err(e) = &result {
-            let again = m != "loadLinks" && e != "zaman aşımı" && started.elapsed() < Duration::from_secs(4) && !retried.swap(true, Ordering::Relaxed);
+            let again = e != "zaman aşımı" && started.elapsed() < Duration::from_secs(4) && !retried.swap(true, Ordering::Relaxed);
             let why: String = crate::bridge::health::redact(e).chars().take(160).collect();
             tracing::info!(provider = %p.name, method = m, ms = started.elapsed().as_millis() as u64, again, why, "fusion: provider RPC failed");
             if again {
@@ -5808,12 +6137,8 @@ where
                 if !eps.is_empty() {
                     to_cache.push(CachedShow {
                         item_title: evidence.clone(),
-                        episodes: eps.iter().filter_map(|e| {
-                            let (s, n) = if e.season <= 0 {
-                                sxxeyy(&e.name).or_else(|| sxxeyy(&e.data)).unwrap_or((e.season, e.num))
-                            } else { (e.season, e.num) };
-                            episode_for(std::slice::from_ref(e), s, n).map(|_| (s, n, e.data.clone()))
-                        }).collect(),
+                        url: it.url.clone(),
+                        episodes: cached_episodes(&eps),
                     });
                 }
                 match episode_for(&eps, q.season, q.episode) {
@@ -5829,12 +6154,12 @@ where
                     if crate::services::fusion::Lang::of("", &ep.name).named_turkish() { evidence = ep.name.clone(); }
                 }
                 let d_url = eps.first().map(|e| e.data.clone()).or_else(|| Some(s(&d, "dataUrl")).filter(|x| !x.is_empty())).unwrap_or(it.url.clone());
-                to_cache.push(CachedShow { item_title: evidence.clone(), episodes: vec![(0, 0, d_url.clone())] });
+                to_cache.push(CachedShow { item_title: evidence.clone(), url: it.url.clone(), episodes: vec![(0, 0, d_url.clone())] });
                 d_url
             } else if let Some(ep) = pick_dub_film_ep(&eps) {
                 if crate::services::fusion::Lang::of("", &ep.name).named_turkish() { evidence = ep.name.clone(); }
                 let d_url = ep.data.clone();
-                to_cache.push(CachedShow { item_title: evidence.clone(), episodes: vec![(0, 0, d_url.clone())] });
+                to_cache.push(CachedShow { item_title: evidence.clone(), url: it.url.clone(), episodes: vec![(0, 0, d_url.clone())] });
                 d_url
             } else {
                 tracing::debug!(eps = eps.len(), "fusion: film with several entries");
@@ -5898,13 +6223,18 @@ fn spec_of(l: &Value, title: String) -> StreamSpec {
         headers: h.lines,
         referer: h.referer,
         subtitles: Vec::new(),
-        sub: crate::bridge::subtitle::SubHint { release: s(l, "name"), ..Default::default() },
+        sub: crate::bridge::subtitle::SubHint {
+            release: s(l, "name"),
+            hash: l["videoHash"].as_str().zip(l["size"].as_u64().filter(|n| *n > 0)).map(|(h, n)| (h.to_owned(), n)),
+            ..Default::default()
+        },
         audio: crate::services::fusion::provider_tracks(l),
     }
 }
 
-/// What the subtitle search needs about episode `idx`: "Title S01E02".
-fn sub_hint(d: &Detail, idx: usize, release: String) -> crate::bridge::subtitle::SubHint {
+/// What the subtitle search needs about episode `idx`: "Title S01E02". `file`:
+/// what the link says of its own file (`spec_of`).
+fn sub_hint(d: &Detail, idx: usize, file: crate::bridge::subtitle::SubHint) -> crate::bridge::subtitle::SubHint {
     let id = d.identity(idx);
     let (season, ep) = (id.season.unwrap_or(0), id.episode.unwrap_or(0));
     let numbered = d.series && season > 0 && ep > 0;
@@ -5913,11 +6243,10 @@ fn sub_hint(d: &Detail, idx: usize, release: String) -> crate::bridge::subtitle:
         query: if numbered { format!("{} S{season:02}E{ep:02}", id.title) } else { id.title.clone() },
         season: if numbered { season as u32 } else { 0 },
         episode: if numbered { ep as u32 } else { 0 },
-        release,
         imdb_id: d.ids.imdb.clone().unwrap_or_default(),
         series: d.series,
         year: d.year.unwrap_or(0),
-        ..Default::default()
+        ..file
     }
 }
 
@@ -5987,6 +6316,7 @@ fn merge_link(dst: &mut Value, src: Value) {
 /// the richest audio/quality/track metadata on collisions.
 fn dedupe_links(links: Vec<Value>) -> Vec<Value> {
     let key = |l: &Value| {
+        if sources::is_lazy(l) { return sources::link_id(l); }
         let mut h: Vec<String> = l.get("headers").and_then(Value::as_object).map(|m| m.iter().map(|(k, v)| format!("{}:{}", k.to_lowercase(), v)).collect()).unwrap_or_default();
         h.sort();
         format!("{}|{}|{}", link_url(l), s(l, "referer").trim(), h.join(";"))
@@ -6028,7 +6358,7 @@ fn link_labels(app: &Arc<AppState>, d: &Detail, links: &[Value]) -> Vec<Option<(
         .map(|(i, l)| {
             let key = sources::label_key(&d.item.provider, &d.item.url, &sources::title_of(l), tw[i].0);
             let old = format!("{}|{}|{}#{}", d.item.provider, d.item.url, sources::title_of(l), tw[i].0);
-            sources::label_of_for(l, saved.get(&key).or_else(|| saved.get(&old)).map(String::as_str), Some(&d.item.provider))
+            sources::label_of_for(l, saved.get(&key).or_else(|| saved.get(&old)).map(String::as_str), Some(discover::via(l).unwrap_or(&d.item.provider)))
         })
         .collect()
 }
@@ -6071,7 +6401,8 @@ fn push_sources(ui: &MainWindow, p: &Playing) {
         .map(|r| {
             let (i, l) = (r.idx, &p.links[r.idx]);
             let raw = sources::title_of(l);
-            let base = sources::display_title(l, Some(&p.show));
+            let lazy = sources::is_lazy(l);
+            let (base, range, size) = if lazy { sources::facts(l) } else { (sources::display_title(l, Some(&p.show)), String::new(), String::new()) };
             // Sources that read the same are told apart by number (twins by raw name).
             let title = match tw[i] {
                 (n, many) if many > 1 && base.contains(" · ") => format!("{base} · #{n}"),
@@ -6106,9 +6437,14 @@ fn push_sources(ui: &MainWindow, p: &Playing) {
                 warn: failed,
                 seek: match ranged[i] { Some(true) => "Sarılabilir", Some(false) => "Sınırlı", None => "" }.into(),
                 last: last == Some(i),
+                range: range.into(),
+                size: size.into(),
+                cached: sources::is_cached(l),
+                dim: sources::not_cached(l),
                 mirrors: r.mirrors as i32,
                 // The current link is always shown, even as another host's mirror.
-                hidden: r.mirror_of.is_some() && i != p.current && last != Some(i),
+                hidden: (r.folded || r.mirror_of.is_some()) && i != p.current && last != Some(i),
+                badge: r.pick.into(),
             }
         })
         .collect();
@@ -6143,34 +6479,53 @@ fn save_progress(ctx: &Ctx, mpv_state: &Arc<MpvState>, finished: bool) {
 }
 
 fn save_progress_with(ctx: &Ctx, raw: f64, dur: f64, finished: bool) {
-    let st = ctx.st();
-    let Some(p) = st.playing.as_ref() else { return };
+    let Some((profile, item)) = progress_row(&ctx.st(), raw, dur, finished) else { return };
+    ctx.db.save_watch_progress_for(&profile, &item).log_err("save watch progress");
+}
+
+/// What the history keeps of the episode in the player, and for which profile.
+fn progress_row(st: &St, raw: f64, dur: f64, finished: bool) -> Option<(String, WatchHistoryItem)> {
+    let p = st.playing.as_ref()?;
     let d = &st.detail;
+    // A lobby's title is only worth coming back to with the plugin it is from.
+    if d.shared.is_some() && !party::can_return(st) { return None; }
     let watched = if finished { dur } else { crate::bridge::playback::watched_pos(raw, dur) };
     // Where to come back to keeps a resume not reached and never poisons
     // history with a duration snap from a faulty EOF; whether the episode is
     // done only ever follows what was really played.
     let pos = if finished { dur } else { crate::bridge::playback::recovery_pos(raw, dur) };
     if dur <= 0.0 || (pos < 5.0 && !finished) {
-        return;
+        return None;
     }
+    // Not one of the open title's episodes: nothing to keep.
+    let name = d.eps.get(p.detail_ep)?.name.clone();
     let (season, ep) = d.ep_key(p.detail_ep);
     let item = WatchHistoryItem {
         id: None,
         media_id: d.item.url.clone(),
         provider_id: d.item.provider.clone(),
         title: if d.title.is_empty() { d.item.title.clone() } else { d.title.clone() },
-        poster_url: Some(if d.poster.is_empty() { d.item.poster.clone() } else { d.poster.clone() }).filter(|x| !x.is_empty()),
+        poster_url: Some(if d.poster.is_empty() { d.item.poster.clone() } else { d.poster.clone() }).filter(|x| !x.is_empty() && !home_cache::sensitive(x)),
         episode_num: Some(ep as i32),
         season_num: Some(season as i32),
-        episode_name: Some(d.eps[p.detail_ep].name.clone()).filter(|x| !x.is_empty()),
+        episode_name: Some(name).filter(|x| !x.is_empty()),
         position_ms: (pos * 1000.0) as i64,
         duration_ms: (dur * 1000.0) as i64,
         last_watched_at: chrono::Utc::now().timestamp(),
         is_completed: completed(finished, watched, dur),
     };
-    drop(st);
-    ctx.db.save_watch_progress(&item).log_err("save watch progress");
+    Some((p.profile.clone(), item))
+}
+
+/// Another title is about to take the open one's place: the episode in the
+/// player is saved under its own title and let go. Its index and the progress
+/// timer mean nothing for the next title.
+fn leave_playing(ctx: &Ctx, mpv_state: &Arc<MpvState>) {
+    if ctx.st().playing.is_none() { return; }
+    save_progress(ctx, mpv_state, false);
+    refresh_history(ctx);
+    PROGRESS_TIMER.with(slint::Timer::stop);
+    ctx.st().playing = None;
 }
 
 /// An episode counts as watched at its natural end or past 92 % of what was
@@ -6180,13 +6535,63 @@ fn completed(finished: bool, watched: f64, dur: f64) -> bool {
     finished || (dur > 0.0 && watched / dur > 0.92)
 }
 
+/// Hands the chosen link of `p` to the player: where to go on, titles, sources.
+#[allow(clippy::too_many_arguments)]
+fn begin_playing(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>, d: &Detail, p: Playing, status: String, times: pipeline::Times) {
+    let sh = ui.global::<Shell>();
+    let idx = p.detail_ep;
+    let (season, ep) = d.ep_key(idx);
+    // Resume where this episode was left, unless it was nearly done.
+    if let Some(h) = d.history.get(&(season, ep)) {
+        if !h.0 && h.1 > 15_000 && (h.2 <= 0 || (h.1 as f64) < h.2 as f64 * 0.95) {
+            set_pending_resume(h.1 as f64 / 1000.0);
+        }
+    }
+    let title = d.player_title(idx);
+    let mut spec = spec_of(&p.links[p.current], title);
+    spec.sub = sub_hint(d, idx, std::mem::take(&mut spec.sub));
+    let subs = p.subs.clone();
+    push_sources(ui, &p);
+    sh.set_p_catalog(true);
+    sh.set_p_offline(d.offline);
+    sh.set_p_title(d.player_labels(idx).0.into());
+    sh.set_p_sub(d.player_labels(idx).1.into());
+    sh.set_p_has_prev(d.prev_ep(idx).is_some());
+    sh.set_p_has_next(d.next_ep(idx).is_some());
+    sh.set_p_next_label(d.next_ep(idx).map(|n| d.ep_label(n)).unwrap_or_default().into());
+    sh.set_d_status(status.into());
+    ctx.st().put_playing(d, p);
+    dub_next::bind(&spec);
+    ui.set_has_file(true);
+    crate::bridge::smartskip::set_catalog(skip_ctx(d, idx, &spec.url));
+    times.mark("mpv_open");
+    start_open(ui, mpv_state, app_state, &spec, subs);
+    trim_poster_cache_for_playback();
+    sync_glass_env(ui);
+    if d.series {
+        let mut st = ctx.st();
+        let s_i = st.detail.seasons.iter().position(|x| *x == season).unwrap_or(0);
+        st.detail.season_idx = s_i;
+        let det = st.detail.clone();
+        drop(st);
+        push_episodes(ui, &det, idx as i32);
+    } else {
+        sh.set_d_current_ep(idx as i32);
+    }
+    start_progress_timer(ctx, mpv_state, app_state);
+}
+
 fn play_episode(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>, idx: usize) {
     {
         let mut st = ctx.st();
-        if st.resolving || idx >= st.detail.eps.len() {
+        if st.resolving || idx >= st.detail.eps.len() || st.detail.shared.is_some() {
             return;
         }
-        st.resolving = true;
+        st.resolving = !st.detail.offline;
+    }
+    if ctx.st().detail.offline {
+        downloads::play_file(ctx, ui, mpv_state, app_state, idx);
+        return;
     }
     let times = pipeline::Times::play();
     times.mark("play");
@@ -6221,60 +6626,72 @@ fn play_episode(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_
         let _hold = ctx.engine.hold();
         let t = std::time::Instant::now();
         // Fetched and checked while the previous episode played (`preload_next`).
-        // Early open: the engine answers loadLinks only once (no per-link
-        // events), but returns what arrived by `timeoutMs`. A first short call
-        // starts the video with those links; a plugin still working then is
-        // asked again in full behind the player and its other links join the
-        // source list (`merge_late_links`).
-        let mut more: Option<Prov> = None;
+        // Early open: the engine tells each link as the plugin finds it. The
+        // video starts with the first good ones (`pipeline::start_now`); the
+        // same call goes on behind the player and its other links join the
+        // source list (`late_links`).
+        let mut more: Option<Arc<pipeline::Flight>> = None;
         let r = match take_preload(gen, idx) {
             Some(v) => { ctx.st().warm = None; Ok(v) },
             None => match ctx.prov(&d.item.provider).await {
-                // Bounded here: a plugin that ignores its own limit otherwise
-                // holds the start for the engine's 90 s call cap.
                 Some(p) => {
-                    let first = pipeline::first(&ctx, &p, gen, idx, &d.eps[idx].data).await;
+                    let ok = |l: &Value| link_ok(l) && !sources::not_cached(l) && source_choice::matches_episode(&d, idx, l);
+                    let (flight, reply) = pipeline::open(&ctx, &p, gen, idx, &d.eps[idx].data, ok).await;
                     if PREP_GEN.load(Ordering::SeqCst) != prep_gen { return; }
-                    let outcome = early_outcome(&first);
-                    match outcome {
-                        Early::Done => first,
-                        Early::Partial if !first.as_ref().is_ok_and(|v| v["links"].as_array().is_some_and(|links|
-                            links.iter().any(|l| link_ok(l) && source_choice::matches_episode(&d, idx, l)))) =>
-                            pipeline::full(&ctx, &p, &d.eps[idx].data).await,
-                        Early::Partial => {
-                            more = Some(p);
-                            first
-                        }
-                        // Nothing yet (or a hung call): the full wait, as before.
-                        Early::Retry => pipeline::full(&ctx, &p, &d.eps[idx].data).await,
-                    }
+                    if reply.as_ref().is_ok_and(|v| v["completed"] == false && v["error"].is_null()) { more = Some(flight); }
+                    reply
                 }
                 None => Err("sağlayıcı yüklü değil".into()),
             },
         };
-        let links: Vec<Value> = r
-            .as_ref()
-            .ok()
-            .and_then(|v| v.get("links").and_then(Value::as_array).cloned())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(link_ok)
-            .collect();
-        let links = dedupe_links(links.into_iter().filter(|l| source_choice::matches_episode(&d, idx, l)).collect());
+        let playable = |r: &Result<Value, String>| -> Vec<Value> {
+            let all = r.as_ref().ok().and_then(|v| v["links"].as_array()).into_iter().flatten();
+            dedupe_links(all.filter(|l| link_ok(l) && source_choice::matches_episode(&d, idx, l)).cloned().collect())
+        };
+        let mut r = r;
+        let mut links = playable(&r);
         if !links.is_empty() { times.mark("first_playable_links"); }
         let alive = || PREP_GEN.load(Ordering::SeqCst) == prep_gen && ctx.st().detail_gen == gen;
-        if !links.is_empty() && source_choice::prepare(&app_state, &d, idx, &links, false, alive).await.is_none() { return; }
-        let subs: Vec<SubItem> = r.as_ref().ok().map(|v| subfiles::parse_subs(v.get("subtitles"))).unwrap_or_default();
-        let err = match &r {
+        // Only a start that was cancelled ends here: nothing playable, or
+        // another title opened, still goes on to clear the waiting screen.
+        let stopped = || PREP_GEN.load(Ordering::SeqCst) != prep_gen;
+        if !source_choice::went_on(&app_state, &d, idx, &links, alive, stopped).await { return; }
+        // None of the early ones can be opened by anyone: the rest decides.
+        if alive() && (source_choice::all_spent(&links) || links.iter().all(sources::not_cached)) {
+            if let Some(flight) = more.take() {
+                r = flight.result().await;
+                links = playable(&r);
+                if !source_choice::went_on(&app_state, &d, idx, &links, alive, stopped).await { return; }
+            }
+        }
+        let mut subs: Vec<SubItem> = r.as_ref().ok().map(|v| subfiles::parse_subs(v.get("subtitles"))).unwrap_or_default();
+        let mut err = match &r {
+            Err(e) if e == discover::NO_SOURCE => Some(e.clone()),
             Err(e) => Some(format!("Bağlantı alınamadı: {e}")),
             Ok(_) if links.is_empty() => Some("Oynatılabilir bağlantı bulunamadı (DRM, torrent veya desteklenmeyen kaynak).".to_string()),
+            Ok(_) if more.is_none() && source_choice::all_spent(&links) => Some("Bu kaynaktaki dosyalar silinmiş ya da günlük indirme kotası dolmuş. Başka bir sağlayıcı seç.".to_string()),
             Ok(_) => None,
         };
-        let secs = t.elapsed().as_secs_f32();
         tracing::info!(provider = %d.item.provider, links = links.len(), early = more.is_some(), ms = t.elapsed().as_millis() as u64, "perf: loadLinks");
-        let partial = more.is_some();
-        let labels = link_labels(&app_state, &d, &links);
-        let (order, last_family) = source_choice::ranked_with_history(&app_state, &d, idx, &links, &labels);
+        let mut labels = link_labels(&app_state, &d, &links);
+        let (mut order, mut last_family) = source_choice::ranked_with_history(&app_state, &d, idx, &links, &labels);
+        let mut failed = vec![false; links.len()];
+        if err.is_none() && alive() {
+            err = open_first(&ctx.remote, &mut links, &mut order, &mut failed, alive).await;
+        }
+        if err.is_some() && alive() {
+            if let Some((flight, v)) = discover::instead(&ctx, &d, idx, &links).await {
+                more = (v["completed"] == false).then_some(flight);
+                subs = subfiles::parse_subs(v.get("subtitles"));
+                links = playable(&Ok(v));
+                if !source_choice::went_on(&app_state, &d, idx, &links, alive, stopped).await { return; }
+                labels = link_labels(&app_state, &d, &links);
+                (order, last_family) = source_choice::ranked_with_history(&app_state, &d, idx, &links, &labels);
+                failed = vec![false; links.len()];
+                err = open_first(&ctx.remote, &mut links, &mut order, &mut failed, alive).await;
+            }
+        }
+        let (secs, partial) = (t.elapsed().as_secs_f32(), more.is_some());
         ui_do(&w, move |ui| {
             let sh = ui.global::<Shell>();
             // Backed out while fetching: the cancel already reset the state.
@@ -6293,6 +6710,10 @@ fn play_episode(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_
             if let Some(e) = err {
                 dub_next::stop();
                 sh.set_d_status(e.clone().into());
+                if e == discover::NO_SOURCE {
+                    sh.set_page("plugins".into());
+                    sh.invoke_navigated("plugins".into());
+                }
                 sh.set_toast(e.into());
                 return;
             }
@@ -6301,114 +6722,112 @@ fn play_episode(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_
             if order.iter().any(|&i| sources::height_of(&links[i]) > sources::height_of(&links[best])) {
                 crate::bridge::playback::notify(ui, format!("Otomatik kaynak · {}", quality_of(&links[best])));
             }
-            let failed = vec![false; links.len()];
-            let p = Playing { detail_ep: idx, url: link_url(&links[best]), links, subs, current: best, labels, failed, retries: 0, verified: HashMap::new(), seek_ok: HashMap::new(), last_family, start_order: order, show: d.title.clone() };
-            let (season, ep) = d.ep_key(idx);
-            // Resume where this episode was left, unless it was nearly done.
-            if let Some(h) = d.history.get(&(season, ep)) {
-                if !h.0 && h.1 > 15_000 && (h.2 <= 0 || (h.1 as f64) < h.2 as f64 * 0.95) {
-                    set_pending_resume(h.1 as f64 / 1000.0);
-                }
-            }
-            let title = d.player_title(idx);
-            let mut spec = spec_of(&p.links[p.current], title);
-            spec.sub = sub_hint(&d, idx, std::mem::take(&mut spec.sub.release));
-            let subs = p.subs.clone();
-            push_sources(ui, &p);
-            sh.set_p_catalog(true);
-            sh.set_p_title(d.player_labels(idx).0.into());
-            sh.set_p_sub(d.player_labels(idx).1.into());
-            sh.set_p_has_prev(d.prev_ep(idx).is_some());
-            sh.set_p_has_next(d.next_ep(idx).is_some());
-            sh.set_p_next_label(d.next_ep(idx).map(|n| d.ep_label(n)).unwrap_or_default().into());
-            sh.set_d_status(if partial { format!("Bağlantı {secs:.1} sn'de hazırlandı · diğer kaynaklar arka planda") } else { format!("Bağlantı {secs:.1} sn'de hazırlandı") }.into());
-            ctx.st().playing = Some(p);
-            dub_next::bind(&spec);
-            ui.set_has_file(true);
-            crate::bridge::smartskip::set_catalog(skip_ctx(&d, idx, &spec.url));
-            times.mark("mpv_open");
-            start_open(ui, &mpv_state, &app_state, &spec, subs);
-            trim_poster_cache_for_playback();
-            sync_glass_env(ui);
-            if d.series {
-                let mut st = ctx.st();
-                let s_i = st.detail.seasons.iter().position(|x| *x == d.eps[idx].season).unwrap_or(0);
-                st.detail.season_idx = s_i;
-                let det = st.detail.clone();
-                drop(st);
-                push_episodes(ui, &det, idx as i32);
-            } else {
-                sh.set_d_current_ep(idx as i32);
-            }
-            start_progress_timer(&ctx, &mpv_state, &app_state);
-            if let Some(provider) = more {
-                late_links(&ctx, &ui.as_weak(), &mpv_state, &app_state, provider, d.eps[idx].data.clone(), gen, idx);
+            let p = Playing { detail_ep: idx, url: link_url(&links[best]), links, subs, current: best, labels, failed, retries: 0, verified: HashMap::new(), seek_ok: HashMap::new(), last_family, start_order: order, show: d.title.clone(), profile: ctx.db.active_profile() };
+            let status = if partial { format!("Bağlantı {secs:.1} sn'de hazırlandı · diğer kaynaklar arka planda") } else { format!("Bağlantı {secs:.1} sn'de hazırlandı") };
+            begin_playing(&ctx, ui, &mpv_state, &app_state, &d, p, status, times);
+            if let Some(flight) = more {
+                late_links(&ctx, &ui.as_weak(), &mpv_state, &app_state, flight, gen, idx);
             }
         });
     });
     owner.st().play_task = Some(task.abort_handle());
 }
 
-/// The first, short `loadLinks` of an episode start (the plugin's own
-/// `timeoutMs`): links found by then start the video at once.
-const EARLY_LINKS_MS: u64 = 3000;
-const EARLY_LINKS_TIMEOUT: Duration = Duration::from_secs(EARLY_LINKS_MS / 1000 + 5);
+/// Links opened on the user's account before an episode gives up.
+const MAX_LAZY_OPENS: usize = 3;
+const NOT_CACHED: &str = "TorBox önbelleğinde yok. İndirme başlatılmaz, başka bir kaynak seç.";
 
-#[derive(Debug, PartialEq, Eq)]
-enum Early {
-    /// The plugin finished (or failed for good): this is the answer.
-    Done,
-    /// It was still working with playable links found: play now, fetch the rest.
-    Partial,
-    /// Nothing playable yet: ask again with the full wait.
-    Retry,
-}
-
-fn early_outcome(r: &Result<Value, String>) -> Early {
-    match r {
-        Err(e) if e == "zaman aşımı" || e.contains("Timed out") => Early::Retry,
-        Err(_) => Early::Done,
-        Ok(v) => {
-            let completed = v.get("completed").and_then(Value::as_bool).unwrap_or(true);
-            let failed = v.get("error").is_some_and(|e| !e.is_null()) || v.get("fullScreen").and_then(Value::as_bool).unwrap_or(false);
-            let playable = v.get("links").and_then(Value::as_array).is_some_and(|a| a.iter().any(link_ok));
-            match (completed || failed, playable) {
-                (true, _) => Early::Done,
-                (false, true) => Early::Partial,
-                (false, false) => Early::Retry,
-            }
+/// Gives a link of an addon or TorBox its address. Nothing else asks for one:
+/// each question counts against the user's account.
+async fn open_link(remote: &remote::Remote, l: &mut Value, renew: bool) -> Result<(), remote::Fail> {
+    if sources::not_cached(l) {
+        return Err(remote::Fail { text: NOT_CACHED.to_owned(), account: false });
+    }
+    match remote.open(&s(l, "lazy"), renew).await {
+        Ok(r) => {
+            source_choice::opened(l, Ok(r.seekable));
+            crate::services::fusion::mark_private(r.url.expose());
+            l["url"] = r.url.expose().into();
+            if let Some(f) = r.file { chosen_file(l, &f); }
+            l["headers"] = r.headers.iter().map(|(k, v)| (k.clone(), Value::from(v.expose()))).collect::<serde_json::Map<_, _>>().into();
+            Ok(())
+        }
+        Err(e) => {
+            if !e.account { source_choice::opened(l, Err(())); }
+            Err(e)
         }
     }
 }
 
-/// (title, episode) whose remaining links (and late subtitles) are still being fetched.
-fn late_links(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, mpv_state: &Arc<MpvState>, app: &Arc<AppState>, p: Prov, data: String, gen: u64, idx: usize) {
+/// What TorBox says of the file it chose, over what the addon said: an addon's
+/// hash of a file of another size is of another file.
+fn chosen_file(l: &mut Value, f: &turkostream_sources::torbox::File) {
+    if f.size == 0 { return }
+    if f.video_hash.is_some() || l["size"].as_u64().is_some_and(|n| n != f.size) {
+        l["videoHash"] = f.video_hash.as_deref().into();
+    }
+    l["size"] = f.size.into();
+}
+
+/// Opens the first link of `order` when it is a lazy one, and the next only if
+/// that fails. `Some` = why nothing can be played.
+async fn open_first(remote: &remote::Remote, links: &mut [Value], order: &mut Vec<usize>, failed: &mut [bool], alive: impl Fn() -> bool) -> Option<String> {
+    let mut why = links.iter().any(sources::not_cached).then(|| NOT_CACHED.to_owned());
+    for _ in 0..MAX_LAZY_OPENS {
+        let Some(&i) = order.first() else { break };
+        if !sources::is_lazy(&links[i]) { return None; }
+        match open_link(remote, &mut links[i], false).await {
+            Ok(()) => return None,
+            Err(e) => {
+                why = Some(e.text);
+                if e.account || !alive() { break; }
+                failed[i] = true;
+                order.remove(0);
+            }
+        }
+    }
+    why
+}
+
+/// What one `loadLinks` is asked to finish in.
+const LINKS_MS: u64 = 30_000;
+/// How long the start waits for a better source than the ones already found.
+const EARLY_LINKS: Duration = Duration::from_secs(3);
+
+/// The links (and subtitles) the plugin finds after the start join the list
+/// as they come, in batches, so a failover has them before the plugin ends.
+fn late_links(ctx: &Arc<Ctx>, w: &Weak<MainWindow>, mpv_state: &Arc<MpvState>, app: &Arc<AppState>, flight: Arc<pipeline::Flight>, gen: u64, idx: usize) {
     let owner = ctx.clone();
     let (ctx, w, mpv_state, app) = (ctx.clone(), w.clone(), mpv_state.clone(), app.clone());
     let task = runtime().spawn(async move {
         let _hold = ctx.engine.hold();
         let t = std::time::Instant::now();
-        let r = pipeline::full(&ctx, &p, &data).await;
-        let (links, subs): (Vec<Value>, Vec<SubItem>) = match r {
-            Ok(v) => (
-                v.get("links").and_then(Value::as_array).cloned().unwrap_or_default().into_iter().filter(link_ok).collect(),
-                subfiles::parse_subs(v.get("subtitles")),
-            ),
-            _ => (Vec::new(), Vec::new()),
-        };
-        tracing::info!(links = links.len(), subs = subs.len(), ms = t.elapsed().as_millis() as u64, "perf: loadLinks (rest, behind the player)");
-        if links.is_empty() && subs.is_empty() {
-            return;
+        let deadline = tokio::time::Instant::now() + LOAD_LINKS_TIMEOUT;
+        let mut seen = 0;
+        loop {
+            let Ok(now) = tokio::time::timeout_at(deadline, flight.more(seen)).await else { break };
+            let last = flight.done();
+            let answer = if last { flight.result().await.unwrap_or_else(|_| flight.so_far()) } else { flight.so_far() };
+            let links: Vec<Value> = answer["links"].as_array().into_iter().flatten().filter(|l| link_ok(l)).cloned().collect();
+            let subs = subfiles::parse_subs(answer.get("subtitles"));
+            tracing::info!(links = links.len(), subs = subs.len(), last, ms = t.elapsed().as_millis() as u64, "perf: loadLinks (rest, behind the player)");
+            if !links.is_empty() || !subs.is_empty() {
+                let (ctx, mpv_state, app) = (ctx.clone(), mpv_state.clone(), app.clone());
+                ui_do(&w, move |ui| merge_late_links(&ctx, ui, &mpv_state, &app, gen, idx, links, subs));
+            }
+            if last { break; }
+            seen = now;
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        ui_do(&w, move |ui| merge_late_links(&ctx, ui, &mpv_state, &app, gen, idx, links, subs));
     });
     owner.st().late_task = Some(task.abort_handle());
 }
 
 /// Links not already listed (by url), deduplicated among themselves.
 fn new_links(known: &[Value], more: Vec<Value>) -> Vec<Value> {
-    let have: HashSet<String> = known.iter().map(link_url).collect();
-    dedupe_links(more.into_iter().filter(|l| !have.contains(&link_url(l))).collect())
+    let id = |l: &Value| if sources::is_lazy(l) { sources::link_id(l) } else { link_url(l) };
+    let have: HashSet<String> = known.iter().map(id).collect();
+    dedupe_links(more.into_iter().filter(|l| !have.contains(&id(l))).collect())
 }
 
 fn merge_late_links(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app: &Arc<AppState>, gen: u64, idx: usize, more: Vec<Value>, more_subs: Vec<SubItem>) {
@@ -6493,6 +6912,12 @@ fn take_preload(gen: u64, idx: usize) -> Option<Value> {
     (p.gen == gen && p.idx == idx && p.at.elapsed() < PRELOAD_TTL).then_some(p.answer)
 }
 
+/// The source changed: what was fetched from the old one is not played.
+fn forget_preload() {
+    *PRELOAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *PRELOAD_TRIED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
 /// Whether the next episode is fetched now: in the last 8 minutes, or the
 /// last fifth of an episode shorter than 40 minutes. Always well inside
 /// `PRELOAD_TTL` of the episode's end, so the answer is still fresh when used.
@@ -6552,7 +6977,7 @@ fn preload_next(ctx: &Arc<Ctx>, mpv_state: &Arc<MpvState>, app_state: &Arc<AppSt
     }
     let (gen, cur, next, provider) = {
         let st = ctx.st();
-        let Some(p) = st.playing.as_ref() else { return };
+        let Some(p) = st.playing.as_ref().filter(|_| !st.detail.offline) else { return };
         let Some(next) = st.detail.next_ep(p.detail_ep) else { return };
         (st.detail_gen, p.detail_ep, next, st.detail.item.provider.clone())
     };
@@ -6582,7 +7007,7 @@ fn preload_next(ctx: &Arc<Ctx>, mpv_state: &Arc<MpvState>, app_state: &Arc<AppSt
         let Some(p) = ctx.prov(&provider).await else { return };
         if !still() { return; }
         let Some(flight) = pipeline::warm(&ctx, &p, gen, next, true) else { return };
-        let r = tokio::time::timeout(LOAD_LINKS_TIMEOUT, flight.result()).await.unwrap_or_else(|_| Err("zaman aşımı".into()));
+        let r = tokio::time::timeout(pipeline::links_wait(&p), flight.result()).await.unwrap_or_else(|_| Err("zaman aşımı".into()));
         let mut selected = None;
         let ok = match &r {
             Ok(v) => {
@@ -6616,7 +7041,7 @@ fn preload_next(ctx: &Arc<Ctx>, mpv_state: &Arc<MpvState>, app_state: &Arc<AppSt
                 let d = ctx.st().detail.clone();
                 if next < d.eps.len() {
                     let subs = crate::bridge::subfiles::parse_subs(answer.get("subtitles"));
-                    crate::bridge::subtitle::preload_next_subtitle(sub_hint(&d, next, String::new()), subs, app.clone(), ms.clone());
+                    crate::bridge::subtitle::preload_next_subtitle(sub_hint(&d, next, crate::bridge::subtitle::SubHint::default()), subs, app.clone(), ms.clone());
                 }
                 *PRELOAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Preload { main, gen, idx: next, at: std::time::Instant::now(), answer });
                 let (c, m, a) = (ctx.clone(), ms.clone(), app.clone());
@@ -6635,8 +7060,106 @@ fn preload_next(ctx: &Arc<Ctx>, mpv_state: &Arc<MpvState>, app_state: &Arc<AppSt
 
 /// Switches the episode to link `i`, resuming at `resume` (the caller's one
 /// decision: a failover's target, or where the user is); never re-read here,
-/// so a failed file's playhead cannot overwrite it.
+/// so a failed file's playhead cannot overwrite it. A lazy link is opened
+/// first, while what plays goes on.
 fn pick_source(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>, i: usize, resume: f64, by: PickBy) {
+    let turn = PICK.fetch_add(1, Ordering::SeqCst) + 1;
+    let (mut link, gen, ep) = {
+        let st = ctx.st();
+        let Some(p) = st.playing.as_ref() else { return };
+        match p.links.get(i) {
+            Some(l) if i != p.current && sources::is_lazy(l) => (l.clone(), st.detail_gen, p.detail_ep),
+            _ => {
+                drop(st);
+                return pick_opened(ctx, ui, mpv_state, app_state, i, resume, by);
+            }
+        }
+    };
+    if sources::not_cached(&link) {
+        crate::bridge::playback::notify(ui, NOT_CACHED);
+        return;
+    }
+    if by == PickBy::User { crate::bridge::playback::notify(ui, "Kaynak açılıyor…"); }
+    let (w, ctx, mpv_state, app_state) = (ui.as_weak(), ctx.clone(), mpv_state.clone(), app_state.clone());
+    runtime().spawn(async move {
+        let result = open_link(&ctx.remote, &mut link, false).await;
+        ui_do(&w, move |ui| {
+            {
+                let mut st = ctx.st();
+                // Another pick, episode or title came meanwhile.
+                if PICK.load(Ordering::SeqCst) != turn || st.detail_gen != gen { return; }
+                let Some(p) = st.playing.as_mut().filter(|p| p.detail_ep == ep) else { return };
+                let Some(slot) = p.links.get_mut(i).filter(|l| sources::link_id(l) == sources::link_id(&link)) else { return };
+                if result.is_ok() { *slot = link; } else { p.failed[i] = true; }
+            }
+            match result {
+                Ok(()) => {
+                    // What played went on while the link was being opened.
+                    let resume = if by == PickBy::User && FILE_READY.load(Ordering::SeqCst) { failover_pos(ui) } else { resume };
+                    pick_opened(&ctx, ui, &mpv_state, &app_state, i, resume, by);
+                }
+                Err(e) => lazy_failed(&ctx, ui, &mpv_state, &app_state, &e, resume, by == PickBy::Failover),
+            }
+        });
+    });
+}
+
+/// Counts source picks: an answer that comes after a newer one is dropped.
+static PICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A lazy link did not open. Nothing plays any more (`stopped`): the next
+/// compatible one, unless the account itself is the reason.
+fn lazy_failed(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>, e: &remote::Fail, resume: f64, stopped: bool) {
+    if let Some(p) = ctx.st().playing.as_ref() { push_sources(ui, p); }
+    if stopped && !e.account && failover(ui, mpv_state, app_state, resume) { return; }
+    let sh = ui.global::<Shell>();
+    sh.set_toast(e.text.clone().into());
+    if stopped {
+        sh.set_p_loading(false);
+        ui.set_controls_visible(true);
+    }
+}
+
+/// The server refused an address that had worked: it is asked for once more
+/// and the same file goes on at `pos`.
+fn renew_current(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>, pos: f64) -> bool {
+    let turn = PICK.load(Ordering::SeqCst);
+    let (mut link, gen, ep, cur) = {
+        let mut st = ctx.st();
+        let gen = st.detail_gen;
+        let Some(p) = st.playing.as_mut() else { return false };
+        let (ep, cur) = (p.detail_ep, p.current);
+        let l = &mut p.links[cur];
+        if !sources::is_lazy(l) || l["renewed"] == true || !matches!(crate::mpv::events::fault(), Some(crate::services::stream_caps::Fault::Http(401 | 403 | 404 | 410))) {
+            return false;
+        }
+        l["renewed"] = true.into();
+        (l.clone(), gen, ep, cur)
+    };
+    tracing::info!(pos = pos as u64, "source address refused: asking for a new one");
+    let (w, ctx, mpv_state, app_state) = (ui.as_weak(), ctx.clone(), mpv_state.clone(), app_state.clone());
+    runtime().spawn(async move {
+        let result = open_link(&ctx.remote, &mut link, true).await;
+        ui_do(&w, move |ui| {
+            {
+                let mut st = ctx.st();
+                if PICK.load(Ordering::SeqCst) != turn || st.detail_gen != gen { return; }
+                let Some(p) = st.playing.as_mut().filter(|p| p.detail_ep == ep && p.current == cur) else { return };
+                if result.is_ok() {
+                    p.url = link_url(&link);
+                    p.links[cur] = link;
+                }
+            }
+            match result {
+                Ok(()) => reopen_current(&ctx, ui, &mpv_state, &app_state, pos),
+                Err(e) => lazy_failed(&ctx, ui, &mpv_state, &app_state, &e, pos, true),
+            }
+        });
+    });
+    true
+}
+
+fn pick_opened(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>, i: usize, resume: f64, by: PickBy) {
     let (spec, subs, chosen) = {
         let mut st = ctx.st();
         let d = st.detail.clone();
@@ -6658,7 +7181,7 @@ fn pick_source(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_s
         let pin = crate::services::settings::SourcePref { host: host.clone(), height: sources::height_of(&p.links[i]) };
         let chosen = (by == PickBy::User).then(|| (key, p.labels.get(i).cloned().flatten().map(|(a, _)| a), pin, fail_host));
         let mut spec = spec_of(&p.links[i], title);
-        spec.sub = sub_hint(&d, p.detail_ep, std::mem::take(&mut spec.sub.release));
+        spec.sub = sub_hint(&d, p.detail_ep, std::mem::take(&mut spec.sub));
         (spec, p.subs.clone(), chosen)
     };
     // A source picked by hand is the series' choice: its host and height, and
@@ -6693,6 +7216,9 @@ fn pick_source(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_s
 
 /// The source and position a seek offer would move to (`offer_seekable`).
 static SEEK_OFFER: Mutex<Option<(u64, usize, usize, f64)>> = Mutex::new(None);
+/// The measured link of an offer about a slow source; `usize::MAX` = the offer
+/// is about a seek target.
+static SLOW_OFFER: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// A seek this source cannot serve (its server sends only from the start,
 /// the target is outside the buffer): offers to keep `target` and move to
@@ -6707,6 +7233,7 @@ pub(crate) fn offer_seekable(ui: &MainWindow, target: f64) -> bool {
     let Some(p) = st.playing.as_ref() else { return false };
     let Some(i) = p.fallback(target.max(31.0)) else { return false };
     *SEEK_OFFER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((st.detail_gen, p.detail_ep, p.current, target));
+    SLOW_OFFER.store(usize::MAX, Ordering::SeqCst);
     let t = target.max(0.0) as u64;
     let at = if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) };
     drop(st);
@@ -6722,12 +7249,25 @@ static STALLS: Mutex<(i64, Option<std::time::Instant>, u32, f64, bool)> = Mutex:
 /// in all (a single seek-induced refill is not enough).
 const SLOW_STALLS: u32 = 2;
 const SLOW_SECS: f64 = 5.0;
+/// One stall this long is enough by itself, judged while it still lasts.
+const STUCK_WAIT: Duration = Duration::from_secs(10);
+thread_local! {
+    static STUCK: slint::Timer = slint::Timer::default();
+}
 
-/// Selects a slow-source alternative for `on_cache_stall` at the real playback
+/// The alternatives for `on_cache_stall`, best first, at the real playback
 /// position `pos` (so `pos <= 30.0` can still pick a fast non-ranged mirror
 /// such as HubCloud 10Gbps) and penalizes the stalling host in memory.
-fn slow_stall_pick(links: &[Value], labels: &[Option<(String, bool)>], current: usize, failed: &[bool], ranged: &[Option<bool>], pos: f64) -> Option<(usize, bool)> {
-    let found = sources::slow_alternative(links, labels, current, failed, ranged, pos, &source_choice::health(links));
+fn slow_stall_pick(links: &[Value], labels: &[Option<(String, bool)>], current: usize, failed: &[bool], ranged: &[Option<bool>], pos: f64) -> Vec<(usize, bool)> {
+    let bad = source_choice::health(links);
+    let mut out = failed.to_vec();
+    out.resize(links.len(), false);
+    let mut found = Vec::new();
+    while found.len() < 4 {
+        let Some((i, same)) = sources::slow_alternative(links, labels, current, &out, ranged, pos, &bad) else { break };
+        out[i] = true;
+        found.push((i, same));
+    }
     if let Some(cur) = links.get(current) {
         // Later picks of this session rank the slow host after the others (for
         // HOST_TTL, in memory); the saved pin is not touched.
@@ -6738,7 +7278,8 @@ fn slow_stall_pick(links: &[Value], labels: &[Option<(String, bool)>], current: 
 
 /// `paused-for-cache` changed. A source that keeps starving is replaced for
 /// this time only (`PickBy::Failover`, nothing persisted, a hand-picked pin
-/// stays): certainly the same file on another healthy host → switched at once;
+/// stays), but only by one that was asked meanwhile and is clearly faster: a
+/// slow picture is better than none. Certainly the same file → switched;
 /// anything less certain → offered in the seek-offer bar. Never a lower
 /// resolution or another audio label (`sources::slow_alternative`).
 pub(crate) fn on_cache_stall(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>, paused: bool) {
@@ -6749,9 +7290,26 @@ pub(crate) fn on_cache_stall(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_sta
             *s = (entry, None, 0, 0.0, false);
         }
         if paused {
-            s.1.get_or_insert_with(std::time::Instant::now);
-            false
+            let since = *s.1.get_or_insert_with(std::time::Instant::now);
+            let armed = !s.4;
+            drop(s);
+            if armed {
+                let (weak, mpv_state, app_state) = (ui.as_weak(), mpv_state.clone(), app_state.clone());
+                STUCK.with(|t| t.start(slint::TimerMode::SingleShot, STUCK_WAIT, move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    {
+                        let mut s = STALLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if s.0 != crate::mpv::events::current_entry() || s.1 != Some(since) || s.4 || !FILE_READY.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        s.4 = true;
+                    }
+                    leave_slow_source(&ui, &mpv_state, &app_state);
+                }));
+            }
+            return;
         } else if let Some(t) = s.1.take() {
+            STUCK.with(slint::Timer::stop);
             s.2 += 1;
             s.3 += t.elapsed().as_secs_f64();
             let trip = !s.4 && s.2 >= SLOW_STALLS && s.3 >= SLOW_SECS;
@@ -6761,28 +7319,54 @@ pub(crate) fn on_cache_stall(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_sta
             false
         }
     };
-    if !trip || !FILE_READY.load(Ordering::SeqCst) {
-        return;
+    if trip && FILE_READY.load(Ordering::SeqCst) {
+        leave_slow_source(ui, mpv_state, app_state);
     }
+}
+
+fn leave_slow_source(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>) {
     let Some(ctx) = CTX.get() else { return };
     let pos = failover_pos(ui);
-    let found = {
+    let (found, links, ep, cur, gen) = {
         let st = ctx.st();
         let Some(p) = st.playing.as_ref() else { return };
-        slow_stall_pick(&p.links, &p.labels, p.current, &p.failed, &p.ranged(), pos).map(|(i, same)| (i, same, p.detail_ep, p.current, st.detail_gen))
+        (slow_stall_pick(&p.links, &p.labels, p.current, &p.failed, &p.ranged(), pos), p.links.clone(), p.detail_ep, p.current, st.detail_gen)
     };
-    let Some((i, same, ep, cur, gen)) = found else {
+    if found.is_empty() {
         tracing::info!(pos = pos as u64, "slow source: no compatible alternative");
         return;
-    };
-    tracing::info!(to = i, same, pos = pos as u64, "slow source: alternative");
-    if same {
-        crate::bridge::playback::notify(ui, "Kaynak yavaş: aynı dosya başka sunucudan açılıyor…");
-        pick_source(ctx, ui, mpv_state, app_state, i, pos, PickBy::Failover);
-    } else {
-        *SEEK_OFFER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((gen, ep, cur, pos));
-        ui.global::<Shell>().set_seek_offer("Bu kaynak yavaş; uygun başka bir sunucuya geçilsin mi?".into());
     }
+    let (w, ctx, mpv_state, app_state) = (ui.as_weak(), ctx.clone(), mpv_state.clone(), app_state.clone());
+    let entry = crate::mpv::events::current_entry();
+    runtime().spawn(async move {
+        let now = mpv_state.get().ok().and_then(|m| m.get::<f64>("cache-speed").ok()).unwrap_or(0.0);
+        let order: Vec<usize> = found.iter().map(|f| f.0).collect();
+        let best = source_choice::faster(&links, &order, now).await;
+        let Some(&(i, same)) = best.and_then(|b| found.iter().find(|f| f.0 == b)) else {
+            tracing::info!(asked = order.len(), "slow source: nothing faster, staying");
+            return;
+        };
+        ui_do(&w, move |ui| {
+            let still = {
+                let st = ctx.st();
+                st.detail_gen == gen && entry == crate::mpv::events::current_entry()
+                    && st.playing.as_ref().is_some_and(|p| p.detail_ep == ep && p.current == cur && p.links.get(i).is_some_and(|l| link_url(l) == link_url(&links[i])))
+            };
+            if !still || !FILE_READY.load(Ordering::SeqCst) {
+                return;
+            }
+            let pos = failover_pos(ui);
+            tracing::info!(to = i, same, pos = pos as u64, "slow source: alternative");
+            if same {
+                crate::bridge::playback::notify(ui, "Kaynak yavaş: aynı dosya başka sunucudan açılıyor…");
+                pick_source(&ctx, ui, &mpv_state, &app_state, i, pos, PickBy::Failover);
+            } else {
+                *SEEK_OFFER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((gen, ep, cur, pos));
+                SLOW_OFFER.store(i, Ordering::SeqCst);
+                ui.global::<Shell>().set_seek_offer("Bu kaynak yavaş; uygun başka bir sunucuya geçilsin mi?".into());
+            }
+        });
+    });
 }
 
 /// The user took the offer: the same choice is made again now (the source
@@ -6790,12 +7374,18 @@ pub(crate) fn on_cache_stall(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_sta
 fn accept_seek_offer(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>) {
     ui.global::<Shell>().set_seek_offer(SharedString::new());
     let Some((gen, ep, cur, target)) = SEEK_OFFER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return };
+    // A slow source kept playing after the offer: go on from where it is now.
+    let slow = Some(SLOW_OFFER.load(Ordering::SeqCst)).filter(|i| *i != usize::MAX);
+    let target = if slow.is_some() && FILE_READY.load(Ordering::SeqCst) { failover_pos(ui) } else { target };
     let next = {
         let st = ctx.st();
         st.playing
             .as_ref()
             .filter(|p| st.detail_gen == gen && p.detail_ep == ep && p.current == cur)
-            .and_then(|p| p.fallback(target.max(31.0)))
+            .and_then(|p| match slow {
+                Some(i) => Some(i).filter(|&i| p.failed.get(i) == Some(&false)),
+                None => p.fallback(target.max(31.0)),
+            })
     };
     let Some(i) = next else { return };
     tracing::info!(to = i, target = target as u64, "seek offer taken");
@@ -6898,6 +7488,21 @@ fn refresh_history(ctx: &Ctx) {
     st.detail.history = h;
 }
 
+/// The catalog title on screen, for the system media controls and Discord.
+pub(super) fn now_playing() -> Option<crate::bridge::now_playing::Title> {
+    let st = CTX.get()?.st();
+    let i = st.playing.as_ref()?.detail_ep;
+    let d = &st.detail;
+    let id = d.identity(i);
+    Some(crate::bridge::now_playing::Title {
+        name: d.player_labels(i).0,
+        series: d.series,
+        episode: id.episode.map(|e| (id.season.unwrap_or(0), e)),
+        poster: if d.poster.is_empty() { d.item.poster.clone() } else { d.poster.clone() },
+        kind: d.item.kind.clone(),
+    })
+}
+
 /// Leave the player for the shell. Saves where playback was and stops mpv.
 fn player_back(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>) {
     dub_next::stop();
@@ -6911,9 +7516,10 @@ fn player_back(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_s
     }
     ui.global::<Shell>().set_d_resolving(false);
     if let Some(task) = ctx.st().preload_task.take() { task.abort(); }
-    *PRELOAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    *PRELOAD_TRIED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    let catalog = ctx.st().playing.is_some();
+    forget_preload();
+    // Between two titles of a lobby nothing is in the player yet, but the page
+    // underneath still has to come back.
+    let catalog = ctx.st().playing.is_some() || party::here(ctx);
     if catalog {
         save_progress(ctx, mpv_state, false);
     }
@@ -6940,10 +7546,23 @@ fn player_back(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_s
     sh.set_sources(ModelRc::default());
     ui.set_has_file(false);
     ui.set_playing(false);
+    crate::bridge::now_playing::unready(ui);
+    crate::bridge::party::closed(ui);
     sync_glass_env(ui);
     if catalog {
         refresh_history(ctx);
+        if party::here(ctx) {
+            party::left(ctx, ui);
+            refresh_continue(ctx, &ui.as_weak());
+            return;
+        }
         let d = ctx.st().detail.clone();
+        if d.offline {
+            downloads::left(ctx, ui);
+            refresh_continue(ctx, &ui.as_weak());
+            return;
+        }
+        if sh.get_page() == "library" { downloads::show(ctx, ui); }
         let (_, label) = main_target(&d);
         sh.set_d_play_label(label.into());
         push_episodes(ui, &d, -1);
@@ -6971,16 +7590,18 @@ fn worth_probing(fault: Option<crate::services::stream_caps::Fault>) -> bool {
 /// answer, or a link already probed, goes on to `failover` as before.
 /// `true`: the probe took over (it ends in that reopen or in `failover`).
 fn probe_then_failover(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>, pos: f64, entry: i64) -> bool {
+    // Links of an addon or TorBox are never probed.
+    if ctx.st().playing.as_ref().is_some_and(|p| p.links.get(p.current).is_some_and(sources::is_lazy)) { return false; }
     let fault = crate::mpv::events::last_fault(entry).map(|f| f.0);
     if !worth_probing(fault) {
         tracing::info!(?fault, "failure needs no transport probe; failing over");
         return false;
     }
-    let (gen, ep, cur, spec) = {
+    let (gen, ep, cur, spec, links) = {
         let st = ctx.st();
         let Some(p) = st.playing.as_ref() else { return false };
         let Some(l) = p.links.get(p.current) else { return false };
-        (st.detail_gen, p.detail_ep, p.current, spec_of(l, String::new()))
+        (st.detail_gen, p.detail_ep, p.current, spec_of(l, String::new()), p.links.clone())
     };
     let u = spec.url.to_ascii_lowercase();
     if !(u.starts_with("http://") || u.starts_with("https://")) || crate::services::stream_caps::transport_probed(&spec.url) {
@@ -6990,8 +7611,18 @@ fn probe_then_failover(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState
     let ctx = ctx.clone();
     runtime().spawn(async move {
         let t = std::time::Instant::now();
-        let tr = crate::services::stream_caps::probe_transport(&spec.url, &spec.headers, spec.referer.as_deref(), fault).await;
+        // The next choice is asked meanwhile, so it is not another dead one.
+        let mut rest = std::pin::pin!(source_choice::ask_rest(&links, cur));
+        let mut probe = std::pin::pin!(crate::services::stream_caps::probe_transport(&spec.url, &spec.headers, spec.referer.as_deref(), fault));
+        let mut asked = false;
+        let tr = loop {
+            tokio::select! {
+                tr = &mut probe => break tr,
+                () = &mut rest, if !asked => asked = true,
+            }
+        };
         let bounded = crate::services::stream_caps::note_transport(&spec.url, tr);
+        if !bounded && !asked { rest.await; }
         tracing::info!(transport = ?tr, ms = t.elapsed().as_millis() as u64, host = %crate::services::stream_caps::host_of(&spec.url), "transport probe after failure");
         ui_do(&w, move |ui| {
             let same = {
@@ -7026,7 +7657,7 @@ fn reopen_current(ctx: &Arc<Ctx>, ui: &MainWindow, mpv_state: &Arc<MpvState>, ap
         let Some(l) = p.links.get(p.current) else { return };
         let title = d.player_title(p.detail_ep);
         let mut spec = spec_of(l, title);
-        spec.sub = sub_hint(&d, p.detail_ep, std::mem::take(&mut spec.sub.release));
+        spec.sub = sub_hint(&d, p.detail_ep, std::mem::take(&mut spec.sub));
         (spec, p.subs.clone())
     };
     tracing::info!(resume = resume as u64, "transport: reopening with bounded requests");
@@ -7077,6 +7708,9 @@ pub(crate) fn on_end_file(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state:
 /// was switched; the user can still pick any source by hand.
 fn failover(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>, pos: f64) -> bool {
     let Some(ctx) = CTX.get() else { return false };
+    // A file on the disk has no other server.
+    if ctx.st().detail.offline { return false; }
+    if renew_current(ctx, ui, mpv_state, app_state, pos) { return true; }
     let next = {
         let mut st = ctx.st();
         let Some(p) = st.playing.as_mut() else { return false };
@@ -7084,11 +7718,11 @@ fn failover(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
         if let Some(f) = p.failed.get_mut(cur) {
             *f = true;
         }
-        sources::note_host_failed(&sources::failed_host_of(&p.links[cur]));
+        sources::note_host_fault(&sources::failed_host_of(&p.links[cur]), crate::mpv::events::fault());
         if let Some(url) = p.links[cur].get("url").and_then(Value::as_str) {
             crate::services::stream_caps::note_transport_failed(url);
         }
-        let n = if p.retries < MAX_FAILOVERS { p.fallback(pos) } else { None };
+        let n = if p.retries < MAX_FAILOVERS { p.fallback(pos) } else { None }.filter(|&i| !source_choice::closed(&p.links[i]) && !sources::not_cached(&p.links[i]));
         if n.is_some() {
             p.retries += 1;
         }
@@ -7096,7 +7730,7 @@ fn failover(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
         push_sources(ui, p);
         n
     };
-    let Some(i) = next else { return false };
+    let Some(i) = next else { return party::look_up(ui, mpv_state, app_state, pos) };
     crate::bridge::playback::notify(ui, "Kaynak açılamadı/kesildi: aynı bölüm uyumlu başka sunucudan açılıyor…");
     pick_source(ctx, ui, mpv_state, app_state, i, pos, PickBy::Failover);
     true
@@ -7186,7 +7820,7 @@ pub(crate) fn on_eof(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc
                 sh.set_autonext_count(true);
                 sh.set_autonext_secs(5);
                 sh.set_autonext_show(true);
-            } else if !sh.get_p_has_next() && ctx.st().detail.series {
+            } else if !sh.get_p_has_next() && ctx.st().detail.series && !party::here(ctx) {
                 sh.set_toast("Son bölüme ulaşıldı".into());
             }
         },
@@ -7237,6 +7871,7 @@ fn mark_opening(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppS
     FILE_READY.store(false, Ordering::SeqCst);
     *OPENED_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
     ui.global::<Shell>().set_p_loading(true);
+    crate::bridge::party::opening(ui);
     arm_open_guard(ui, mpv_state, app_state, OPEN_WAIT, -1);
 }
 
@@ -7273,7 +7908,11 @@ fn arm_open_guard(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<Ap
                 m.command(&["stop"]).log_err("stop dead stream");
             }
             sh.set_p_loading(false);
-            sh.set_toast("Kaynak yanıt vermedi (sunucu görüntü göndermedi). Başka bir kaynak seçebilirsiniz.".into());
+            if party::here(CTX.get().expect("guard is armed by the catalog")) {
+                crate::bridge::party::unopened(&ui, "Kaynak yanıt vermedi.");
+            } else {
+                sh.set_toast("Kaynak yanıt vermedi (sunucu görüntü göndermedi). Başka bir kaynak seçebilirsiniz.".into());
+            }
             ui.set_controls_visible(true);
         });
     });
@@ -7343,6 +7982,7 @@ pub(crate) fn on_playback_restart(ui: &MainWindow, mpv_state: &Arc<MpvState>, re
                 sh.set_p_loading(false);
                 OPEN_GUARD.with(slint::Timer::stop);
                 dub_next::first_frame(&ui, &fusion_ms);
+                crate::bridge::party::first_frame(&ui);
             }
         },
     );
@@ -7498,13 +8138,13 @@ pub(crate) fn on_file_loaded(mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
         sh.set_sources(ModelRc::default());
         return;
     }
-    let catalog_stream = st.playing.is_some();
+    let (catalog_stream, offline) = (st.playing.is_some(), st.detail.offline);
     if let (Some(p), Ok(m)) = (st.playing.as_mut(), mpv_state.get()) {
         let bounded_active = m.get::<i64>("curl-max-request-size").unwrap_or(0) > 0;
         crate::services::stream_caps::note_transport_loaded(&path, bounded_active);
         p.verified.insert(p.current, measured(m));
         source_choice::measured_cap(p, crate::bridge::playback::seek_cap() == crate::services::stream_caps::Seek::Full);
-        source_choice::loaded(entry);
+        if !offline { source_choice::loaded(entry); }
         push_sources(ui, p);
     }
     drop(st);
@@ -8264,14 +8904,6 @@ async fn run_plugin_op_inner(ctx: &Arc<Ctx>, e: &PEntry, op: PluginOp) -> Result
 
 // ───────────────────────────── settings ─────────────────────────────
 
-fn show_profile(ui: &MainWindow, profile: &crate::services::settings::ProfileSettings) {
-    let sh = ui.global::<Shell>();
-    let [_, r, g, b] = profile.avatar_color.to_be_bytes();
-    sh.set_profile_color(slint::Color::from_rgb_u8(r, g, b));
-    sh.set_profile_initial(profile.name.chars().next().unwrap_or('M').to_uppercase().to_string().into());
-    sh.set_profile_name(profile.name.clone().into());
-}
-
 // Decode only a small local thumbnail off the event loop. A stale startup
 // load must never overwrite a later selection or a reset to initials.
 fn load_avatar(w: Weak<MainWindow>, app: Arc<AppState>, saved: Option<std::path::PathBuf>) {
@@ -8311,8 +8943,8 @@ fn load_avatar(w: Weak<MainWindow>, app: Arc<AppState>, saved: Option<std::path:
 }
 
 fn apply_settings(ui: &MainWindow, app_state: &Arc<AppState>) {
-    let Ok((mode, rm, le, profile, an, hr, st, cc, uc)) = app_state.with(|s, _| {
-        (s.theme_mode.clone(), s.reduce_motion, s.low_effects, s.profile.clone(), s.smartskip.auto_next, s.home_recs, s.seek_thumbs, s.credits_card, s.update_check)
+    let Ok((mode, rm, le, an, hr, st, cc, uc)) = app_state.with(|s, _| {
+        (s.theme_mode.clone(), s.reduce_motion, s.low_effects, s.smartskip.auto_next, s.home_recs, s.seek_thumbs, s.credits_card, s.update_check)
     }) else {
         return;
     };
@@ -8323,10 +8955,6 @@ fn apply_settings(ui: &MainWindow, app_state: &Arc<AppState>) {
     #[cfg(windows)]
     ts.set_system_dark(crate::win::system_dark());
     let sh = ui.global::<Shell>();
-    show_profile(ui, &profile);
-    if let Some(path) = profile.avatar_path {
-        load_avatar(ui.as_weak(), app_state.clone(), Some(path));
-    }
     sh.set_auto_next(an);
     sh.set_seek_thumbs(st);
     sh.set_update_auto(uc);
@@ -8376,6 +9004,7 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
     let w = ui.as_weak();
     *ctx.ui.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(w.clone());
 
+    profiles::start(&ctx, app_state, ui);
     FAVS.with(|f| *f.borrow_mut() = ctx.db.get_watchlist().unwrap_or_default().into_iter().map(|x| x.media_id).collect());
     refresh_plugins_async(&ctx, &w);
     ctx.st().home_sel = app_state.with(|s, _| s.home_providers.clone()).unwrap_or(None);
@@ -8383,6 +9012,7 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
     let sealed = app_state.with(|s, _| s.tmdb_sealed.clone()).unwrap_or_default();
     sh.set_tmdb_enabled(!sealed.is_empty());
     metadata::configure(sealed);
+    discover::follow(&ctx, app_state, ui);
     load_home(&ctx, &w, sh.get_home_recs());
     sh.on_tmdb_save({
         let (w, app, ctx) = (w.clone(), app_state.clone(), ctx.clone());
@@ -8448,6 +9078,7 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
     });
     let history = history_worker(ctx.clone(), w.clone());
     let _ = HISTORY_WRITER.set(history.clone());
+    profiles::wire(&ctx, app_state, mpv_state, ui, &history);
     sh.on_toggle_fav_card({
         let history = history.clone();
         let (ctx, w) = (ctx.clone(), w.clone());
@@ -8458,10 +9089,10 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
         }
     });
     sh.on_play_card({
-        let (ctx, w) = (ctx.clone(), w.clone());
+        let (ctx, app, w) = (ctx.clone(), app_state.clone(), w.clone());
         move |key| {
             if let Some(ui) = w.upgrade() {
-                open_detail(&ctx, &ui, key, true);
+                open_detail(&ctx, &app, &ui, key, true);
             }
         }
     });
@@ -8478,10 +9109,10 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
         }
     });
     sh.on_open_card({
-        let (ctx, w) = (ctx.clone(), w.clone());
+        let (ctx, app, w) = (ctx.clone(), app_state.clone(), w.clone());
         move |key| {
             if let Some(ui) = w.upgrade() {
-                open_detail(&ctx, &ui, key, false);
+                open_detail(&ctx, &app, &ui, key, false);
             }
         }
     });
@@ -8501,9 +9132,10 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
         move |page| {
             let Some(ui) = w.upgrade() else { return };
             match page.as_str() {
-                "library" => refresh_library(&ctx, &ui),
+                "library" => { refresh_library(&ctx, &ui); downloads::show(&ctx, &ui); }
                 "plugins" => refresh_plugins_async(&ctx, &w),
                 "settings" => refresh_cache_size(&w),
+                "home" if std::mem::take(&mut ctx.st().home_stale) => load_home(&ctx, &w, ui.global::<Shell>().get_home_recs()),
                 "home" => {
                     refresh_continue(&ctx, &w);
                     let amb = ctx.st().hero_ambient.clone();
@@ -8516,6 +9148,11 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
             }
         }
     });
+    ctx.remote.follow(app_state);
+    remote_ui::wire(&ctx, ui);
+    discover::wire(&ctx, app_state, ui);
+    sync::wire(&ctx, app_state, mpv_state, ui, &history);
+    downloads::wire(&ctx, app_state, mpv_state, ui);
     sh.on_reload_home({
         let (ctx, w) = (ctx.clone(), w.clone());
         move || {
@@ -8576,6 +9213,7 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
             if let Some(ui) = w.upgrade() {
                 ui.global::<Shell>().set_home_only("".into());
                 store_home_sel(&ctx2, &app2, None);
+                discover::show(&ctx2, &app2, &ui, discover::View::CloudStream);
                 let recs = ui.global::<Shell>().get_home_recs();
                 load_home(&ctx2, &w2, recs);
                 refresh_picks(&ctx2, &w2);
@@ -9328,31 +9966,6 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
             if let Some(it) = ctx.item(key) { let _ = history.send(History::RemoveWatched(Some(it.url))); }
         }
     });
-    sh.on_choose_avatar({
-        let (w, app) = (w.clone(), app_state.clone());
-        move || load_avatar(w.clone(), app.clone(), None)
-    });
-    sh.on_save_profile({
-        let (w, app) = (w.clone(), app_state.clone());
-        move |name, color, reset| {
-            let Some(ui) = w.upgrade() else { return };
-            let name: String = name.trim().chars().filter(|c| !c.is_control()).take(40).collect();
-            if let Ok(profile) = app.with(|s, _| {
-                if !name.is_empty() { s.profile.name = name; }
-                s.profile.avatar_color = color.as_argb_encoded() & 0xffffff;
-                if reset { s.profile.avatar_path = None; }
-                s.profile.clone()
-            }) {
-                show_profile(&ui, &profile);
-                if reset {
-                    ui.global::<Shell>().set_has_avatar(false);
-                    ui.global::<Shell>().set_avatar_error(false);
-                    ui.global::<Shell>().set_profile_image(Image::default());
-                }
-                crate::bridge::persist::save_debounced(&app);
-            }
-        }
-    });
     sh.on_set_theme({
         let (w, app) = (w.clone(), app_state.clone());
         move |m| {
@@ -9380,6 +9993,7 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
                 "home-recs" => s.home_recs = v,
                 _ => {}
             });
+            if name == "discord-rpc" { crate::bridge::now_playing::set_discord(&ui, v); }
             match name.as_str() {
                 "reduce-motion" => {
                     ts.set_reduce_motion(v);
@@ -9432,6 +10046,8 @@ pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState
                 sh.set_p_prep(false);
                 sh.set_d_resolving(false);
                 sh.set_d_status(SharedString::new());
+                if party::here(&ctx) { party::left(&ctx, &ui); }
+                crate::bridge::party::closed(&ui);
             }
         }
     });
@@ -9543,6 +10159,27 @@ fn snapshots(w: Weak<MainWindow>, spec: &str) {
                     // `repo=<url>` opens that repository's plugin list.
                     ui.global::<Shell>().set_page("plugins".into());
                     ui.global::<Shell>().invoke_open_repo(identity::repo_id(r).into());
+                } else if let Some(text) = p.strip_prefix("typed=") {
+                    ui.global::<Shell>().set_addon_input(text.into());
+                } else if let Some((kind, at)) = p.split_once('@') {
+                    // `press@x/y`, `move@x/y`, `release@x/y`: the pointer, in logical pixels.
+                    use slint::platform::{PointerEventButton, WindowEvent};
+                    let Some((x, y)) = at.split_once('/').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))) else { return };
+                    let (position, button) = (slint::LogicalPosition::new(x, y), PointerEventButton::Left);
+                    ui.window().dispatch_event(match kind {
+                        "press" => WindowEvent::PointerPressed { position, button },
+                        "release" => WindowEvent::PointerReleased { position, button },
+                        _ => WindowEvent::PointerMoved { position },
+                    });
+                } else if let Some(address) = p.strip_prefix("addon=") {
+                    ui.global::<Shell>().invoke_addon_add(address.into());
+                } else if p == "stremio" {
+                    ui.global::<Shell>().set_page("plugins".into());
+                    ui.global::<Shell>().set_plugin_kind(1);
+                } else if p == "play" {
+                    ui.global::<Shell>().invoke_play_episode(0);
+                } else if p == "fusion" {
+                    ui.global::<Shell>().invoke_fu_find();
                 } else {
                     ui.global::<Shell>().set_page(p.into());
                 }
@@ -9716,7 +10353,7 @@ fn demo(w: Weak<MainWindow>, mpv: Arc<MpvState>, spec: String) {
             let mut it = v.split(' ').filter_map(|x| x.parse().ok());
             (it.next().unwrap_or(0), it.next().unwrap_or(0))
         };
-        if parts.get(4).and_then(|e| e.parse::<usize>().ok()).is_some_and(|sn| sn >= n_seasons) || ep as usize >= n_eps {
+        if parts.get(4).and_then(|e| e.parse::<usize>().ok()).is_some_and(|sn| sn >= n_seasons.max(1)) || ep as usize >= n_eps {
             say(format!("no match: season/episode index out of range (seasons={n_seasons} episodes={n_eps}); nothing played"));
             return;
         }
@@ -9836,6 +10473,8 @@ fn demo(w: Weak<MainWindow>, mpv: Arc<MpvState>, spec: String) {
         if fusion_hold > 0 {
             let playing = || mpv.get().ok().and_then(|m| m.get::<f64>("time-pos").ok()).is_some_and(|t| t >= 5.0);
             wait_until(&mut say, "play-5s", &playing, 120);
+            // A resumed file is past 5 s before its FILE_LOADED setup has run.
+            std::thread::sleep(Duration::from_millis(1500));
             if playing() {
                 if pause_for > 0 {
                     demo_paused = mpv.get().is_ok_and(|m| m.set("pause", true).is_ok());
@@ -9889,6 +10528,55 @@ fn demo(w: Weak<MainWindow>, mpv: Arc<MpvState>, spec: String) {
         say(format!("after back: has-file={} page={} continue={}", get(Box::new(|u| u.get_has_file().to_string())), get(Box::new(|u| u.global::<Shell>().get_page().to_string())), get(Box::new(|u| u.global::<Shell>().get_continue_items().row_count().to_string()))));
         say("DONE".into());
     });
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::{art_wait, reveal_within, ART_WAIT};
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    /// Runs art of the given length and returns the order of events with the
+    /// time the page was revealed at.
+    fn run(cap: Duration, art: Duration) -> (Vec<&'static str>, Duration) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let log = RefCell::new(Vec::new());
+        let start = Instant::now();
+        let shown = RefCell::new(Duration::ZERO);
+        rt.block_on(reveal_within(cap, async {
+            if !art.is_zero() { tokio::time::sleep(art).await; }
+            log.borrow_mut().push("art");
+        }, || {
+            log.borrow_mut().push("shown");
+            *shown.borrow_mut() = start.elapsed();
+        }));
+        (log.into_inner(), shown.into_inner())
+    }
+
+    #[test]
+    fn the_page_opens_with_its_art_when_the_art_is_quick() {
+        let (order, at) = run(Duration::from_secs(5), Duration::from_millis(20));
+        assert_eq!(order, ["art", "shown"]);
+        assert!(at < Duration::from_secs(2), "{at:?}");
+    }
+
+    #[test]
+    fn slow_art_holds_the_page_only_up_to_the_limit_and_still_arrives() {
+        let (order, at) = run(Duration::from_millis(40), Duration::from_millis(400));
+        assert_eq!(order, ["shown", "art"]);
+        assert!(at >= Duration::from_millis(40) && at < Duration::from_millis(400), "{at:?}");
+    }
+
+    #[test]
+    fn a_banner_from_the_hero_or_a_direct_play_never_waits() {
+        assert_eq!(art_wait(false, false), ART_WAIT);
+        assert_eq!(ART_WAIT, Duration::from_millis(800));
+        for (hero, autoplay) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(art_wait(hero, autoplay), Duration::ZERO);
+        }
+        let (order, _) = run(Duration::ZERO, Duration::from_millis(30));
+        assert_eq!(order, ["shown", "art"]);
+    }
 }
 
 #[cfg(test)]
@@ -11122,7 +11810,7 @@ mod dub_discovery_tests {
     fn dub_preparation_only_refreshes_previous_winner_when_needed() {
         let mut c = DubShowCache { last_win: Some(("show".into(), "provider".into())), ..Default::default() };
         let now = std::time::Instant::now();
-        let shows = vec![CachedShow { item_title: "show".into(), episodes: vec![(1, 2, "data".into())] }];
+        let shows = vec![CachedShow { item_title: "show".into(), url: String::new(), episodes: vec![(1, 2, "data".into())] }];
         c.put("provider", "show", shows.clone(), now);
         assert_eq!(c.refresh_for("other", (1, 2)), None);
         assert_eq!(c.refresh_for("show", (1, 2)), None);
@@ -11135,14 +11823,14 @@ mod dub_discovery_tests {
     fn dub_show_cache_honours_ttl_capacity_and_eviction() {
         let mut c = DubShowCache::default();
         let t0 = std::time::Instant::now();
-        let show = vec![CachedShow { item_title: "Game of Thrones".into(), episodes: vec![(1, 2, "ep2".into())] }];
+        let show = vec![CachedShow { item_title: "Game of Thrones".into(), url: String::new(), episodes: vec![(1, 2, "ep2".into())] }];
         c.put("RecTV", "imdb:tt0944947", show.clone(), t0);
         assert_eq!(c.get("RecTV", "imdb:tt0944947", t0 + Duration::from_secs(60)), Some(show));
         // Expired past TTL.
         assert_eq!(c.get("RecTV", "imdb:tt0944947", t0 + DUB_CACHE_TTL + Duration::from_secs(1)), None);
         // Bounded to DUB_CACHE_MAX, evicting oldest.
         for i in 0..=DUB_CACHE_MAX {
-            let s = vec![CachedShow { item_title: format!("Show {i}"), episodes: vec![(1, 1, format!("d{i}"))] }];
+            let s = vec![CachedShow { item_title: format!("Show {i}"), url: String::new(), episodes: vec![(1, 1, format!("d{i}"))] }];
             c.put("RecTV", &format!("k{i}"), s, t0 + Duration::from_millis(i as u64));
         }
         assert_eq!(c.entries.len(), DUB_CACHE_MAX);
@@ -11382,12 +12070,12 @@ mod plugin_cache_tests {
         sources::note_host_ok("fast-nonranged-test.example");
 
         // Early stall (pos <= 30s): non-ranged fast mirror is eligible and picked as same file.
-        assert_eq!(slow_stall_pick(&links, &[], 0, &[false, false], &ranged, 12.0), Some((1, true)));
+        assert_eq!(slow_stall_pick(&links, &[], 0, &[false, false], &ranged, 12.0), [(1, true)]);
         assert!(sources::host_failed_recently("slow-stall-test.example"), "slow host must be penalized");
 
         // Past 30s: non-ranged mirror cannot resume, so it is skipped.
         sources::note_host_ok("slow-stall-test.example");
-        assert_eq!(slow_stall_pick(&links, &[], 0, &[false, false], &ranged, 45.0), None);
+        assert_eq!(slow_stall_pick(&links, &[], 0, &[false, false], &ranged, 45.0), []);
         assert!(sources::host_failed_recently("slow-stall-test.example"), "slow host is still penalized even without alternative");
         sources::note_host_ok("slow-stall-test.example");
     }
@@ -11463,23 +12151,6 @@ mod early_open_identity_tests {
     use super::*;
 
     #[test]
-    fn early_links_start_the_video_and_the_rest_follows() {
-        let link = json!({ "url": "https://h.example/v.mp4", "name": "A" });
-        // Plugin still working with a playable link: play now.
-        assert_eq!(early_outcome(&Ok(json!({ "links": [link], "completed": false, "error": null }))), Early::Partial);
-        // Finished: this is the whole answer.
-        assert_eq!(early_outcome(&Ok(json!({ "links": [link], "completed": true, "error": null }))), Early::Done);
-        // Still working, nothing playable yet: the full wait.
-        assert_eq!(early_outcome(&Ok(json!({ "links": [], "completed": false, "error": null }))), Early::Retry);
-        assert_eq!(early_outcome(&Err("zaman aşımı".into())), Early::Retry);
-        // A plugin failure is final (no second run of a broken plugin).
-        assert_eq!(early_outcome(&Ok(json!({ "links": [link], "completed": false, "error": "boom" }))), Early::Done);
-        assert_eq!(early_outcome(&Err("plugin error".into())), Early::Done);
-        assert!(EARLY_LINKS_TIMEOUT > Duration::from_millis(EARLY_LINKS_MS));
-        assert!(EARLY_LINKS_TIMEOUT < LOAD_LINKS_TIMEOUT);
-    }
-
-    #[test]
     fn late_links_append_without_moving_known_ones() {
         let known = vec![json!({ "url": "https://a.example/1.mp4", "name": "A" })];
         let more = vec![
@@ -11532,7 +12203,7 @@ mod early_open_identity_tests {
         let id = d.identity(1);
         assert_eq!((id.title.as_str(), id.season, id.episode, id.year), ("Game of Thrones", Some(1), Some(2), Some(2011)));
         assert_eq!(d.player_title(1), "Game of Thrones · S01E02");
-        let h = sub_hint(&d, 1, String::new());
+        let h = sub_hint(&d, 1, crate::bridge::subtitle::SubHint::default());
         assert_eq!((h.query.as_str(), h.season, h.episode, h.year), ("Game of Thrones S01E02", 1, 2, 2011));
         let sk = skip_ctx(&d, 1, "u");
         assert_eq!((sk.title.as_str(), sk.season, sk.episode, sk.year), ("Game of Thrones", Some(1), Some(2), Some(2011)));
@@ -11688,7 +12359,8 @@ fn catalogue_player_surfaces() {
     }).collect::<Vec<_>>())));
     sh.set_sources(ModelRc::new(VecModel::from((0..3).map(|idx| SourceItem {
         idx, name: format!("Kaynak {}", idx + 1).into(), current: idx == 0,
-        quality: "1080p".into(), ..Default::default()
+        quality: if idx == 0 { "4K" } else { "1080p" }.into(), range: if idx == 0 { "DV" } else { "" }.into(),
+        size: "12,4 GB".into(), cached: idx != 1, dim: idx == 1, ..Default::default()
     }).collect::<Vec<_>>())));
     let pick = std::rc::Rc::new(std::cell::Cell::new(-1));
     let result = pick.clone();

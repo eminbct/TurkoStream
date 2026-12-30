@@ -1,20 +1,20 @@
-//! Motion: real-time motion-compensated frame generation (Open-SVPFlow 2×).
+//! Motion: frames made between the film's own.
 //!
-//! Pure decisions — filter script generation, mode eligibility, quality
-//! profiles, and runtime governor stepping — so they are testable without a
-//! GPU. `bridge::motion` applies them to mpv via `vf_vapoursynth`.
+//! Pure decisions — eligibility, the filter string, quality profiles,
+//! and runtime governor stepping — so they are testable without a GPU.
+//! `bridge::motion` applies them to mpv. The user only sees off or on.
 //!
-//! - **Default engine, pure 2×.** Open-SVPFlow runs in pure 2× mode
-//!   (`rate:{num:2,den:1,abs:false}`): 23.976→47.952, 24→48, 25→50,
-//!   29.97→59.94, 30→60, 60→120, offered whenever the doubled rate fits the
-//!   display's refresh rate.
-//! - **8/10-bit 4:2:0/4:4:4 & HDR10.** Motion search runs on 8-bit while
-//!   `SVSmoothFps` renders on the original clip, preserving bit depth and HDR
-//!   colour metadata.
-//!
-//! Optional RIFE 4.25 Lite runs via NCNN/Vulkan on progressive SDR.
-//! Only intermediate frames use the bounded inference resolution.
-//! VapourSynth still requires a system-memory round trip.
+//! - **RIFE 4.25 Lite** is the engine. It runs in libmpv's own `rife` filter on
+//!   rife.cpp (Vulkan) and doubles progressive SDR, HDR10 and the HDR10 or HLG base of
+//!   Dolby Vision 7 and 8 (23.976→47.952, 25→50, 30→60), offered whenever the
+//!   doubled rate fits the display. The network looks at a smaller picture;
+//!   new frames are sampled from the full one. It needs a system-memory round
+//!   trip.
+//! - **GPU Motion** stands in where RIFE cannot run. It is libplacebo's own
+//!   interpolation inside `vo=gpu-next`: no copy-back, and
+//!   frames for every refresh of the display.
+//! - Dolby Vision Profile 5 has no base picture either could use without
+//!   losing its colours or its pace: it plays as it is.
 
 pub mod device;
 
@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 // ---------------------------------------------------------------------------
 
 /// What the user chose. Strings on disk so an unknown value from another build
-/// falls back to its default instead of failing the settings file.
+/// falls back to its default instead of failing the settings file. An `engine`
+/// saved by an older build is ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MotionSettings {
@@ -36,13 +37,26 @@ pub struct MotionSettings {
     pub mode: String,
     /// "auto" | "quality" | "balanced" | "performance".
     pub quality: String,
-    /// "rife" opts into Vulkan. Legacy values keep Open-SVPFlow.
-    pub engine: String,
+    /// GPU Motion stands in for RIFE. Decided while running, never saved.
+    #[serde(skip)]
+    pub gpu: bool,
+}
+
+impl MotionSettings {
+    pub const fn is_gpu(&self) -> bool {
+        self.gpu
+    }
+
+    /// The choice as this machine can run it: GPU Motion without a RIFE package.
+    pub fn on(mut self, caps: Option<&Caps>) -> Self {
+        self.gpu = caps.is_some_and(|c| c.gpu_motion && !c.rife_available);
+        self
+    }
 }
 
 impl Default for MotionSettings {
     fn default() -> Self {
-        Self { mode: "off".into(), quality: "auto".into(), engine: String::new() }
+        Self { mode: "off".into(), quality: "auto".into(), gpu: false }
     }
 }
 
@@ -68,15 +82,12 @@ impl Mode {
     }
 }
 
-/// Open-SVPFlow search depth. Ordered heaviest first: stepping down is `lighter`.
+/// How much work goes into a frame: `gpu_motion_options`, or the best
+/// level RIFE may pick. Ordered heaviest first: stepping down is `lighter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Quality {
-    /// Full-resolution refined search up to 1080 lines, half-resolution above.
     Quality,
-    /// Half-resolution vectors up to 1440 lines, the lightest search above.
     Balanced,
-    /// The lightest search; above 1080p the picture is also interpolated one
-    /// size smaller (`fit`).
     Performance,
 }
 
@@ -114,8 +125,7 @@ impl Quality {
         }
     }
 
-    /// What "auto" starts from. Half-resolution vectors cost about a quarter
-    /// of `Quality` for 0.1-0.4 dB, so every GPU starts here.
+    /// What "auto" starts from.
     pub const AUTO: Self = Self::Balanced;
 }
 
@@ -149,8 +159,8 @@ pub struct Source {
     /// container disagree, or the decoded rate drifts from it): an undoubled
     /// reading then says nothing permanent about the profile.
     pub vfr: bool,
-    /// Diagnostics only (the `motion: not started` line): decoder codec,
-    /// decoder range/matrix, DV profile ("" when unknown), current frame field flag.
+    /// Decoder codec, range and matrix, DV profile ("" when there is none or
+    /// it is unknown), current frame field flag.
     pub codec: String,
     pub colorlevels: String,
     pub colormatrix: String,
@@ -161,6 +171,12 @@ pub struct Source {
 impl Source {
     pub fn known(&self) -> bool {
         self.fps > 0.0 && self.h > 0
+    }
+
+    /// Any profile, also one with an HDR10 base picture. `dolby_vision` is
+    /// Profile 5 alone.
+    pub fn any_dolby_vision(&self) -> bool {
+        self.dolby_vision || !self.dv_profile.is_empty() || self.colormatrix == "dolbyvision"
     }
 }
 
@@ -173,21 +189,13 @@ pub struct Fit {
     pub scale: f32,
 }
 
-/// Pixels the screen cannot show only cost copies: every frame goes to system
-/// memory and twice as many come back. Interpolate at the size that fits the
-/// monitor. SVPFlow's `Performance` goes one size below that above 1080p, so
-/// the governor has a really lighter step left on a 4K screen.
-pub fn fit(src: &Source, q: Quality, rife: bool) -> Option<Fit> {
-    if src.w == 0 || src.h == 0 || crate::services::video::ab("svp.scale") == Some("off") {
+/// Pixels the screen cannot show only cost work and memory: interpolate at the
+/// size that fits the monitor.
+pub fn fit(src: &Source) -> Option<Fit> {
+    if src.w == 0 || src.h == 0 || src.screen_w == 0 || src.screen_h == 0 || crate::services::video::ab("rife.scale") == Some("off") {
         return None;
     }
-    let inside = |bw: u32, bh: u32| (f64::from(bw) / f64::from(src.w)).min(f64::from(bh) / f64::from(src.h)).min(1.0);
-    let mut f = if src.screen_w > 0 && src.screen_h > 0 { inside(src.screen_w.max(1280), src.screen_h.max(720)) } else { 1.0 };
-    if q == Quality::Performance && !rife {
-        let lines = [(2560, 1440), (1920, 1080)].map(|(w, h)| inside(w, h));
-        // `inside` ignores rounding: a 1% margin keeps an exact fit in place.
-        f = lines.into_iter().find(|l| *l < f * 0.99).unwrap_or(f);
-    }
+    let f = (f64::from(src.screen_w.max(1280)) / f64::from(src.w)).min(f64::from(src.screen_h.max(720)) / f64::from(src.h));
     // A few percent fewer pixels do not pay for another resampling.
     if f > 0.9 {
         return None;
@@ -201,7 +209,7 @@ pub fn fit(src: &Source, q: Quality, rife: bool) -> Option<Fit> {
     let near = |k: u32| size((w.saturating_sub(4 * k) as f32 + 0.25) / src.w as f32);
     // mpv rounds the crop separately; it must not reach past the picture.
     let legal = |s: &Fit| (s.scale * src.w as f32).round() as u32 <= s.w && (s.scale * src.h as f32).round() as u32 <= s.h;
-    // Half-resolution vectors need both sides divisible by four.
+    // Both sides divisible by four where the shape allows it.
     (0..12).map(near).find(|s| legal(s) && s.w % 4 == 0 && s.h % 4 == 0).or_else(|| (0..12).map(near).find(legal))
 }
 
@@ -214,8 +222,10 @@ pub struct Caps {
     pub gpu: String,
     /// PCI vendor id, 0 when unknown.
     pub vendor: u16,
-    /// Portable VapourSynth + Open-SVPFlow runtime verified under `media/vapoursynth/`.
-    pub open_svpflow_available: bool,
+    /// This libmpv has the `rife` filter and `media/rife/` is verified.
+    pub rife_available: bool,
+    /// The loaded libmpv has `motion-algo` (libplacebo motion interpolation).
+    pub gpu_motion: bool,
 }
 
 pub const VENDOR_AMD: u16 = 0x1002;
@@ -223,17 +233,102 @@ pub const VENDOR_AMD: u16 = 0x1002;
 /// How the frames reach the interpolation backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feed {
-    /// VapourSynth + Open-SVPFlow (CPU/copy-back frame handoff, GPU optical flow).
-    OpenSvpFlow,
+    /// libmpv's `vf_rife` (inference on Vulkan, frames as in `rife_shares`).
+    Rife,
+    /// libplacebo inside the VO: decoded textures never leave the GPU.
+    Gpu,
 }
 
-/// Whether Open-SVPFlow (VapourSynth) can run on this source and machine.
-pub fn open_svpflow_backend(src: &Source, caps: &Caps, failed: bool) -> Result<Feed, String> {
-    if !caps.open_svpflow_available {
-        return Err("Open-SVPFlow çalışma zamanı (media/vapoursynth) bulunamadı".into());
+pub const NO_RIFE: &str = "RIFE çalışma zamanı (media/rife) bulunamadı";
+pub const NO_GPU_MOTION: &str = "Bu libmpv sürümünde GPU Motion yok (motion-algo)";
+pub const DV5_NOTE: &str = "Dolby Vision Profile 5'te RIFE desteklenmiyor; akıcı hareket için Kaynaklar'dan HDR10/SDR sürüm seçebilirsiniz.";
+
+/// The status line while GPU Motion stands in for RIFE.
+pub fn spare_note(why: &str) -> String {
+    format!("Akıcı · yedek motor ({why})")
+}
+
+/// Whether GPU Motion can run, and the rate it presents at: the display's.
+/// Not on Dolby Vision: its shaders are not among the prepared ones, so the
+/// film would stutter while they compile, and motion search on the reshaped
+/// picture misses frames from time to time even afterwards.
+pub fn gpu_motion_target(src: &Source, caps: &Caps) -> Result<f64, String> {
+    if !caps.gpu_motion {
+        return Err(NO_GPU_MOTION.into());
+    }
+    if src.any_dolby_vision() {
+        return Err("Yedek motor Dolby Vision videoda kullanılmıyor: orijinal kare hızı".into());
+    }
+    if src.image {
+        return Err("Hareketsiz görsel".into());
+    }
+    if !src.known() {
+        return Err("Kaynak kare hızı henüz bilinmiyor".into());
+    }
+    if src.display_fps <= 1.0 {
+        return Err("Ekranın yenileme hızı henüz bilinmiyor".into());
+    }
+    // 59.94 on 60 Hz: one refresh per frame, nothing to fill in.
+    if src.fps >= src.display_fps * 0.98 {
+        return Err(format!("Ekran {:.0} Hz, video {} fps: ara kareye yer yok.", src.display_fps, fps_txt(src.fps)));
+    }
+    Ok(src.display_fps)
+}
+
+/// mpv properties for `q`, in writing order. The fine block size may never
+/// exceed the coarse one, so it goes down first.
+///
+/// Strength and quality radius set how much of a new frame follows the motion.
+/// Too little, and it falls back to a blend that eases in and out between two
+/// source frames: on a fast display that reads as speeding up and slowing down.
+/// A wider radius than this measured no better.
+/// `gpu.strength` and `gpu.qradius` override them when measuring.
+pub fn gpu_motion_options(q: Quality) -> [(&'static str, &'static str); 11] {
+    let ab = |k, v| crate::services::video::ab(k).unwrap_or(v);
+    // Strength, quality radius, coarse and fine block, trace steps, coarse and
+    // fine search radius, inpaint threshold, scale.
+    let [strength, radius, coarse, fine, trace, far, near, inpaint, scale] = match q {
+        Quality::Quality => ["0.65", "0.0625", "4", "1", "5", "6", "2", "0.45", "1"],
+        Quality::Balanced => ["0.55", "0.0625", "8", "1", "3", "4", "2", "0.40", "1"],
+        Quality::Performance => ["0.30", "0.0625", "16", "2", "1", "4", "1", "0.35", "0.5"],
+    };
+    [
+        ("motion-algo", "gather"),
+        ("motion-block-size-fine", "1"),
+        ("motion-block-size-coarse", coarse),
+        ("motion-block-size-fine", fine),
+        ("motion-strength", ab("gpu.strength", strength)),
+        ("motion-trace-steps", trace),
+        ("motion-search-radius-coarse", far),
+        ("motion-search-radius-fine", near),
+        ("motion-inpaint-threshold", inpaint),
+        ("motion-quality-radius", ab("gpu.qradius", radius)),
+        ("motion-scale", scale),
+    ]
+}
+
+/// How frames follow the display's clock: option, value under GPU Motion,
+/// value without it.
+///
+/// - At its default, `interpolation-threshold` turns interpolation off and on
+///   again while the measured rate wanders around a whole multiple.
+/// - `tscale` blends where the motion is not trusted. `oversample` holds the
+///   source frame there, which reads as a jump back to 24 fps.
+pub fn gpu_motion_pacing() -> [(&'static str, &'static str, &'static str); 2] {
+    let ab = |k, v| crate::services::video::ab(k).unwrap_or(v);
+    [
+        ("interpolation-threshold", ab("gpu.threshold", "-1"), "0.01"),
+        ("tscale", ab("gpu.tscale", "mitchell"), ab("mpv.tscale", "oversample")),
+    ]
+}
+
+/// Whether RIFE can run on this source and machine, and on which engine.
+pub fn rife_backend(src: &Source, caps: &Caps, failed: bool) -> Result<Feed, String> {
+    if !caps.rife_available {
+        return Err(NO_RIFE.into());
     }
     if failed {
-        return Err("Open-SVPFlow bu GPU/çözünürlükte çalışmadı".into());
+        return Err("RIFE bu GPU/çözünürlükte çalışmadı".into());
     }
     if src.image {
         return Err("Hareketsiz görsel".into());
@@ -242,12 +337,15 @@ pub fn open_svpflow_backend(src: &Source, caps: &Caps, failed: bool) -> Result<F
         return Err("Kaynak kare hızı henüz bilinmiyor".into());
     }
     if src.dolby_vision {
-        return Err("Dolby Vision Profile 5: ara karelerde yeniden şekillendirme doğrulanamadı, orijinal korunuyor".into());
+        return Err(DV5_NOTE.into());
+    }
+    if src.interlaced {
+        return Err("Geçmeli video için Motion kapalı.".into());
     }
     let hw_surface = matches!(src.format.as_str(), "d3d11" | "dxva2_vld" | "d3d11va_vld");
     let direct_hwdec = !src.hwdec.is_empty() && src.hwdec != "no" && !src.hwdec.ends_with("-copy");
     if hw_surface && direct_hwdec {
-        return Ok(Feed::OpenSvpFlow);
+        return Ok(Feed::Rife);
     }
     if src.format.is_empty() || hw_surface || src.format == "vulkan" {
         return Err("Video yüzeyi henüz hazır değil".into());
@@ -270,11 +368,11 @@ pub fn open_svpflow_backend(src: &Source, caps: &Caps, failed: bool) -> Result<F
     );
     if !ok_fmt {
         return Err(format!(
-            "Renk formatı {} Open-SVPFlow için desteklenmiyor (yalnız 8/10-bit 4:2:0/4:2:2/4:4:4)",
+            "Renk formatı {} RIFE için desteklenmiyor (yalnız 8/10-bit 4:2:0/4:2:2/4:4:4)",
             src.format
         ));
     }
-    Ok(Feed::OpenSvpFlow)
+    Ok(Feed::Rife)
 }
 
 fn fps_txt(f: f64) -> String {
@@ -283,199 +381,168 @@ fn fps_txt(f: f64) -> String {
     s.to_owned()
 }
 
-/// Can `mode` run on this source? Pure 2× output (`23.976→47.952`, `25→50`,
-/// `29.97→59.94`, `30→60`, `60→120`) must fit the display's refresh rate.
-#[cfg(test)]
-pub fn mode_allowed(mode: Mode, src: &Source) -> Result<(), String> {
-    mode_allowed_for(mode, src)
-}
-
-/// Can `mode` run on this source? Open-SVPFlow produces a pure 2× output
-/// (`23.976→47.952`, `25→50`, `29.97→59.94`, `30→60`, `60→120`).
-pub fn mode_allowed_for(mode: Mode, src: &Source) -> Result<(), String> {
+/// Does RIFE's 2× output (`23.976→47.952`, `25→50`, `29.97→59.94`, `30→60`,
+/// `60→120`) fit the display's refresh rate?
+pub fn doubled_fits(src: &Source) -> Result<(), String> {
     let out = src.fps * 2.0;
     // Frames the display cannot show are dropped work. 2 % slack: 59.94 on 60,
     // 119.88 on 120, display-resample absorbs the rest.
-    let fits = |o: f64| src.display_fps <= 0.0 || o <= src.display_fps * 1.02;
-    let no_fit = |o: f64| format!("Ekranın yenileme hızı {:.0} Hz. {} fps için yetersiz.", src.display_fps, fps_txt(o));
-    match mode {
-        Mode::Off => Ok(()),
-        Mode::X2 => {
-            if fits(out) { Ok(()) } else { Err(no_fit(out)) }
-        }
+    if src.display_fps <= 0.0 || out <= src.display_fps * 1.02 {
+        Ok(())
+    } else {
+        Err(format!("Ekranın yenileme hızı {:.0} Hz. {} fps için yetersiz.", src.display_fps, fps_txt(out)))
     }
 }
 
-/// Rational rate passed to Open-SVPFlow `SmoothFps`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SvpRate {
-    pub num: u32,
-    pub den: u32,
-    /// `true`: absolute target fps (`abs:true`); `false`: source multiplier.
-    pub abs: bool,
-}
-
-impl SvpRate {
-    pub fn target_fps(self, source_fps: f64) -> f64 {
-        let ratio = f64::from(self.num) / f64::from(self.den.max(1));
-        if self.abs { ratio } else { source_fps * ratio }
-    }
-
-    pub fn json_expr(self) -> String {
-        if self.abs {
-            format!("num:{},den:{},abs:true", self.num, self.den)
-        } else {
-            format!("num:{},den:{},abs:false", self.num, self.den)
-        }
-    }
-}
-
-/// Resolve Open-SVPFlow's target rate for `mode` and `src`: always the pure
-/// 2× multiplier (`SvpRate { 2, 1, abs: false }`) or an error.
-pub fn svp_target_rate(mode: Mode, src: &Source) -> Result<SvpRate, String> {
-    mode_allowed_for(mode, src)?;
-    match mode {
-        Mode::Off => Err(String::new()),
-        Mode::X2 => Ok(SvpRate { num: 2, den: 1, abs: false }),
-    }
-}
-
-/// Keep original frames bit-exact. Bound only neural inference resolution.
-pub fn rife_script(path: &str, fps: f64, q: Quality, shrink: Option<Fit>) -> String {
-    let width = match q { Quality::Quality => 1920, Quality::Balanced => 1280, Quality::Performance => 960 };
-    let path = serde_json::to_string(path).expect("path");
-    let shrink = shrink_line(shrink);
-    format!(r#"import vapoursynth as vs
-from fractions import Fraction
-core = vs.core
-if not hasattr(core, 'rife'):
-    core.std.LoadPlugin(path={path})
-rate = Fraction({fps}).limit_denominator(1001)
-clip = core.std.AssumeFPS(video_in, fpsnum=rate.numerator, fpsden=rate.denominator)
-# mpv accumulates output durations, rounded to microseconds at input.
-# Restore the exact rational for a nominal interval (about 58 ms per
-# two-hour 23.976 film otherwise), but preserve actual cadence changes.
-nominal_us = round(1000000 / rate)
-def _dur(n, f):
-    original, nominal = f
-    num = original.props.get('_DurationNum') or 0
-    den = original.props.get('_DurationDen') or 0
-    if num <= 0 or den <= 0 or num * 1000000 == nominal_us * den:
-        return nominal
-    return original
-clip = core.std.ModifyFrame(clip, [video_in, clip], _dur)
-{shrink}src = clip
-# Detect hard cuts on downscaled luma before converting the network input.
-y = core.std.ShufflePlanes(clip, 0, vs.GRAY).resize.Bilinear(width=160, height=90, format=vs.GRAY8)
-diff = core.std.PlaneStats(y, y[1:] + y[-1])
-matrix = '709' if clip.height > 576 else '470bg'
-scale = min(1, {width} / clip.width, {width} * 9 / 16 / clip.height)
-# Keep the expensive floating-point colour conversions at inference size.
-# Round to chroma boundaries so the intermediate YUV frame is legal.
-w = round(clip.width * scale / 2) * 2
-h = round(clip.height * scale / 2) * 2
-small = clip.resize.Bicubic(width=w, height=h)
-rgb = small.resize.Bicubic(format=vs.RGBS, matrix_in_s=matrix)
-out = core.rife.RIFE(rgb, model=70, factor_num=2, factor_den=1, gpu_thread=2)
-mid = core.std.SelectEvery(out, cycle=2, offsets=1)
-mid = mid.resize.Bicubic(format=clip.format.id, matrix_s=matrix)
-mid = mid.resize.Bicubic(width=clip.width, height=clip.height)
-mid = core.std.CopyFrameProps(mid, src, props=['_DurationNum', '_DurationDen'])
-safe = core.std.FrameEval(src, eval=lambda n,f: src if f.props.PlaneStatsDiff > 0.18 else mid, prop_src=diff)
-out = core.std.Interleave([src, safe])
-out.set_output()
-"#)
-}
-
-/// Script-side fallback for `Fit` when the decoder's frames are not on the GPU.
-fn shrink_line(shrink: Option<Fit>) -> String {
-    shrink.map_or_else(String::new, |f| {
-        format!("if clip.width > {0}: clip = clip.resize.Bicubic(width={0}, height={1})\n", f.w, f.h)
+/// The network's picture and last block for frames of `lines` lines (the
+/// shorter side of what RIFE is given). The fourth block refines edges in
+/// motion. Where the model lacks a level it takes the best one below: 1080/3
+/// above 1440 lines. Only fixed levels: the `Governor` alone decides about a
+/// lighter one, from the frames the filter leaves out. `rife.level` overrides
+/// it when measuring.
+pub fn rife_level(q: Quality, lines: u32) -> &'static str {
+    crate::services::video::ab("rife.level").unwrap_or(match q {
+        Quality::Quality if lines > 1080 => "1080/4",
+        Quality::Quality | Quality::Balanced => "720/4",
+        Quality::Performance => "480/3",
     })
 }
 
-#[allow(clippy::literal_string_with_formatting_args)]
-pub fn svp_script(q: Quality, rate: SvpRate, shrink: Option<Fit>) -> String {
-    // (Super, Analyse, SmoothFps tail, half-resolution vectors).
-    // `peel` in the mask crashes vf_vapoursynth (0xC0000005) on 10-bit HEVC
-    // 1920x804 (bisected live; every other parameter is stable).
-    // The half path must keep `pel:2`: with `pel:1` it falls back to the CPU.
-    const SETUP: &str = "\
-_se = 'search:{coarse:{distance:-8,trymany:true,bad:{sad:2000}}}'\n\
-_fine = ('{pel:2,gpu:1,fast:0}', '{block:{w:16,overlap:2},main:{' + _se + '},refine:[{thsad:250,search:{distance:-1,satd:true}}],fast:0}', ',fast:0', False)\n\
-_half = ('{pel:2,gpu:1,lean:true,fast:true}', '{gpu:1,exact:false,block:{w:16,overlap:2},main:{' + _se + '},fast:true}', ',fast:true', True)\n\
-_wide = ('{pel:2,gpu:1,fast:1}', '{block:{w:32,overlap:2},main:{' + _se + '},fast:1}', ',fast:1', False)\n\
-_light = ('{pel:1,gpu:1,fast:2}', '{block:{w:32,overlap:1},main:{' + _se + '},fast:2}', ',fast:2', False)\n\
-_h = clip.height\n\
-if clip.width % 4 or _h % 4: _half = _wide if _h <= 1080 else _light\n";
-    // Below 576 lines the refined search is already cheap and half is too coarse.
-    let pick = match q {
-        Quality::Quality => "_fine if _h <= 1080 else _half",
-        Quality::Balanced => "_fine if _h <= 576 else _half if _h <= 1440 else _light",
-        Quality::Performance => "_light",
-    };
-    let ab = crate::services::video::ab;
-    let mut core_opts = String::new();
-    if let Some(t) = ab("svp.threads").and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) {
-        core_opts.push_str(&format!("core.num_threads = {t}\n"));
-    }
-    if let Some(c) = ab("svp.cache").and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) {
-        core_opts.push_str(&format!("core.max_cache_size = {c}\n"));
-    }
-    let rate_expr = rate.json_expr();
-    let shrink = shrink_line(shrink);
-    format!(
-        "from fractions import Fraction\n\
-         import vapoursynth as vs\n\
-         core = vs.core\n\
-         {core_opts}\
-         clip = video_in\n\
-         src_fps = container_fps if 'container_fps' in globals() and container_fps and container_fps > 0.1 else 24000.0 / 1001.0\n\
-         _common = {{24000.0 / 1001.0: (24000, 1001), 30000.0 / 1001.0: (30000, 1001), 60000.0 / 1001.0: (60000, 1001), 24.0: (24, 1), 25.0: (25, 1), 30.0: (30, 1)}}\n\
-         _hit = [v for k, v in _common.items() if abs(k - src_fps) < 0.005]\n\
-         frac = Fraction(*_hit[0]) if _hit else Fraction(src_fps).limit_denominator(1001)\n\
-         clip = core.std.AssumeFPS(clip, fpsnum=frac.numerator, fpsden=frac.denominator)\n\
-         {shrink}\
-         if clip.format.color_family == vs.YUV and clip.format.subsampling_w == 1 and clip.format.subsampling_h == 0:\n\
-         \x20   clip = clip.resize.Bicubic(format=vs.YUV420P10 if clip.format.bits_per_sample > 8 else vs.YUV420P8)\n\
-         if clip.format.id in (vs.YUV420P8, vs.YUV444P8):\n\
-         \x20   super_clip = clip\n\
-         elif clip.format.color_family == vs.YUV and clip.format.subsampling_w == 0 and clip.format.subsampling_h == 0:\n\
-         \x20   super_clip = clip.resize.Point(format=vs.YUV444P8)\n\
-         else:\n\
-         \x20   super_clip = clip.resize.Point(format=vs.YUV420P8)\n\
-         {SETUP}\
-         _sup, _ana, _fast, _dbl = {pick}\n\
-         search = core.svp1.Halve(super_clip, _sup) if _dbl else super_clip\n\
-         sup = core.svp1.Super(search, _sup)\n\
-         vec = core.svp1.Analyse(sup['clip'], sup['data'], search, _ana)\n\
-         if _dbl:\n\
-         \x20   vec = core.svp1.DoubleVectors(vec['clip'], vec['data'])\n\
-         \x20   sup = core.svp1.Super(super_clip, '{{pel:1,lean:true,gpu:1}}')\n\
-         out = core.svp2.SmoothFps(clip, sup['clip'], sup['data'], vec['clip'], vec['data'], '{{gpuid:0,algo:23,rate:{{{rate_expr}}}' + _fast + ',mask:{{still:true}},scene:{{mode:0,blend:false,limits:{{blocks:50}}}}}}')\n\
-         out = core.std.AssumeFPS(out, fpsnum=out.fps_num, fpsden=out.fps_den)\n\
-         out.set_output()\n"
-    )
+/// Whether the decoder's D3D11 textures go to RIFE on the GPU. The filter keeps
+/// its queue at 5 new frames then: its pool has 16 textures, and once none is
+/// free it goes on through system memory for good, as it does on a driver that
+/// cannot share. `rife.share=no` uses system memory from the start.
+pub fn rife_shares() -> bool {
+    crate::services::video::ab("rife.share") != Some("no")
 }
 
-/// 2:2 chosen over 2:3 in an isolated A/B (identical 47.952 fps, 0 drops, same
-/// avsync) for the lower pipeline latency.
-/// Format an mpv `vapoursynth=...` filter string with length-prefixed path
-/// quoting (`%N%path`) so Windows drive letters, colons and spaces are safe.
-#[cfg(test)]
-pub fn svp_vf_string(script_path: &str) -> String {
-    motion_vf_string(script_path, false)
+/// RIFE's 2x between the film's own frames, which pass through bit-exact. Never
+/// `fps`: one new frame half way between every two of the film's, whatever the
+/// display. `shrink` is for frames `d3d11vpp` did not scale down already; the
+/// filter shrinks in system memory only, so nothing is shared then.
+/// The paths keep their backslashes, `LoadLibraryExW` wants them.
+pub fn rife_vf_string(library: &str, model: &str, level: &str, shrink: Option<Fit>, share: bool) -> String {
+    let quoted = |v: &str| format!("%{}%{v}", v.len());
+    let share = if share && shrink.is_none() { "yes" } else { "no" };
+    let size = shrink.map_or_else(String::new, |f| format!(":max-width={}:max-height={}", f.w, f.h));
+    format!("rife={RIFE_CONTRACT}:share-memory={share}:level={level}:library={}:model={}{size}", quoted(library), quoted(model))
 }
 
-pub fn motion_vf_string(script_path: &str, rife: bool) -> String {
-    let ab = crate::services::video::ab;
-    let buffered = ab("svp.buffered").and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(2);
-    // Every other RIFE output is a passthrough. Request two pairs to keep
-    // both Vulkan workers busy without increasing SVPFlow's queue.
-    let concurrent = ab("svp.concurrent").and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0)
-        .unwrap_or(if rife { 4 } else { 2 });
-    let norm = script_path.replace('\\', "/");
-    format!("vapoursynth=file=%{}%{}:buffered-frames={buffered}:concurrent-frames={concurrent}", norm.len(), norm)
+/// What the filter has to understand beyond the original one's options.
+/// `same=0`: its still-frame test also holds a frame in slow pans, which reads
+/// as a stop. The threshold for a cut (0.8) is fixed, there is no option for it.
+pub const RIFE_CONTRACT: &str = "factor=2:same=0";
+
+/// `vf-metadata` of the filter. The counts are totals since it went in.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RifeStatus {
+    pub state: String,
+    pub error: String,
+    pub level: String,
+    pub made: u64,
+    /// The film's frame again where a new one makes no sense: at a cut, over a
+    /// gap, in a still picture. They keep the cadence whole.
+    pub duplicates: u64,
+    /// New frames there was no time for.
+    pub left_out: u64,
+    pub frame_p95_ms: f64,
+    /// It computes on the CPU.
+    pub processor: bool,
+    /// The last frame stayed on the GPU. `false` while it opens, and for good
+    /// once the filter fell back to system memory.
+    pub hw_shared: bool,
+}
+
+impl RifeStatus {
+    /// `None` while the filter is not there yet.
+    pub fn parse(metadata: &str) -> Option<Self> {
+        let v = serde_json::from_str::<serde_json::Value>(metadata).ok()?;
+        // mpv's metadata holds text, also for numbers.
+        let text = |k: &str| match &v[k] {
+            serde_json::Value::String(s) => s.trim().to_owned(),
+            serde_json::Value::Null => String::new(),
+            other => other.to_string(),
+        };
+        let count = |k: &str| text(k).parse().unwrap_or_default();
+        Some(Self {
+            state: Some(text("state")).filter(|s| !s.is_empty())?,
+            error: text("error"),
+            level: text("level"),
+            made: count("made"),
+            duplicates: count("duplicates"),
+            left_out: count("left-out"),
+            frame_p95_ms: text("frame-p95-ms").parse().unwrap_or_default(),
+            processor: text("processor") == "yes",
+            hw_shared: text("hw-shared") == "yes",
+        })
+    }
+}
+
+/// What a tick says about the filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RifeReport {
+    /// The model and the driver are not ready. Says nothing about the GPU.
+    Opening,
+    /// For `CopyWatch`: whether new frames came since the last tick.
+    Making(Option<bool>),
+    /// For good. The filter only hands on the film's frames.
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RifeWatch {
+    opening: u32,
+    /// `made` and `duplicates`: a still scene is not a filter that has stopped.
+    frames: Option<u64>,
+}
+
+/// Half a minute: a driver may compile everything on the first use.
+const OPENING_TICKS: u32 = 15;
+
+impl RifeWatch {
+    /// `disturbed`: paused, seeking or buffering since the last tick.
+    pub fn read(&mut self, s: &RifeStatus, disturbed: bool) -> RifeReport {
+        if s.state == "failed" {
+            return RifeReport::Failed(s.error.clone());
+        }
+        if s.processor {
+            return RifeReport::Failed("GPU yerine işlemci seçildi".into());
+        }
+        if matches!(s.state.as_str(), "waiting" | "opening") {
+            self.frames = None;
+            self.opening += u32::from(!disturbed);
+            return if self.opening <= OPENING_TICKS { RifeReport::Opening } else { RifeReport::Making(Some(false)) };
+        }
+        self.opening = 0;
+        // Fewer than before: another filter has taken its place.
+        let frames = s.made + s.duplicates;
+        let last = self.frames.replace(frames).filter(|&last| last <= frames);
+        RifeReport::Making(last.map(|last| frames > last))
+    }
+}
+
+/// Two-second ticks of undisturbed playback without new frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CopyWatch(u32);
+
+/// Longer than the seconds after a seek or a change of level.
+const COPY_TICKS: u32 = 4;
+
+impl CopyWatch {
+    /// A pause, seek or buffering: the streak says nothing any more.
+    pub const fn interrupted(&mut self) {
+        self.0 = 0;
+    }
+
+    /// `true` once RIFE has to be given up.
+    pub const fn tick(&mut self, making: Option<bool>) -> bool {
+        match making {
+            Some(true) => self.0 = 0,
+            Some(false) => self.0 += 1,
+            None => {}
+        }
+        self.0 >= COPY_TICKS
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -484,16 +551,21 @@ pub fn motion_vf_string(script_path: &str, rife: bool) -> String {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
-    /// Plan identity key (`open_svpflow:...`), replaced with
-    /// `vapoursynth=file=...` by `bridge::motion`.
+    /// Plan identity key (`rife:...`, `gpu:...`). For RIFE `bridge::motion` puts
+    /// `rife=...` in the `vf` chain.
     pub filter: Option<String>,
     pub feed: Option<Feed>,
     pub quality: Option<Quality>,
+    /// RIFE's `rife_level`, part of `filter`'s identity.
+    pub level: &'static str,
     pub source_fps: f64,
     pub target_fps: f64,
-    pub svp_rate: Option<SvpRate>,
     /// Smaller working size, part of `filter`'s identity.
     pub fit: Option<Fit>,
+    /// Dolby Vision over an HDR10 or HLG base, part of `filter`'s identity: RIFE
+    /// gets the base alone. The metadata belongs to one film frame; mpv would
+    /// put the first one's on every frame that comes back.
+    pub strip_dv: bool,
     /// Shown under the status; empty when there is nothing to explain.
     pub note: String,
 }
@@ -504,38 +576,58 @@ impl Plan {
         self.filter.is_some()
     }
 
-    pub fn is_open_svpflow(&self) -> bool {
-        self.feed == Some(Feed::OpenSvpFlow)
+    pub fn is_gpu(&self) -> bool {
+        self.feed == Some(Feed::Gpu)
     }
 
     pub fn is_rife(&self) -> bool {
-        self.filter.as_deref().is_some_and(|f| f.starts_with("rife:"))
+        self.feed == Some(Feed::Rife)
     }
 }
 
 #[cfg(test)]
 pub fn filter_string(q: Quality) -> String {
-    format!("open_svpflow:{}", q.id())
+    format!("rife:{}", q.id())
 }
 
 fn fit_id(fit: Option<Fit>) -> String {
     fit.map_or_else(String::new, |f| format!(":{}x{}", f.w, f.h))
 }
 
-fn plan_open_svpflow(mode: Mode, src: &Source, caps: &Caps, failed: bool, start: Quality) -> Result<Plan, String> {
-    let feed = open_svpflow_backend(src, caps, failed)?;
-    let rate = svp_target_rate(mode, src)?;
-    let target_fps = rate.target_fps(src.fps);
-    let fit = fit(src, start, false);
+fn plan_rife(src: &Source, caps: &Caps, failed: bool, start: Quality) -> Result<Plan, String> {
+    let feed = rife_backend(src, caps, failed)?;
+    doubled_fits(src)?;
+    let fit = fit(src);
+    let lines = fit.map_or(src.w.min(src.h), |f| f.w.min(f.h));
+    let level = rife_level(start, lines);
     Ok(Plan {
-        filter: Some(format!("open_svpflow:{}:{}{}", start.id(), rate.json_expr(), fit_id(fit))),
+        filter: Some(format!(
+            "rife:4.25-lite-exits:{}:{level}:{:.5}{}{}",
+            start.id(),
+            src.fps,
+            fit_id(fit),
+            if src.any_dolby_vision() { ":base" } else { "" }
+        )),
         fit,
+        strip_dv: src.any_dolby_vision(),
+        level,
         feed: Some(feed),
         quality: Some(start),
         source_fps: src.fps,
-        target_fps,
-        svp_rate: Some(rate),
+        target_fps: src.fps * 2.0,
         note: String::new(),
+    })
+}
+
+/// `filter` is only the plan's identity here: nothing goes into the `vf` chain.
+fn plan_gpu(src: &Source, caps: &Caps, start: Quality) -> Result<Plan, String> {
+    Ok(Plan {
+        target_fps: gpu_motion_target(src, caps)?,
+        filter: Some(format!("gpu:{}", start.id())),
+        feed: Some(Feed::Gpu),
+        quality: Some(start),
+        source_fps: src.fps,
+        ..Plan::default()
     })
 }
 
@@ -569,28 +661,22 @@ impl StopReason {
 }
 
 pub fn plan_stopped(s: &MotionSettings, src: &Source, caps: &Caps, failed: bool, start: Quality, stop: Option<&StopReason>) -> Plan {
-    let mode = Mode::parse(&s.mode);
-    if mode == Mode::Off {
+    if Mode::parse(&s.mode) == Mode::Off {
         return Plan::default();
     }
     let off = |note: String| Plan { note, ..Plan::default() };
+    if src.dolby_vision {
+        return off(DV5_NOTE.into());
+    }
     if let Some(stop) = stop {
         return off(stop.note());
     }
-    match plan_open_svpflow(mode, src, caps, failed, start) {
-        Ok(mut p) if s.engine == "rife" => {
-            if src.interlaced {
-                return off("Geçmeli video için Motion kapalı.".into());
-            }
-            if src.hdr {
-                p.note = "HDR renklerini korumak için Open-SVPFlow etkin.".into();
-                return p;
-            }
-            p.fit = fit(src, start, true);
-            p.filter = Some(format!("rife:4.25-lite:{}:{:.5}{}", start.id(), src.fps, fit_id(p.fit)));
-            p
-        }
-        Ok(p) => p,
+    if !s.is_gpu() {
+        return plan_rife(src, caps, failed, start).unwrap_or_else(off);
+    }
+    let why = if caps.rife_available { "RIFE bu bilgisayarda çalışmadı" } else { "RIFE paketi eksik" };
+    match plan_gpu(src, caps, start) {
+        Ok(p) => Plan { note: spare_note(why), ..p },
         Err(why) => off(why),
     }
 }
@@ -638,11 +724,10 @@ pub fn failure_is_persistent(src: &Source, out_fps: f64) -> bool {
 }
 
 /// The quality to start a file with.
-pub fn start_quality(s: &MotionSettings, src: &Source, cached: Option<Quality>) -> Quality {
+pub fn start_quality(s: &MotionSettings, cached: Option<Quality>) -> Quality {
     match Quality::parse(&s.quality) {
         Some(q) => q,
-        None if s.engine == "rife" && !src.hdr && (src.h > 1080 || src.w > 1920) => Quality::Performance,
-        None if s.engine == "rife" && !src.hdr => cached.unwrap_or(Quality::Balanced).max(Quality::Balanced),
+        None if !s.is_gpu() => cached.unwrap_or(Quality::Balanced).max(Quality::Balanced),
         None => cached.unwrap_or(Quality::AUTO),
     }
 }
@@ -650,8 +735,8 @@ pub fn start_quality(s: &MotionSettings, src: &Source, cached: Option<Quality>) 
 /// Resolve the starting quality against cached failures: in `auto`, skip a
 /// quality that previously failed to double and try its lighter tier instead
 /// of locking out the whole resolution bucket.
-pub fn resolve_start_quality(s: &MotionSettings, src: &Source, cache: &ProfileCache, key: &str) -> (Quality, bool) {
-    let mut q = start_quality(s, src, cache.quality(key));
+pub fn resolve_start_quality(s: &MotionSettings, cache: &ProfileCache, key: &str) -> (Quality, bool) {
+    let mut q = start_quality(s, cache.quality(key));
     if Quality::parse(&s.quality).is_some() {
         return (q, cache.failed(key, q));
     }
@@ -682,7 +767,8 @@ pub fn next_quality_after_failure(current: Quality, cache: &ProfileCache, key: &
 pub struct Sample {
     pub dropped: u64,
     pub delayed: u64,
-    /// `estimated-vf-fps`: what actually leaves the filter chain.
+    /// `estimated-vf-fps`: what actually leaves the filter chain. GPU Motion
+    /// has no filter: the planned rate while its passes run, else the source's.
     pub out_fps: f64,
     /// Estimated render duty (including redraws) when considering recovery.
     /// Absence is not evidence of spare capacity.
@@ -723,6 +809,8 @@ pub struct Governor {
     ceiling: Quality,
     spare: u32,
     probing: bool,
+    /// GPU Motion: all its work shows in `render_load`.
+    gpu: bool,
 }
 
 /// Ticks between steps (2 s each).
@@ -740,15 +828,16 @@ impl Governor {
         Self {
             quality: q, source: source_fps, target: target_fps, bad: 0, since_change: COOLDOWN_TICKS,
             low_out: 0, zero_out: 0, verified: false, good: 0,
-            automatic: true, ceiling: q, spare: 0, probing: false,
+            automatic: true, ceiling: q, spare: 0, probing: false, gpu: false,
         }
     }
 
-    pub fn for_plan(q: Quality, source_fps: f64, target_fps: f64, settings: &MotionSettings) -> Self {
+    pub fn for_plan(q: Quality, plan: &Plan, settings: &MotionSettings) -> Self {
         Self {
             automatic: Quality::parse(&settings.quality).is_none(),
-            ceiling: if settings.engine == "rife" { q } else { Quality::AUTO },
-            ..Self::new(q, source_fps, target_fps)
+            ceiling: if plan.is_rife() { q } else { Quality::AUTO },
+            gpu: plan.is_gpu(),
+            ..Self::new(q, plan.source_fps, plan.target_fps)
         }
     }
 
@@ -840,7 +929,9 @@ impl Governor {
         // count only alongside a dropped one. A low `estimated-vf-fps` alone is
         // what VFR content and stream hiccups read as (no GPU load at all), and
         // counted alone it switched Motion off for the whole file.
-        let bad = drops >= 2 || (drops >= 1 && (delayed >= DELAYED_PER_TICK || slow));
+        // A GPU Motion overload misses refreshes, which count as late, not dropped.
+        let saturated = self.gpu && delayed >= DELAYED_PER_TICK && cur.render_load.is_some_and(|l| l > 0.9);
+        let bad = drops >= 2 || (drops >= 1 && (delayed >= DELAYED_PER_TICK || slow)) || saturated;
         self.bad = if bad { self.bad.saturating_add(1) } else { 0 };
         let stable = delayed == 0 && cur.dropped == prev.dropped && (cur.out_fps - self.target).abs() < self.target * 0.02;
         self.good = if stable { self.good.saturating_add(1) } else { 0 };
@@ -848,7 +939,7 @@ impl Governor {
             return self.step();
         }
         if let Some(next) = self.recovery_candidate() {
-            // vo-passes cannot see Open-SVPFlow compute. Leave a wide margin,
+            // vo-passes cannot see RIFE's compute. Leave a wide margin,
             // then judge the actual probe by drops, just as for a downgrade.
             let spare = stable && cur.render_load.is_some_and(|load| load > 0.0 && load < 0.30);
             self.spare = if spare { self.spare + 1 } else { 0 };
@@ -952,14 +1043,14 @@ pub struct CacheEntry {
 
 pub fn cache_key(caps: &Caps, src: &Source) -> String {
     // The load follows the size Motion works at, not the file's.
-    let res = match fit(src, Quality::AUTO, false).map_or(src.h, |f| f.h) {
+    let res = match fit(src).map_or(src.h, |f| f.h) {
         0..=720 => "720",
         721..=1080 => "1080",
         1081..=1440 => "1440",
         _ => "2160",
     };
     format!(
-        "{}|{:04x}|open_svpflow2|{res}|{}|{}",
+        "{}|{:04x}|motion3|{res}|{}|{}",
         caps.gpu,
         caps.vendor,
         if src.format.contains("10") { "10bit" } else { "8bit" },
@@ -1042,19 +1133,19 @@ impl ProfileCache {
 // Platform probe
 // ---------------------------------------------------------------------------
 
-/// The display adapter and portable VapourSynth/Open-SVPFlow runtime. Done
-/// once off the UI thread when the player starts.
+/// The display adapter. Done once off the UI thread when the player starts,
+/// which is asked for the rest once it exists.
 #[cfg(windows)]
 pub fn probe() -> Caps {
     let d = device::detect();
-    let open_svpflow_available = crate::mpv::ffi::init_vapoursynth_env();
     Caps {
         gpu: d.name,
         hybrid: d.hybrid,
         device_id: d.id,
         vendor: d.vendor as u16,
         issue: d.issue,
-        open_svpflow_available,
+        rife_available: false,
+        gpu_motion: false,
     }
 }
 
@@ -1067,11 +1158,11 @@ pub fn probe() -> Caps {
 mod tests {
     use super::*;
 
-    fn svp_caps() -> Caps {
+    fn rife_caps() -> Caps {
         Caps {
             gpu: "AMD Radeon RX 7800 XT".into(),
             vendor: VENDOR_AMD,
-            open_svpflow_available: true,
+            rife_available: true,
             ..Caps::default()
         }
     }
@@ -1089,7 +1180,149 @@ mod tests {
     }
 
     fn on(mode: &str) -> MotionSettings {
-        MotionSettings { mode: mode.into(), quality: "auto".into(), engine: String::new() }
+        MotionSettings { mode: mode.into(), ..MotionSettings::default() }
+    }
+
+    fn made(feed: Feed, source_fps: f64, target_fps: f64) -> Plan {
+        Plan { feed: Some(feed), source_fps, target_fps, ..Plan::default() }
+    }
+
+    fn gpu_on() -> (MotionSettings, Caps) {
+        // No RIFE files: GPU Motion does not need them.
+        (MotionSettings { gpu: true, ..on("x2") }, Caps { gpu_motion: true, ..Caps::default() })
+    }
+
+    #[test]
+    fn gpu_motion_adds_no_filter_and_takes_hdr_but_not_dolby_vision() {
+        let (s, caps) = gpu_on();
+        let base = Source { hwdec: "d3d11va".into(), format: "d3d11".into(), ..src(23.976, 2160) };
+        for src in [
+            base.clone(),
+            Source { hdr: true, format: "p010".into(), ..base.clone() },
+        ] {
+            let p = plan(&s, &src, &caps, false, Quality::Balanced, false);
+            assert!(p.active() && p.is_gpu(), "{}", p.note);
+            // Nothing for `vf`, `hwdec` or the seek mode to follow.
+            assert!(p.fit.is_none() && !p.is_rife());
+            assert!((p.target_fps - 240.0).abs() < 1e-9);
+            assert_eq!(p.note, "Akıcı · yedek motor (RIFE paketi eksik)");
+        }
+        for profile in ["5", "8"] {
+            let dv = Source { hdr: true, dolby_vision: profile == "5", dv_profile: profile.into(), ..base.clone() };
+            let p = plan(&s, &dv, &caps, false, Quality::Balanced, false);
+            assert!(!p.active() && p.note.contains("Dolby Vision"), "{p:?}");
+        }
+        // Having GPU Motion changes nothing for RIFE.
+        let caps = Caps { gpu_motion: true, ..rife_caps() };
+        assert!(plan(&on("x2"), &src(23.976, 1080), &caps, false, Quality::Balanced, false).is_rife());
+    }
+
+    #[test]
+    fn a_saved_engine_of_any_age_runs_on_rife() {
+        let both = Caps { gpu_motion: true, ..rife_caps() };
+        for raw in [
+            r#"{"mode":"60","engine":"hardware"}"#,
+            r#"{"mode":"120","engine":"auto"}"#,
+            r#"{"mode":"auto","engine":"open_svpflow"}"#,
+            r#"{"mode":"x2","engine":"svp"}"#,
+            r#"{"mode":"x2","engine":"gpu"}"#,
+            r#"{"mode":"x2","engine":"rife"}"#,
+            r#"{"mode":"x2","engine":""}"#,
+            r#"{"mode":"x2"}"#,
+            r#"{"mode":"60","nvidia_beta":true}"#,
+        ] {
+            let s: MotionSettings = serde_json::from_str(raw).unwrap();
+            assert_eq!(Mode::parse(&s.mode), Mode::X2, "{raw}");
+            for caps in [None, Some(&both), Some(&rife_caps()), Some(&Caps::default())] {
+                assert!(!s.clone().on(caps).is_gpu(), "{raw}");
+            }
+            assert!(plan(&s, &src(23.976, 1080), &both, false, Quality::Balanced, false).is_rife(), "{raw}");
+            // Only a missing package puts the spare engine in its place.
+            let bare = Caps { rife_available: false, ..both.clone() };
+            let s = s.on(Some(&bare));
+            assert!(plan(&s, &src(23.976, 1080), &bare, false, Quality::Balanced, false).is_gpu(), "{raw}");
+            assert!(!serde_json::to_string(&s).unwrap().contains("gpu"), "{raw}");
+        }
+        for raw in [r#"{"mode":"off","engine":"hardware"}"#, r#"{"mode":"bogus"}"#, "{}"] {
+            let s: MotionSettings = serde_json::from_str(raw).unwrap();
+            assert!(!plan(&s, &src(23.976, 1080), &both, false, Quality::Balanced, false).active(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn gpu_motion_runs_whenever_the_display_is_faster() {
+        let (s, caps) = gpu_on();
+        for (fps, hz, ok) in [
+            (23.976, 60.0, true), (24.0, 120.0, true), (23.976, 144.0, true), (23.976, 165.0, true), (23.976, 239.8, true),
+            // Not even 1.5x, where 2x would not fit.
+            (50.0, 60.0, true), (59.94, 60.0, false), (60.0, 60.0, false), (120.0, 60.0, false), (24.0, 0.0, false),
+        ] {
+            let p = plan(&s, &Source { display_fps: hz, ..src(fps, 1080) }, &caps, false, Quality::Balanced, false);
+            assert_eq!(p.active(), ok, "{fps} on {hz}: {}", p.note);
+            assert!(ok || !p.note.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_libmpv_without_motion_leaves_the_original_picture() {
+        let (s, _) = gpu_on();
+        let p = plan(&s, &src(24.0, 1080), &rife_caps(), false, Quality::Balanced, false);
+        assert!(!p.active());
+        assert_eq!(p.note, NO_GPU_MOTION);
+    }
+
+    #[test]
+    fn gpu_motion_options_never_put_fine_above_coarse() {
+        for from in [Quality::Quality, Quality::Balanced, Quality::Performance] {
+            for to in [Quality::Quality, Quality::Balanced, Quality::Performance] {
+                let (mut coarse, mut fine) = (8, 1);
+                for (k, v) in gpu_motion_options(from).into_iter().chain(gpu_motion_options(to)) {
+                    match k {
+                        "motion-block-size-coarse" => coarse = v.parse::<u32>().unwrap(),
+                        "motion-block-size-fine" => fine = v.parse().unwrap(),
+                        _ => {}
+                    }
+                    assert!(fine <= coarse && coarse % 2 == 0, "{from:?} -> {to:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_motion_tiers_only_get_lighter() {
+        let get = |q, name: &str| gpu_motion_options(q).into_iter().rev().find(|(k, _)| *k == name).unwrap().1;
+        let num = |q, name| get(q, name).parse::<f64>().unwrap();
+        for (a, b) in [(Quality::Quality, Quality::Balanced), (Quality::Balanced, Quality::Performance)] {
+            for k in ["motion-strength", "motion-quality-radius", "motion-trace-steps", "motion-search-radius-coarse", "motion-search-radius-fine", "motion-inpaint-threshold", "motion-scale"] {
+                assert!(num(a, k) >= num(b, k), "{k}: {a:?} -> {b:?}");
+            }
+            for k in ["motion-block-size-coarse", "motion-block-size-fine"] {
+                assert!(num(a, k) <= num(b, k), "{k}: {a:?} -> {b:?}");
+            }
+        }
+        // At zero no motion is trusted and every made frame is a plain blend.
+        assert!(num(Quality::Performance, "motion-strength") > 0.0);
+        assert_eq!(gpu_motion_pacing(), [("interpolation-threshold", "-1", "0.01"), ("tscale", "mitchell", "oversample")]);
+    }
+
+    #[test]
+    fn gpu_motion_steps_down_on_a_saturated_gpu_not_on_late_frames() {
+        let (s, _) = gpu_on();
+        let run = |s: &MotionSettings, feed: Feed, load: f64| {
+            let mut g = Governor::for_plan(Quality::Balanced, &made(feed, 24.0, 240.0), s);
+            let mut cur = Sample { out_fps: 240.0, render_load: Some(load), ..Sample::default() };
+            assert_eq!(g.tick(&cur, &cur), Verdict::Verified);
+            (0..12).any(|_| {
+                let prev = cur;
+                cur.delayed += 40;
+                g.tick(&prev, &cur) == Verdict::Lower(Quality::Performance)
+            })
+        };
+        assert!(run(&s, Feed::Gpu, 1.1));
+        assert!(!run(&s, Feed::Gpu, 0.2));
+        assert!(!run(&on("x2"), Feed::Rife, 1.1), "RIFE keeps its own rule");
+        // RIFE failed on this file and GPU Motion plays it.
+        assert!(run(&on("x2"), Feed::Gpu, 1.1));
     }
 
     #[test]
@@ -1101,7 +1334,7 @@ mod tests {
         assert!(StopReason::FilterError("boom".into()).note().contains("boom"));
         assert!(StopReason::NoFpsGain.note().contains("artıramadı"));
         let s = on("x2");
-        let p = plan_stopped(&s, &src(24.0, 804), &svp_caps(), false, Quality::Quality, Some(&StopReason::FilterError("x".into())));
+        let p = plan_stopped(&s, &src(24.0, 804), &rife_caps(), false, Quality::Quality, Some(&StopReason::FilterError("x".into())));
         assert!(p.filter.is_none() && !p.note.contains("GPU yetişmedi"));
     }
 
@@ -1109,126 +1342,109 @@ mod tests {
     fn default_is_off_and_sets_nothing() {
         let s = MotionSettings::default();
         assert_eq!(Mode::parse(&s.mode), Mode::Off);
-        let p = plan(&s, &src(23.976, 1080), &svp_caps(), false, Quality::Balanced, false);
+        let p = plan(&s, &src(23.976, 1080), &rife_caps(), false, Quality::Balanced, false);
         assert!(!p.active() && p.note.is_empty());
     }
 
     #[test]
-    fn legacy_config_modes_map_to_x2() {
-        let caps = svp_caps();
-        let s24 = src(23.976, 1080);
-        let x2 = SvpRate { num: 2, den: 1, abs: false };
-
-        for raw in [
-            r#"{"mode":"off","engine":"hardware"}"#,
-            r#"{"mode":"bogus"}"#,
-            r#"{}"#,
-        ] {
-            let s: MotionSettings = serde_json::from_str(raw).unwrap();
-            assert_eq!(Mode::parse(&s.mode), Mode::Off, "{raw}");
-            let p = plan(&s, &s24, &caps, false, Quality::Balanced, false);
-            assert!(!p.active(), "{raw}");
-        }
-
-        for raw in [
-            r#"{"mode":"60","engine":"hardware"}"#,
-            r#"{"mode":"120","engine":"auto"}"#,
-            r#"{"mode":"auto","engine":"open_svpflow"}"#,
-            r#"{"mode":"x2"}"#,
-            r#"{"mode":"60","nvidia_beta":true}"#,
-        ] {
-            let s: MotionSettings = serde_json::from_str(raw).unwrap();
-            assert_eq!(Mode::parse(&s.mode), Mode::X2, "{raw}");
-            let p = plan(&s, &s24, &caps, false, Quality::Balanced, false);
-            assert!(p.active(), "{raw}");
-            assert!(p.is_open_svpflow(), "{raw}");
-            assert_eq!(p.svp_rate, Some(x2), "{raw}");
-            assert!((p.target_fps - s24.fps * 2.0).abs() < 1e-9, "{raw}");
-        }
-    }
-
-    #[test]
     fn output_above_the_refresh_rate_is_refused() {
-        let caps = svp_caps();
+        let caps = rife_caps();
         let mut s = src(30.0, 1080);
         s.display_fps = 60.0;
-        assert!(mode_allowed(Mode::X2, &s).is_ok(), "30→60 on 60 Hz");
+        assert!(doubled_fits(&s).is_ok(), "30→60 on 60 Hz");
         s.display_fps = 59.94;
-        assert!(mode_allowed(Mode::X2, &s).is_ok(), "slack for 59.94");
+        assert!(doubled_fits(&s).is_ok(), "slack for 59.94");
 
         let mut s60 = src(60.0, 1080);
         s60.display_fps = 60.0;
-        assert!(mode_allowed(Mode::X2, &s60).is_err());
+        assert!(doubled_fits(&s60).is_err());
         let p60 = plan(&on("x2"), &s60, &caps, false, Quality::Balanced, false);
         assert!(!p60.active() && !p60.note.is_empty(), "60 fps on 60 Hz must be refused with note");
 
         for hz in [120.0, 240.0] {
             s60.display_fps = hz;
-            assert!(mode_allowed(Mode::X2, &s60).is_ok(), "60→120 on {hz} Hz");
+            assert!(doubled_fits(&s60).is_ok(), "60→120 on {hz} Hz");
             let p = plan(&on("x2"), &s60, &caps, false, Quality::Balanced, false);
             assert!(p.active() && (p.target_fps - 120.0).abs() < 1e-9, "60→120 on {hz} Hz");
         }
     }
 
     #[test]
-    fn open_svpflow_unavailable_disables_plan_with_note() {
-        let caps = Caps { open_svpflow_available: false, ..svp_caps() };
+    fn a_missing_rife_runtime_disables_the_plan_with_a_note() {
+        let caps = Caps { rife_available: false, ..rife_caps() };
         let p = plan(&on("x2"), &src(23.976, 1080), &caps, false, Quality::Quality, false);
         assert!(!p.active());
-        assert!(p.note.contains("Open-SVPFlow çalışma zamanı"), "note={}", p.note);
+        assert!(p.note.contains("RIFE çalışma zamanı"), "note={}", p.note);
     }
 
     #[test]
-    fn rife_auto_bounds_intermediate_frames_and_preserves_hdr() {
-        assert!(motion_vf_string("rife.vpy", true).ends_with("buffered-frames=2:concurrent-frames=4"));
+    fn rife_auto_starts_balanced_and_takes_dolby_vision_with_a_base_picture() {
         let mut s = on("x2");
-        s.engine = "rife".into();
-        s.quality = "auto".into();
         let mut uhd = src(23.976, 2160);
-        assert!(plan(&s, &src(23.976, 1080), &svp_caps(), false, Quality::Balanced, false).is_rife());
-        assert_eq!(start_quality(&s, &uhd, Some(Quality::Balanced)), Quality::Performance);
-        assert_eq!(start_quality(&s, &src(24.,1080), None), Quality::Balanced);
+        assert!(plan(&s, &src(23.976, 1080), &rife_caps(), false, Quality::Balanced, false).is_rife());
+        assert_eq!(start_quality(&s, None), Quality::Balanced);
+        // Only what this machine could not keep up with starts lighter.
+        assert_eq!(start_quality(&s, Some(Quality::Performance)), Quality::Performance);
+        assert_eq!(start_quality(&s, Some(Quality::Quality)), Quality::Balanced);
         s.quality = "quality".into();
-        assert_eq!(start_quality(&s, &uhd, None), Quality::Quality);
+        assert_eq!(start_quality(&s, None), Quality::Quality);
         uhd.hdr = true;
         uhd.format = "p010".into();
-        let p = plan(&s, &uhd, &svp_caps(), false, Quality::Performance, false);
-        assert!(p.filter.as_deref().unwrap().starts_with("open_svpflow:"));
-        assert!(p.note.contains("HDR"));
-        assert!(!p.is_rife());
+        let both = Caps { gpu_motion: true, ..rife_caps() };
+        assert!(plan(&s, &uhd, &both, false, Quality::Performance, false).is_rife());
+        s.quality = "auto".into();
+        assert_eq!(start_quality(&s, None), Quality::Balanced);
+        let plain = plan(&s, &uhd, &both, false, Quality::Performance, false);
+        assert!(!plain.strip_dv);
+        for dv in [
+            Source { dv_profile: "7".into(), ..uhd.clone() },
+            Source { dv_profile: "8".into(), ..uhd.clone() },
+            // No record, the matrix alone.
+            Source { colormatrix: "dolbyvision".into(), ..uhd.clone() },
+        ] {
+            let p = plan(&s, &dv, &both, false, Quality::Performance, false);
+            assert!(p.is_rife() && p.strip_dv && p.filter != plain.filter, "{p:?}");
+        }
+        // Profile 5 has no base picture: the film as it is, whatever failed before.
+        let p5 = Source { dolby_vision: true, dv_profile: "5".into(), ..uhd };
+        for stop in [None, Some(&StopReason::Stalled)] {
+            for s in [s.clone(), MotionSettings { gpu: true, ..s.clone() }] {
+                let p = plan_stopped(&s, &p5, &both, false, Quality::Performance, stop);
+                assert!(!p.active() && p.note == DV5_NOTE, "{p:?}");
+            }
+        }
     }
 
     #[test]
-    fn open_svpflow_supports_hdr10_and_rejects_dv_or_invalid_inputs() {
-        let caps = svp_caps();
-        let x2 = SvpRate { num: 2, den: 1, abs: false };
-        let mut hdr10 = src(23.976, 1080);
-        hdr10.format = "p010".into();
-        hdr10.hdr = true;
-        let p = plan(&on("x2"), &hdr10, &caps, false, Quality::Quality, false);
-        assert!(p.active() && p.is_open_svpflow() && p.svp_rate == Some(x2));
-        assert!((p.target_fps - 47.952).abs() < 1e-3);
-
-        let dv = Source { dolby_vision: true, ..hdr10 };
-        assert!(open_svpflow_backend(&dv, &caps, false).unwrap_err().contains("Dolby Vision"));
-
-        let mut img = src(24.0, 1080);
-        img.image = true;
-        assert!(open_svpflow_backend(&img, &caps, false).is_err());
-
-        assert!(open_svpflow_backend(&src(24.0, 1080), &caps, true).is_err());
+    fn copies_alone_end_rife_but_not_a_cold_start_or_a_seek() {
+        let run = |w: &mut CopyWatch, making, ticks: u32| (0..ticks).any(|_| w.tick(making));
+        let mut w = CopyWatch::default();
+        assert!(!run(&mut w, None, 100), "a cold start proves nothing");
+        assert!(!run(&mut w, Some(false), COPY_TICKS - 1));
+        assert!(!w.tick(Some(true)));
+        assert!(!run(&mut w, Some(false), COPY_TICKS - 1));
+        w.interrupted();
+        assert!(!run(&mut w, Some(false), COPY_TICKS - 1));
+        assert!(w.tick(Some(false)));
     }
 
     #[test]
-    fn quality_start_follows_choice_then_cache_then_resolution() {
-        let s = on("x2");
-        assert_eq!(start_quality(&s, &src(24.0, 2160), None), Quality::Balanced);
-        assert_eq!(start_quality(&s, &src(24.0, 1440), None), Quality::Balanced);
-        assert_eq!(start_quality(&s, &src(24.0, 1080), None), Quality::Balanced);
-        assert_eq!(start_quality(&s, &src(24.0, 720), None), Quality::Balanced);
-        assert_eq!(start_quality(&s, &src(24.0, 2160), Some(Quality::Performance)), Quality::Performance);
-        let s = MotionSettings { mode: "x2".into(), quality: "quality".into(), engine: String::new() };
-        assert_eq!(start_quality(&s, &src(24.0, 1080), Some(Quality::Performance)), Quality::Quality);
+    fn rife_refuses_still_pictures_and_interlaced_video() {
+        let caps = rife_caps();
+        for bad in [Source { image: true, ..src(24.0, 1080) }, Source { interlaced: true, ..src(25.0, 1080) }, src(0.0, 1080)] {
+            assert!(rife_backend(&bad, &caps, false).is_err());
+        }
+        assert!(rife_backend(&src(24.0, 1080), &caps, true).is_err());
+        assert!(rife_backend(&src(24.0, 1080), &caps, false).is_ok());
+    }
+
+    #[test]
+    fn quality_start_follows_choice_then_cache() {
+        let (s, _) = gpu_on();
+        assert_eq!(start_quality(&s, None), Quality::Balanced);
+        assert_eq!(start_quality(&s, Some(Quality::Performance)), Quality::Performance);
+        let s = MotionSettings { quality: "quality".into(), ..on("x2") };
+        assert_eq!(start_quality(&s, Some(Quality::Performance)), Quality::Quality);
     }
 
     fn sm(dropped: u64, out: f64) -> Sample {
@@ -1329,8 +1545,8 @@ mod tests {
     #[test]
     fn manual_quality_resists_drops_and_vision_and_auto_respects_resolution() {
         for q in [Quality::Quality, Quality::Balanced, Quality::Performance] {
-            let s = MotionSettings { mode: "x2".into(), quality: q.id().into(), engine: String::new() };
-            let mut g = Governor::for_plan(q, 24.0, 48.0, &s);
+            let s = MotionSettings { quality: q.id().into(), ..on("x2") };
+            let mut g = Governor::for_plan(q, &made(Feed::Rife, 24.0, 48.0), &s);
             assert_eq!(g.tick(&sm(0, 0.0), &sm(0, 48.0)), Verdict::Verified);
             assert_eq!(g.step(), Verdict::Hold);
             for i in 0..10 {
@@ -1339,7 +1555,8 @@ mod tests {
             assert_eq!(g.quality, q);
             assert_eq!(g.recovery_candidate(), None);
         }
-        let mut g = Governor::for_plan(Quality::Performance, 24.0, 48.0, &on("x2"));
+        let (auto, _) = gpu_on();
+        let mut g = Governor::for_plan(Quality::Performance, &made(Feed::Gpu, 24.0, 48.0), &auto);
         let light = Sample { render_load: Some(0.1), ..sm(0, 48.0) };
         assert_eq!(g.tick(&light, &light), Verdict::Verified);
         for _ in 0..RECOVERY_TICKS {
@@ -1391,14 +1608,14 @@ mod tests {
 
     #[test]
     fn cache_key_separates_resolution_and_hdr() {
-        let a = cache_key(&svp_caps(), &src(24.0, 1080));
+        let a = cache_key(&rife_caps(), &src(24.0, 1080));
         let mut hdr = src(24.0, 2160);
         hdr.format = "p010".into();
         hdr.hdr = true;
-        let b = cache_key(&svp_caps(), &hdr);
+        let b = cache_key(&rife_caps(), &hdr);
         assert_ne!(a, b);
-        assert!(a.contains("|open_svpflow2|1080|8bit|sdr"), "{a}");
-        assert!(b.ends_with("|open_svpflow2|2160|10bit|hdr"), "{b}");
+        assert!(a.contains("|motion3|1080|8bit|sdr"), "{a}");
+        assert!(b.ends_with("|motion3|2160|10bit|hdr"), "{b}");
         let mut c = ProfileCache::default();
         c.entries.insert(a.clone(), CacheEntry { ok: true, quality: "performance".into(), out_fps: 47.95, ..Default::default() });
         c.entries.insert(b.clone(), CacheEntry { ok: false, ..Default::default() });
@@ -1442,19 +1659,19 @@ mod tests {
 
     #[test]
     fn failed_quality_in_cache_does_not_block_lighter_auto_plan() {
-        let s = on("x2");
+        let (s, caps) = gpu_on();
         let u = src(23.976, 2160);
-        let key = cache_key(&svp_caps(), &u);
+        let key = cache_key(&rife_caps(), &u);
         let mut c = ProfileCache::default();
         c.entries.insert(key.clone(), CacheEntry { ok: false, quality: "quality".into(), out_fps: 23.976, ..Default::default() });
-        let (q, failed) = resolve_start_quality(&s, &u, &c, &key);
-        let p = plan(&s, &u, &svp_caps(), failed, q, false);
+        let (q, failed) = resolve_start_quality(&s, &c, &key);
+        let p = plan(&s, &u, &caps, failed, q, false);
         assert!(p.active() && p.quality == Some(Quality::Balanced), "got {p:?}");
         assert_eq!(next_quality_after_failure(Quality::Quality, &c, &key), Some(Quality::Balanced));
         assert_eq!(next_quality_after_failure(Quality::Performance, &c, &key), None);
 
-        let manual = MotionSettings { mode: "x2".into(), quality: "quality".into(), engine: String::new() };
-        let (q, failed) = resolve_start_quality(&manual, &u, &c, &key);
+        let manual = MotionSettings { quality: "quality".into(), ..on("x2") };
+        let (q, failed) = resolve_start_quality(&manual, &c, &key);
         assert_eq!((q, failed), (Quality::Quality, true));
     }
 
@@ -1467,20 +1684,20 @@ mod tests {
         let s = on("x2");
         let mut u = src(replan, 1080);
         u.fps = replan;
-        let (q, failed) = resolve_start_quality(&s, &u, &ProfileCache::default(), "k");
-        assert!(plan(&s, &u, &svp_caps(), failed, q, false).active());
+        let (q, failed) = resolve_start_quality(&s, &ProfileCache::default(), "k");
+        assert!(plan(&s, &u, &rife_caps(), failed, q, false).active());
     }
 
     #[test]
     fn profile_cache_remembers_every_failed_quality() {
         let u = src(23.976, 2160);
-        let key = cache_key(&svp_caps(), &u);
+        let key = cache_key(&rife_caps(), &u);
         let mut c = ProfileCache::default();
         assert!(c.record_failure(&key, Quality::Quality, 23.976));
         assert!(c.record_failure(&key, Quality::Balanced, 23.976));
         assert!(c.failed(&key, Quality::Quality), "first failure must survive the second");
         assert!(c.failed(&key, Quality::Balanced));
-        let (q, failed) = resolve_start_quality(&on("x2"), &u, &c, &key);
+        let (q, failed) = resolve_start_quality(&gpu_on().0, &c, &key);
         assert_eq!((q, failed), (Quality::Performance, false));
         assert_eq!(next_quality_after_failure(Quality::Quality, &c, &key), Some(Quality::Performance));
         assert!(c.record_ok(&key, Quality::Performance, 47.95));
@@ -1523,50 +1740,156 @@ mod tests {
     }
 
     #[test]
-    fn svp_script_tiers_follow_the_working_size() {
-        let x2 = SvpRate { num: 2, den: 1, abs: false };
-        let q = svp_script(Quality::Quality, x2, None);
-        assert!(q.contains("rate:{num:2,den:1,abs:false}' + _fast + ',mask:{still:true},scene:{mode:0,blend:false,limits:{blocks:50}}}'"), "{q}");
-        assert!(q.contains("AssumeFPS(clip, fpsnum=frac.numerator"));
-        assert!(!q.contains("peel") && !q.contains("if clip.width >"));
-        assert!(q.contains("_sup, _ana, _fast, _dbl = _fine if _h <= 1080 else _half\n"));
-        assert!(svp_script(Quality::Balanced, x2, None).contains("= _fine if _h <= 576 else _half if _h <= 1440 else _light\n"));
-        assert!(svp_script(Quality::Performance, x2, None).contains("_dbl = _light\n"));
-        // `pel:1` in the half path runs on the CPU at 0.3 fps.
-        assert!(q.lines().any(|l| l.starts_with("_half = ('{pel:2,gpu:1,lean:true")));
-        assert!(q.contains("if clip.width % 4 or _h % 4: _half = "));
-        let shrunk = svp_script(Quality::Balanced, x2, Some(Fit { w: 1920, h: 1080, scale: 0.5 }));
-        assert!(shrunk.contains("if clip.width > 1920: clip = clip.resize.Bicubic(width=1920, height=1080)\n"));
-        let rife = rife_script("rife.dll", 24.0, Quality::Performance, Some(Fit { w: 1920, h: 1080, scale: 0.5 }));
-        assert!(rife.contains("height=1080)\nsrc = clip\n"), "{rife}");
-        let vf = svp_vf_string(r"C:\Users\test\open-svpflow.vpy");
-        assert!(vf.contains("buffered-frames=2:concurrent-frames=2"), "{vf}");
+    fn rife_level_follows_the_size_the_filter_is_given() {
+        let s = on("x2");
+        let level = |w, h, sw, sh, q| {
+            let film = Source { w, h, screen_w: sw, screen_h: sh, ..src(24.0, h) };
+            let p = plan(&s, &film, &rife_caps(), false, q, false);
+            assert!(p.is_rife() && !p.is_gpu() && (p.target_fps - 48.0).abs() < 1e-9, "{p:?}");
+            assert!(p.filter.as_ref().is_some_and(|f| f.starts_with("rife:") && f.contains(p.level)), "{p:?}");
+            // `max-...` and the named ones adapt by themselves: only the governor may.
+            assert!(p.level.split_once('/').is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok()), "{p:?}");
+            p.level
+        };
+        for (w, h, sw, sh, quality) in [
+            (1920, 1080, 1920, 1080, "720/4"),
+            (1280, 720, 3840, 2160, "720/4"),
+            // Shrunk to the screen, or wide: the shorter side counts.
+            (3840, 2160, 1920, 1080, "720/4"),
+            (2560, 1080, 2560, 1440, "720/4"),
+            (2560, 1440, 2560, 1440, "1080/4"),
+            (3840, 2160, 3840, 2160, "1080/4"),
+        ] {
+            assert_eq!(level(w, h, sw, sh, Quality::Quality), quality, "{w}x{h} on {sw}x{sh}");
+            assert_eq!(level(w, h, sw, sh, Quality::Balanced), "720/4");
+            assert_eq!(level(w, h, sw, sh, Quality::Performance), "480/3");
+        }
+    }
+
+    #[test]
+    fn libmpvs_own_filter_gets_the_agreed_options() {
+        let (dll, model) = (r"C:\Çok iyi\media\rife\rife.dll", r"C:\Çok iyi\m:1.gguf");
+        let vf = rife_vf_string(dll, model, "720/4", None, true);
+        assert_eq!(vf, format!("rife=factor=2:same=0:share-memory=yes:level=720/4:library=%{}%{dll}:model=%{}%{model}", dll.len(), model.len()));
+        assert!(!vf.contains("fps") && !vf.contains("max-"), "{vf}");
+        assert_eq!(dll.len(), dll.chars().count() + 1, "mpv counts bytes");
+        assert!(rife_vf_string(dll, model, "720/4", None, false).contains(":share-memory=no:"));
+        // The filter shares nothing when it has to shrink.
+        let vf = rife_vf_string(dll, model, "480/3", Some(Fit { w: 1920, h: 804, scale: 0.5 }), true);
+        assert!(vf.ends_with(":max-width=1920:max-height=804") && vf.contains(":share-memory=no:"), "{vf}");
+    }
+
+    #[test]
+    fn dolby_vision_keeps_its_base_and_rife_the_audio_clock() {
+        let s = on("x2");
+        let film = |profile: &str, p5| Source { hdr: true, dolby_vision: p5, dv_profile: profile.into(), ..src(23.976, 1080) };
+        let at = |src: &Source| plan(&s, src, &rife_caps(), false, Quality::Balanced, false);
+        let p5 = at(&film("5", true));
+        assert!(!p5.active() && p5.note == DV5_NOTE);
+        for profile in ["7", "8"] {
+            let p = at(&film(profile, false));
+            assert!(p.is_rife() && p.strip_dv && !p.is_gpu() && p.filter.as_ref().is_some_and(|f| f.ends_with(":base")), "{p:?}");
+        }
+        let plain = at(&film("", false));
+        assert!(plain.is_rife() && !plain.strip_dv);
+        for windowed in [true, false] {
+            assert_eq!(crate::services::video::motion_clock(plain.is_rife(), windowed, Some((240.0, 240.0))), Some(crate::services::video::PresentSync::Audio));
+        }
+    }
+
+    #[test]
+    fn libmpvs_own_report_is_read_from_its_metadata() {
+        let s = RifeStatus::parse(
+            r#"{"state":"working","source-fps":"23.976","fps":"47.952","level":"720/4","device":"AMD Radeon","processor":"no","hw-shared":"yes","frame-mean-ms":"2.90","frame-p95-ms":"3.41","duplicates":"4","made":"120","passed":"121","left-out":"3"}"#,
+        );
+        let expected = RifeStatus { state: "working".into(), level: "720/4".into(), made: 120, duplicates: 4, left_out: 3, frame_p95_ms: 3.41, hw_shared: true, ..RifeStatus::default() };
+        assert_eq!(s, Some(expected));
+        let s = RifeStatus::parse(r#"{"state":"failed","error":"device lost","made":7,"left-out":null,"processor":"yes"}"#).unwrap();
+        assert_eq!((s.error.as_str(), s.made, s.left_out, s.processor, s.hw_shared), ("device lost", 7, 0, true, false));
+        for unread in ["", "{\"state", "{}", "[]", "null", r#"{"made":"3"}"#] {
+            assert_eq!(RifeStatus::parse(unread), None, "{unread:?}");
+        }
+    }
+
+    #[test]
+    fn libmpvs_own_filter_may_warm_up_but_not_stop_silently() {
+        let st = |state: &str, made| RifeStatus { state: state.into(), made, ..RifeStatus::default() };
+        let mut w = RifeWatch::default();
+        // Buffering at the start may take any time.
+        for _ in 0..100 {
+            assert_eq!(w.read(&st("waiting", 0), true), RifeReport::Opening);
+        }
+        for _ in 0..OPENING_TICKS {
+            assert_eq!(w.read(&st("opening", 0), false), RifeReport::Opening);
+        }
+        assert_eq!(w.read(&st("opening", 0), false), RifeReport::Making(Some(false)), "not for ever");
+        assert_eq!(w.read(&st("working", 5), false), RifeReport::Making(None), "nothing to compare with");
+        assert_eq!(w.read(&st("working", 50), false), RifeReport::Making(Some(true)));
+        assert_eq!(w.read(&st("working", 50), false), RifeReport::Making(Some(false)));
+        assert_eq!(w.read(&st("working", 3), false), RifeReport::Making(None), "a new filter");
+
+        // Silent copies: given up after eight seconds, not while seeking.
+        let mut copies = CopyWatch::default();
+        let mut tick = |w: &mut RifeWatch, s: &RifeStatus, seeking: bool| {
+            let RifeReport::Making(m) = w.read(s, seeking) else { panic!() };
+            if seeking {
+                copies.interrupted();
+                return false;
+            }
+            copies.tick(m)
+        };
+        for _ in 0..COPY_TICKS - 1 {
+            assert!(!tick(&mut w, &st("working", 3), false));
+        }
+        assert!(!tick(&mut w, &st("working", 3), true));
+        for _ in 0..COPY_TICKS - 1 {
+            assert!(!tick(&mut w, &st("enough", 3), false));
+        }
+        assert!(tick(&mut w, &st("working", 3), false));
+
+        // Titles on black: only the film's own frames again, for a minute.
+        let (mut w, mut copies) = (RifeWatch::default(), CopyWatch::default());
+        for n in 0..30 {
+            let RifeReport::Making(m) = w.read(&RifeStatus { duplicates: n * 48, ..st("working", 7) }, false) else { panic!() };
+            assert!(!copies.tick(m), "tick {n}");
+        }
+
+        let failed = RifeStatus { error: "device lost".into(), ..st("failed", 9) };
+        assert_eq!(w.read(&failed, true), RifeReport::Failed("device lost".into()));
+        assert!(matches!(w.read(&RifeStatus { processor: true, ..st("working", 9) }, false), RifeReport::Failed(_)));
+    }
+
+    #[test]
+    fn frames_left_out_step_the_governor_down() {
+        let mut g = Governor::for_plan(Quality::Balanced, &plan(&on("x2"), &src(23.976, 1080), &rife_caps(), false, Quality::Balanced, false), &on("x2"));
+        // The cadence stays whole, so only the count of `left-out` shows it.
+        assert_eq!(g.tick(&sm(0, 47.95), &sm(0, 47.95)), Verdict::Verified);
+        let mut last = Verdict::Hold;
+        for n in 0..20 {
+            last = g.tick(&sm(n * 6, 47.95), &sm((n + 1) * 6, 47.95));
+            if last != Verdict::Hold {
+                break;
+            }
+        }
+        assert_eq!(last, Verdict::Lower(Quality::Performance));
     }
 
     #[test]
     fn motion_works_at_the_size_the_screen_can_show() {
         let on_screen = |w, h, sw, sh| Source { w, h, screen_w: sw, screen_h: sh, ..src(24.0, h) };
-        let size = |s: &Source, q| fit(s, q, false).map(|f| (f.w, f.h));
-        let bal = Quality::Balanced;
-        assert_eq!(size(&on_screen(3840, 2160, 1920, 1080), bal), Some((1920, 1080)));
-        assert_eq!(size(&on_screen(3840, 1608, 1920, 1080), bal), Some((1920, 804)));
-        assert_eq!(size(&on_screen(3840, 2160, 2560, 1440), bal), Some((2560, 1440)));
-        assert_eq!(size(&on_screen(3840, 2160, 3440, 1440), bal), Some((2560, 1440)));
+        let size = |s: &Source| fit(s).map(|f| (f.w, f.h));
+                assert_eq!(size(&on_screen(3840, 2160, 1920, 1080)), Some((1920, 1080)));
+        assert_eq!(size(&on_screen(3840, 1608, 1920, 1080)), Some((1920, 804)));
+        assert_eq!(size(&on_screen(3840, 2160, 2560, 1440)), Some((2560, 1440)));
+        assert_eq!(size(&on_screen(3840, 2160, 3440, 1440)), Some((2560, 1440)));
         for full in [(3840, 2160, 3840, 2160), (1920, 1080, 1920, 1080), (1920, 1080, 3840, 2160), (3840, 2160, 0, 0)] {
-            assert_eq!(size(&on_screen(full.0, full.1, full.2, full.3), bal), None, "{full:?}");
+            assert_eq!(size(&on_screen(full.0, full.1, full.2, full.3)), None, "{full:?}");
         }
-        // The governor's last step is really lighter on a 4K or 1440p screen.
-        let perf = Quality::Performance;
-        assert_eq!(size(&on_screen(3840, 2160, 3840, 2160), perf), Some((2560, 1440)));
-        assert_eq!(size(&on_screen(3840, 2160, 2560, 1440), perf), Some((1920, 1080)));
-        assert_eq!(size(&on_screen(3840, 2160, 1920, 1080), perf), Some((1920, 1080)));
-        assert_eq!(size(&on_screen(1920, 1080, 1920, 1080), perf), None);
-        assert_eq!(fit(&on_screen(3840, 2160, 3840, 2160), perf, true), None);
         // Any size: what mpv computes is even, in bounds, and keeps the shape.
         for w in (2400..=4096).step_by(2) {
             for h in [1000, 1072, 1350, 1602, 1606, 1716, 2076, 2160] {
                 let s = on_screen(w, h, 1920, 1080);
-                let Some(f) = fit(&s, bal, false) else { continue };
+                let Some(f) = fit(&s) else { continue };
                 assert!(f.w <= 1920 && f.h <= 1080 && f.w % 2 == 0 && f.h % 2 == 0, "{w}x{h} {f:?}");
                 assert!((f.scale * w as f32).round() as u32 <= f.w && (f.scale * h as f32).round() as u32 <= f.h, "{w}x{h} {f:?}");
                 let (a, b) = (f64::from(w) / f64::from(h), f64::from(f.w) / f64::from(f.h));
@@ -1574,17 +1897,17 @@ mod tests {
             }
         }
         // A new screen size is a new filter; the learned tier follows the load.
-        let p = |s: &Source| plan(&on("x2"), s, &svp_caps(), false, bal, false);
+        let p = |s: &Source| plan(&on("x2"), s, &rife_caps(), false, Quality::Balanced, false);
         let (small, big) = (on_screen(3840, 2160, 1920, 1080), on_screen(3840, 2160, 3840, 2160));
         assert_ne!(p(&small).filter, p(&big).filter);
-        assert_eq!(cache_key(&svp_caps(), &small), cache_key(&svp_caps(), &src(24.0, 1080)));
-        assert_ne!(cache_key(&svp_caps(), &small), cache_key(&svp_caps(), &big));
+        assert_eq!(cache_key(&rife_caps(), &small), cache_key(&rife_caps(), &src(24.0, 1080)));
+        assert_ne!(cache_key(&rife_caps(), &small), cache_key(&rife_caps(), &big));
     }
 
     #[test]
     fn transient_failures_never_poison_profile_cache() {
         let u = src(23.976, 2160);
-        let key = cache_key(&svp_caps(), &u);
+        let key = cache_key(&rife_caps(), &u);
         let mut c = ProfileCache::default();
         assert!(!c.record_failure(&key, Quality::Quality, 0.0));
         assert!(c.entries.is_empty());
@@ -1625,75 +1948,34 @@ mod tests {
 
         let mut pending = src(23.976, 2160);
         pending.format = "d3d11".into();
-        assert!(open_svpflow_backend(&pending, &svp_caps(), false).unwrap_err().contains("hazır değil"));
-    }
-
-    #[test]
-    fn motion_dv_profile_5_blocked_and_base_layer_profiles_allowed() {
-        let caps = svp_caps();
-        let make = |profile: Option<&str>, matrix: &str, levels: &str| {
-            let mut s = src(23.976, 2160);
-            s.format = "p010".into();
-            s.hdr = true;
-            s.dolby_vision = crate::bridge::fusion_visual::dv_blocked(profile, matrix, levels);
-            s
-        };
-
-        let p5 = make(Some("5"), "dolbyvision", "full");
-        let err = open_svpflow_backend(&p5, &caps, false).unwrap_err();
-        assert!(err.contains("Dolby Vision Profile 5"), "err={err}");
-        let p5_no_record = make(None, "dolbyvision", "full");
-        assert!(open_svpflow_backend(&p5_no_record, &caps, false).is_err());
-
-        for profile in ["7", "8", "8.1", "8.4"] {
-            let s = make(Some(profile), "dolbyvision", "limited");
-            assert_eq!(open_svpflow_backend(&s, &caps, false), Ok(Feed::OpenSvpFlow), "profile={profile}");
-        }
-        // UHD Blu-ray remux whose profile mpv could not read: HDR10 base layer.
-        let bd = make(None, "dolbyvision", "limited");
-        assert_eq!(open_svpflow_backend(&bd, &caps, false), Ok(Feed::OpenSvpFlow));
-        let hdr10 = make(None, "bt.2020-ncl", "limited");
-        assert_eq!(open_svpflow_backend(&hdr10, &caps, false), Ok(Feed::OpenSvpFlow));
+        assert!(rife_backend(&pending, &rife_caps(), false).unwrap_err().contains("hazır değil"));
     }
 
     #[test]
     fn motion_format_allowlist_supports_422_and_p016_and_rejects_411() {
-        let caps = svp_caps();
+        let caps = rife_caps();
         for fmt in ["yuv420p10le", "yuv422p", "yuv422p10", "yuv422p10le", "p016"] {
             let mut s = src(23.976, 1080);
             s.format = fmt.into();
-            assert_eq!(open_svpflow_backend(&s, &caps, false), Ok(Feed::OpenSvpFlow), "fmt={fmt}");
+            assert_eq!(rife_backend(&s, &caps, false), Ok(Feed::Rife), "fmt={fmt}");
         }
         let mut bad = src(23.976, 1080);
         bad.format = "yuv411p".into();
-        let err = open_svpflow_backend(&bad, &caps, false).unwrap_err();
+        let err = rife_backend(&bad, &caps, false).unwrap_err();
         assert!(err.contains("4:2:2"), "err={err}");
     }
 
     #[test]
     fn motion_d3d11_surface_direct_hwdec_allowed_and_missing_hwdec_pending() {
-        let caps = svp_caps();
+        let caps = rife_caps();
         let mut direct = src(23.976, 2160);
         direct.format = "d3d11".into();
         direct.hwdec = "d3d11va".into();
-        assert_eq!(open_svpflow_backend(&direct, &caps, false), Ok(Feed::OpenSvpFlow));
+        assert_eq!(rife_backend(&direct, &caps, false), Ok(Feed::Rife));
 
         let mut no_hw = src(23.976, 2160);
         no_hw.format = "d3d11".into();
         no_hw.hwdec = String::new();
-        assert!(open_svpflow_backend(&no_hw, &caps, false).unwrap_err().contains("hazır değil"));
-    }
-
-    #[test]
-    fn motion_svp_script_converts_422_before_super_clip() {
-        let script = svp_script(Quality::Quality, SvpRate { num: 2, den: 1, abs: false }, None);
-        let assume_pos = script.find("core.std.AssumeFPS(clip").expect("AssumeFPS");
-        let conv_pos = script
-            .find("clip.format.subsampling_w == 1 and clip.format.subsampling_h == 0")
-            .expect("4:2:2 check");
-        let super_pos = script.find("if clip.format.id in (vs.YUV420P8, vs.YUV444P8):").expect("super_clip");
-        assert!(assume_pos < conv_pos && conv_pos < super_pos);
-        assert!(script.contains("vs.YUV420P10"));
-        assert!(script.contains("vs.YUV420P8"));
+        assert!(rife_backend(&no_hw, &caps, false).unwrap_err().contains("hazır değil"));
     }
 }

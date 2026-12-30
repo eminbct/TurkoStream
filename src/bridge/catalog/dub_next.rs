@@ -538,6 +538,7 @@ pub(crate) fn fixture_open(ms: &Arc<MpvState>, ep: i64, main: &HttpCtx, link: Du
         verified: HashMap::new(),
         seek_ok: HashMap::new(),
         show: d.title.clone(),
+        profile: ctx.db.active_profile(),
     });
     bind(&spec);
     fusion::on_stream_opts(ms.get().unwrap(), Some(&spec));

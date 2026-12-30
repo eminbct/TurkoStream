@@ -27,7 +27,7 @@ pub fn ab(key: &str) -> Option<&'static str> {
 
 /// Every `mpv.<option>=<value>` pair of the A/B switch.
 pub fn ab_mpv_options() -> Vec<(&'static str, &'static str)> {
-    ["swapchain-depth", "video-sync", "d3d11-flip", "tscale", "d3d11-sync-interval"]
+    ["swapchain-depth", "video-sync", "d3d11-flip", "tscale", "d3d11-sync-interval", "log-file", "msg-level"]
         .into_iter()
         .filter_map(|k| ab(&format!("mpv.{k}")).map(|v| (k, v)))
         .collect()
@@ -112,28 +112,27 @@ pub fn present_sync(windowed: bool, dwm_hz: f64, display_hz: f64, motion: bool) 
     }
 }
 
-/// Keep RIFE and UHD interpolation on the audio clock across fullscreen
-/// transitions, even before the display refresh and frame dimensions settle.
-pub fn motion_clock(motion: bool, rife: bool, width: i64, height: i64, windowed: bool, refresh: Option<(f64, f64)>) -> Option<PresentSync> {
-    if motion && (rife || width >= 3200 || height >= 1800) {
+/// The clock with or without RIFE in the chain. RIFE always follows the audio,
+/// in a window and in fullscreen, also before the refresh rate settles: with
+/// FreeSync or a second screen `display-resample` looked visibly less smooth.
+/// `None`: leave it as it is.
+pub fn motion_clock(rife: bool, windowed: bool, refresh: Option<(f64, f64)>) -> Option<PresentSync> {
+    if rife {
         return Some(PresentSync::Audio);
     }
-    refresh.map(|(display, dwm)| present_sync(windowed, dwm, display, motion))
+    refresh.map(|(display, dwm)| present_sync(windowed, dwm, display, false))
 }
 
 #[test]
-fn uhd_motion_follows_audio_even_during_monitor_changes() {
-    for hz in [None, Some((240., 240.)), Some((165., 240.))] {
+fn rife_follows_the_audio_in_a_window_and_in_fullscreen() {
+    for hz in [None, Some((240., 240.)), Some((239.76, 240.)), Some((165., 165.)), Some((165., 240.))] {
         for windowed in [true, false] {
-            assert_eq!(motion_clock(true, false, 3840, 1608, windowed, hz), Some(PresentSync::Audio));
-            for (w, h) in [(0, 0), (1280, 720), (1920, 804), (1920, 1080), (3840, 2160)] {
-                assert_eq!(motion_clock(true, true, w, h, windowed, hz), Some(PresentSync::Audio));
-            }
+            assert_eq!(motion_clock(true, windowed, hz), Some(PresentSync::Audio), "{hz:?} windowed={windowed}");
         }
     }
-    for (active, w) in [(false, 3840), (true, 1920)] {
-        assert_eq!(motion_clock(active, false, w, 1080, false, Some((240., 240.))), Some(PresentSync::DisplayResample));
-    }
+    assert_eq!(motion_clock(false, false, Some((240., 240.))), Some(PresentSync::DisplayResample));
+    assert_eq!(motion_clock(false, true, Some((165., 240.))), Some(PresentSync::Audio));
+    assert_eq!(motion_clock(false, false, None), None);
 }
 
 /// Whether mpv temporal `interpolation` (`tscale=oversample`) is needed to

@@ -1,0 +1,14 @@
+{
+  "gpu": "AMD Radeon RX 7800 XT", "vk_driver": 8389032, "luid_match": true, "luid_bytes": "77b7000000000000",
+  "external_timeline": true, "keyed_mutex": true, "array_slices": 2, "p010_shift": 6, "width": 256, "height": 128, "timeout_ms": 2000,
+  "NV12": {
+    "sampled": true, "storage": false, "sampled_mutable_extended": true, "sampled_storage_mutable_extended": true,
+    "fence": {"plane_views": true, "iterations": 1000, "warmup": 512, "bit_exact": true, "elapsed_ms": 230.05, "handles_at_start": 772, "handles_before": 778, "handles_after": 778, "passed": true},
+    "keyed_mutex": {"plane_views": true, "iterations": 1000, "warmup": 512, "bit_exact": true, "elapsed_ms": 216.11, "handles_at_start": 779, "handles_before": 777, "handles_after": 777, "passed": true}
+  },
+  "P010": {
+    "sampled": true, "storage": false, "sampled_mutable_extended": true, "sampled_storage_mutable_extended": true,
+    "fence": {"plane_views": true, "iterations": 1000, "warmup": 512, "bit_exact": true, "elapsed_ms": 235.71, "handles_at_start": 780, "handles_before": 778, "handles_after": 778, "passed": true},
+    "keyed_mutex": {"plane_views": true, "iterations": 1000, "warmup": 512, "bit_exact": true, "elapsed_ms": 227.26, "handles_at_start": 779, "handles_before": 777, "handles_after": 777, "passed": true}
+  }
+}

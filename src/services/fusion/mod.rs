@@ -11,6 +11,8 @@ pub mod loopback;
 pub mod sync;
 pub mod visual;
 #[cfg(test)]
+mod private_tests;
+#[cfg(test)]
 pub(crate) mod live;
 
 use std::collections::BTreeMap;
@@ -94,6 +96,32 @@ pub fn origin(url: &str) -> Option<String> {
 /// Both urls are http(s) on one `scheme://host:port`.
 pub fn same_origin(a: &str, b: &str) -> bool {
     origin(a).is_some_and(|o| Some(o) == origin(b))
+}
+
+/// Origins whose addresses came from the user's Stremio addons or TorBox: they
+/// may carry the account's key.
+static PRIVATE: std::sync::LazyLock<std::sync::RwLock<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+pub fn mark_private(url: &str) {
+    if let Some(o) = origin(url) {
+        PRIVATE.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(o);
+    }
+}
+
+pub fn is_private(url: &str) -> bool {
+    origin(url).is_some_and(|o| PRIVATE.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&o))
+}
+
+/// `ctx` as another process may be given it. Every program of the user can
+/// read a command line, so an address from the user's account, a signed one,
+/// or one with a cookie or key in its headers goes there as the bridge's own
+/// one, without its headers. No bridge: an address that opens nothing.
+pub fn for_child(ctx: &HttpCtx) -> HttpCtx {
+    let secret = is_private(&ctx.url) || crate::services::stream_caps::is_sensitive_url(&ctx.url) || ctx.headers.keys().any(|k| sensitive(k));
+    if !ctx.is_http() || !secret || loopback::owns(&ctx.url) {
+        return ctx.clone();
+    }
+    loopback::register(ctx, ctx).unwrap_or_else(|| HttpCtx { url: "http://127.0.0.1:0/".into(), headers: BTreeMap::new() })
 }
 
 /// The video's own external audio track (its stream spec's), which belongs to
@@ -577,6 +605,16 @@ pub fn plan(anchors: &[Anchor], max_gap: f64) -> Plan {
     }
 }
 
+/// How far a measured speed may sit from a standard conversion's.
+pub const SPEED_TOLERANCE: f64 = 0.004;
+
+/// Whether `rate` (dub time per video second) is a PAL↔film conversion:
+/// 23.976 or 24 fps against 25, either way.
+pub fn standard_speed(rate: f64) -> bool {
+    const NTSC_FILM: f64 = 24000.0 / 1001.0;
+    [NTSC_FILM / 25.0, 24.0 / 25.0, 25.0 / NTSC_FILM, 25.0 / 24.0].iter().any(|r| (rate - r).abs() <= SPEED_TOLERANCE)
+}
+
 /// What a finished analysis allows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
@@ -592,7 +630,8 @@ pub enum Verdict {
     /// Matched at another speed. `offset`: the picture's lock on the main
     /// clock (candidate time `(t + offset) * rate`), known only when the
     /// picture measured the speed; with it the row is playable by hand
-    /// through the bridge's speed correction, never automatically.
+    /// through the bridge's speed correction; by itself only as a proven
+    /// standard conversion when no same-speed dub plays.
     Tempo { rate: f64, offset: Option<f64> },
     /// Matched in parts only, or the parts disagree: another cut.
     OtherEdit,
@@ -690,6 +729,16 @@ pub fn windows(duration: f64, n: usize, len: f64) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_speeds_are_the_pal_film_conversions() {
+        for r in [23.976 / 25.0, 24.0 / 25.0, 25.0 / 23.976, 25.0 / 24.0, 0.9590, 1.0427] {
+            assert!(standard_speed(r), "{r}");
+        }
+        for r in [1.0, 24.0 / 23.976, 0.82, 0.95, 1.05, f64::NAN] {
+            assert!(!standard_speed(r), "{r}");
+        }
+    }
 
     fn ctx(url: &str, h: &[(&str, &str)]) -> HttpCtx {
         HttpCtx::from_pairs(url, h.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())), None)

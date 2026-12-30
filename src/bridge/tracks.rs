@@ -54,7 +54,7 @@ pub(crate) fn track_rows(mpv: &MpvPlayer, kind: &str) -> Vec<TrackRow> {
     rows
 }
 
-fn is_translation_output(path: &str) -> bool {
+pub(super) fn is_translation_output(path: &str) -> bool {
     let mut parts = path.rsplit(|c| c == '/' || c == '\\');
     let Some(file) = parts.next() else { return false };
     let Some(parent) = parts.next() else { return false };

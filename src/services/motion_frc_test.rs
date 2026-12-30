@@ -10,12 +10,6 @@ use crate::mpv::types::{
 };
 use crate::services::motion::{self, Quality};
 
-const WIDTH: usize = 1920;
-const HEIGHT: usize = 1080;
-const FRAME_BYTES: usize = WIDTH * HEIGHT;
-const SRC_FPS: u32 = 24;
-const DURATION_SECS: u32 = 4;
-
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
@@ -85,85 +79,136 @@ fn read_log_event(ev: &crate::mpv::types::MpvEvent) -> Option<String> {
     Some(format!("[{prefix}/{level}] {text}"))
 }
 
-fn decode_png_dir_to_gray(png_dir: &Path) -> Result<Vec<Vec<u8>>, String> {
-    let mut names: Vec<String> = std::fs::read_dir(png_dir)
-        .map_err(|e| format!("read_dir {}: {e}", png_dir.display()))?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.ends_with(".png"))
-        .collect();
-    names.sort();
-    if names.is_empty() {
-        return Err(format!("no PNG files written to {}", png_dir.display()));
-    }
-
-    let first_stem = names[0].trim_end_matches(".png");
-    let width_digits = first_stem.len();
-    let start_num: u32 = first_stem
-        .parse()
-        .map_err(|_| format!("unexpected PNG filename {}", names[0]))?;
-    let pattern = png_dir
-        .join(format!("%0{width_digits}d.png"))
-        .to_string_lossy()
-        .into_owned();
-
-    let raw = run_ffmpeg(&[
-        "-v",
-        "error",
-        "-start_number",
-        &start_num.to_string(),
-        "-i",
-        &pattern,
-        "-pix_fmt",
-        "gray",
-        "-f",
-        "rawvideo",
-        "-",
-    ])?;
-
-    let count = raw.len() / FRAME_BYTES;
-    if count == 0 || raw.len() % FRAME_BYTES != 0 {
-        return Err(format!(
-            "unexpected raw gray byte count {} (expected multiple of {FRAME_BYTES})",
-            raw.len()
-        ));
-    }
-    Ok(raw.chunks_exact(FRAME_BYTES).map(|c| c.to_vec()).collect())
-}
-
-fn capture_vo_image(
-    video: &Path,
-    out_dir: &Path,
-    hwdec: &str,
-    vf: &str,
-) -> Result<(Vec<Vec<u8>>, Vec<String>), String> {
-    let logs = play_to_png(video, out_dir, hwdec, vf)?;
-    let frames = decode_png_dir_to_gray(out_dir)
-        .map_err(|e| format!("{e}; logs:\n{}", logs.join("\n")))?;
-    Ok((frames, logs))
+/// The filter the app adds, with the verified files beside the test exe.
+fn rife_vf(q: Quality, fit: Option<motion::Fit>, share: bool) -> String {
+    let files = crate::mpv::ffi::rife_files().expect("verified media/rife beside the test exe");
+    motion::rife_vf_string(&files.dll, &files.model, motion::rife_level(q, 1080), fit, share)
 }
 
 #[test]
 #[ignore = "Vulkan, RIFE, FFmpeg and libmpv"]
 fn rife_vulkan_double_rate() {
-    assert!(crate::mpv::ffi::init_vapoursynth_env());
     let dir = TempDirGuard::new();
     let video = dir.path().join("motion.mkv");
-    run_ffmpeg(&["-v","error","-f","lavfi","-i","testsrc2=size=640x360:rate=24:duration=1",
+    run_ffmpeg(&["-v","error","-f","lavfi","-i","testsrc2=size=640x360:rate=24:duration=6",
         "-c:v","libx264","-preset","ultrafast",video.to_str().unwrap()]).unwrap();
-    let script = dir.path().join("rife.vpy");
-    let dll = crate::mpv::ffi::rife_path().expect("verified RIFE assets");
-    std::fs::write(&script, motion::rife_script(&dll, 24., Quality::Balanced, None)).unwrap();
     let output = dir.path().join("frames");
-    let logs = play_to_png(&video, &output, "auto-copy", &motion::svp_vf_string(script.to_str().unwrap())).unwrap();
+    let logs = play_to_png(&video, &output, "auto-copy", &rife_vf(Quality::Balanced, None, false)).unwrap();
     let mut frames: Vec<_> = std::fs::read_dir(output).unwrap().map(|f| f.unwrap().path()).collect();
     frames.sort();
-    assert!((46..=49).contains(&frames.len()), "frames={} {logs:?}", frames.len());
+    // The film's frames go on alone until the driver has the network ready.
+    assert!(frames.len() > 200, "frames={} {logs:?}", frames.len());
+    let frames = frames.split_off(frames.len() - 49);
     let unique = frames.windows(3).step_by(2).filter(|f| {
         let mid = std::fs::read(&f[1]).unwrap();
         mid != std::fs::read(&f[0]).unwrap() && mid != std::fs::read(&f[2]).unwrap()
     }).count();
+    println!("frames={} new={unique}", frames.len());
     assert!(unique >= 18, "only {unique} distinct intermediate frames");
+}
+
+/// HDR10 through both ways RIFE gets a 4K film to the screen's size: the same
+/// signal (PQ, BT.2020, mastering display, light levels) and the same picture
+/// as without a filter, on a frame of the film and on a new one.
+#[test]
+#[ignore = "Vulkan, RIFE, FFmpeg (libx265), a GPU window and libmpv"]
+fn rife_keeps_hdr10() {
+    const SIGNAL: [&str; 9] = ["gamma", "primaries", "colormatrix", "colorlevels", "max-luma", "min-luma", "max-cll", "max-fall", "sig-peak"];
+    let dir = TempDirGuard::new();
+    let video = dir.path().join("hdr10.mkv");
+    run_ffmpeg(&["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=24:duration=1",
+        "-vf", "scale=out_color_matrix=bt2020nc:out_range=tv,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+        "-c:v", "libx265", "-preset", "ultrafast", "-crf", "12",
+        "-x265-params", "log-level=error:hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:max-cll=1000,400:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)",
+        video.to_str().unwrap()]).unwrap();
+    let fit = motion::Fit { w: 1920, h: 1080, scale: 0.5 };
+    let shots = |name: &str, hwdec: &str, vf: &str| {
+        let m = MpvPlayer::headless_for_test(&[
+            ("vo", "gpu-next"), ("gpu-api", "d3d11"), ("force-window", "yes"), ("geometry", "640x360"), ("ao", "null"),
+            ("hwdec", hwdec), ("vf", vf), ("pause", if vf.contains("rife=") { "no" } else { "yes" }), ("loop-file", "inf"), ("keep-open", "yes"), ("screenshot-high-bit-depth", "yes"),
+        ]).expect("mpv");
+        m.command(&["loadfile", video.to_str().unwrap()]).unwrap();
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(30), "{name}: {what}");
+                let _ = m.wait_event(0.05);
+            }
+        };
+        let gamma = || m.get_property_string("video-out-params/gamma").unwrap_or_default();
+        until("no picture", &|| !gamma().is_empty() && m.get::<f64>("time-pos").is_ok());
+        if vf.contains("rife=") {
+            // The first new frames come when the driver has the network ready.
+            until("RIFE does not work", &|| m.get_property_string("vf-metadata/kmotion").ok()
+                .and_then(|v| motion::RifeStatus::parse(&v)).is_some_and(|s| s.state == "working" && s.made > 0));
+            m.set("pause", true).unwrap();
+            m.command(&["seek", "0", "absolute+exact"]).unwrap();
+            until("not at the start", &|| !m.get::<bool>("seeking").unwrap_or(true) && m.get::<f64>("time-pos").is_ok_and(|t| t < 0.01));
+        }
+        assert_eq!(m.get_property_string("hwdec-current").unwrap(), hwdec, "{name}");
+        if vf.contains("rife=") {
+            let status = motion::RifeStatus::parse(&m.get_property_string("vf-metadata/kmotion").unwrap()).unwrap();
+            assert_eq!(status.hw_shared, vf.contains("share-memory=yes"), "{name}: {status:?}");
+        }
+        let signal = SIGNAL.map(|k| (k, m.get_property_string(&format!("video-out-params/{k}")).unwrap_or_default()));
+        let shot = |n: u32| {
+            let file = dir.path().join(format!("{name}-{n}.png"));
+            m.command(&["screenshot-to-file", file.to_str().unwrap(), "video"]).unwrap();
+            file
+        };
+        let first = shot(0);
+        let at = m.get::<f64>("time-pos").unwrap();
+        m.command(&["frame-step"]).unwrap();
+        until("no second picture", &|| m.get::<f64>("time-pos").is_ok_and(|t| t > at + 0.01));
+        let step = m.get::<f64>("time-pos").unwrap() - at;
+        (signal, first, shot(1), step)
+    };
+    let psnr = |size: &str, a: &Path, b: &Path| -> f64 {
+        let out = Command::new("ffmpeg").args(["-i", a.to_str().unwrap(), "-i", b.to_str().unwrap(), "-lavfi",
+            &format!("[0]scale={size}[a];[1]scale={size}[b];[a][b]psnr"), "-f", "null", "-"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        // The worst channel: a shifted colour shows there.
+        let line = text.lines().find(|l| l.contains("PSNR")).unwrap_or_else(|| panic!("{text}"));
+        ["r:", "g:", "b:"].iter().filter_map(|k| line.split(' ').find_map(|w| w.strip_prefix(k)))
+            .map(|v| if v == "inf" { 99.0 } else { v.parse().unwrap() }).fold(f64::MAX, f64::min)
+    };
+    // Averages of 20x20 pixels: colours without the sharpness of the scaler.
+    let colour = |a: &Path, b: &Path| psnr("96:54:flags=area", a, b);
+    let same_size = |a: &Path, b: &Path| psnr("1920:1080", a, b);
+    let gpu_scale = format!("d3d11vpp=scale={}", fit.scale);
+    let (film, film_0, _, _) = shots("film", "d3d11va", "");
+    assert_eq!(film[0].1, "pq", "{film:?}");
+    assert_eq!(film[1].1, "bt.2020", "{film:?}");
+    // The same way through memory without RIFE (a texture is sampled a little
+    // differently: 67 dB).
+    let (_, scaled_0, scaled_1, _) = shots("scaled", "d3d11va", &format!("{gpu_scale},format=yuv420p10"));
+    // And as the P010 texture RIFE shares.
+    let (_, texture_0, _, _) = shots("texture", "d3d11va", &gpu_scale);
+    // The picture moves: a new frame between two is nearer to both than they are.
+    let moved = colour(&scaled_0, &scaled_1);
+    for (name, hwdec, vf) in [
+        ("shared", "d3d11va", format!("{gpu_scale},@kmotion:{}", rife_vf(Quality::Balanced, None, true))),
+        ("gpu", "d3d11va", format!("{gpu_scale},@kmotion:{}", rife_vf(Quality::Balanced, None, false))),
+        ("copy", "d3d11va-copy", format!("@kmotion:{}", rife_vf(Quality::Balanced, Some(fit), false))),
+    ] {
+        let (signal, first, second, step) = shots(name, hwdec, &vf);
+        assert_eq!(signal, film, "{name}");
+        assert!((step - 1.0 / 48.0).abs() < 0.002, "{name}: {step}");
+        let kept = colour(&film_0, &first);
+        let made = colour(&scaled_0, &second).min(colour(&scaled_1, &second));
+        let (before, after) = (same_size(&first, &second), same_size(&scaled_1, &second));
+        println!("{name}: colours {kept:.1} dB in the film's frame, {made:.1} dB in the new one ({moved:.1} dB between its neighbours), which is {before:.1} / {after:.1} dB from its neighbours");
+        assert!(kept > 38.0 && made > moved, "{name}: colours {kept} {made} {moved}");
+        assert!(before < 60.0 && after < 60.0, "{name}: no new frame, {before} {after}");
+        if name != "copy" {
+            // Shared frames differ a little after `d3d11vpp` only (68 dB, an average
+            // of 0.03 of a 10-bit step); without it they are the film's, bit for bit.
+            let (reference, limit) = if name == "shared" { (&texture_0, 60.0) } else { (&scaled_0, 98.0) };
+            let film = same_size(reference, &first);
+            println!("{name}: {film:.1} dB between the film's frame with and without RIFE");
+            assert!(film > limit, "{name}: RIFE changed a frame of the film, {film}");
+        }
+    }
 }
 
 /// Plays `video` into `out_dir` as PNGs (any resolution) and returns mpv's logs.
@@ -181,8 +226,6 @@ fn play_to_png(video: &Path, out_dir: &Path, hwdec: &str, vf: &str) -> Result<Ve
         ("vo-image-format", "png"),
         ("vo-image-outdir", &out_str),
         ("hwdec", hwdec),
-        ("video-sync", "desync"),
-        ("untimed", "yes"),
         ("pause", "no"),
         ("keep-open", "no"),
         ("idle", "yes"),
@@ -238,342 +281,15 @@ fn play_to_png(video: &Path, out_dir: &Path, hwdec: &str, vf: &str) -> Result<Ve
     Ok(logs)
 }
 
-fn mse(a: &[u8], b: &[u8]) -> f64 {
-    debug_assert_eq!(a.len(), b.len());
-    let sum: u64 = a
-        .iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| {
-            let d = x as i64 - y as i64;
-            (d * d) as u64
-        })
-        .sum();
-    sum as f64 / a.len() as f64
-}
-
-fn psnr(a: &[u8], b: &[u8]) -> f64 {
-    let m = mse(a, b);
-    if m <= 1e-12 {
-        99.99
-    } else {
-        10.0 * ((255.0 * 255.0) / m).log10()
-    }
-}
-
-fn median(vals: &mut [f64]) -> f64 {
-    assert!(!vals.is_empty());
-    vals.sort_by(|a, b| a.total_cmp(b));
-    let mid = vals.len() / 2;
-    if vals.len() % 2 == 1 {
-        vals[mid]
-    } else {
-        0.5 * (vals[mid - 1] + vals[mid])
-    }
-}
-
-struct Metrics {
-    frames: usize,
-    offset: isize,
-    synth_count: usize,
-    med_interp: f64,
-    med_dup: f64,
-    med_blend: f64,
-    dup_ratio: f64,
-    even_med_psnr: f64,
-}
-
-/// Generate lossless 120 fps master, then derive exact 60 fps ground truth `gt60.mp4`
-/// (every 2nd frame) and exact 24 fps source `src24_for60.mp4` (every 5th frame).
-/// Both share bit-identical anchor frames every 5 output frames (every 2 source frames).
-fn generate_clips_24_to_60(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let master_path = dir.join("master120.mp4");
-    let gt_path = dir.join("gt60.mp4");
-    let src_path = dir.join("src24_for60.mp4");
-    let master_str = master_path.to_string_lossy().into_owned();
-    let gt_str = gt_path.to_string_lossy().into_owned();
-    let src_str = src_path.to_string_lossy().into_owned();
-    let master_fps = 120u32;
-    let master_frames = (master_fps * DURATION_SECS) as usize; // 480
-
-    let fc_master = format!(
-        "testsrc2=size={WIDTH}x{HEIGHT}:rate={master_fps}:duration=1,trim=end_frame=1,loop=-1:size=1:start=0,setpts=N/{master_fps}/TB[bg];\
-         testsrc=size=320x320:rate={master_fps}:duration=1,trim=end_frame=1,loop=-1:size=1:start=0,setpts=N/{master_fps}/TB[obj];\
-         [bg][obj]overlay=x='mod(n*5,1600)':y=380:eof_action=repeat,trim=end_frame={master_frames},setpts=N/{master_fps}/TB"
-    );
-    run_ffmpeg(&[
-        "-y", "-v", "error", "-filter_complex", &fc_master,
-        "-r", "120", "-c:v", "libx264", "-qp", "0", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-        &master_str,
-    ])?;
-
-    run_ffmpeg(&[
-        "-y", "-v", "error", "-i", &master_str,
-        "-vf", "select='not(mod(n,2))',setpts=N/60/TB",
-        "-r", "60", "-c:v", "libx264", "-qp", "0", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-        &gt_str,
-    ])?;
-
-    run_ffmpeg(&[
-        "-y", "-v", "error", "-i", &master_str,
-        "-vf", &format!("select='not(mod(n,5))',setpts=N/{SRC_FPS}/TB"),
-        "-r", "24", "-c:v", "libx264", "-qp", "0", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-        &src_str,
-    ])?;
-
-    Ok((gt_path, src_path))
-}
-
-fn evaluate_fractional(gt: &[Vec<u8>], src: &[Vec<u8>], out: &[Vec<u8>], anchor_mod: usize) -> Metrics {
-    let n_out = out.len();
-    let n_gt = gt.len();
-    assert!(n_out > 20, "too few output frames: {n_out}");
-
-    let start_k = 10usize;
-    let end_k = n_out - 10;
-
-    let mut best_offset = 0isize;
-    let mut best_mse = f64::INFINITY;
-    for offset in -10isize..=10isize {
-        let mut sum_mse = 0.0;
-        let mut count = 0usize;
-        for k in start_k..end_k {
-            let g = k as isize + offset;
-            if g >= 0 && (g as usize) < n_gt && (g as usize) % anchor_mod == 0 {
-                sum_mse += mse(&out[k], &gt[g as usize]);
-                count += 1;
-            }
-        }
-        if count > 0 {
-            let avg = sum_mse / count as f64;
-            if avg < best_mse {
-                best_mse = avg;
-                best_offset = offset;
-            }
-        }
-    }
-
-    let mut even_psnrs = Vec::new();
-    let mut interp_psnrs = Vec::new();
-    let mut dup_psnrs = Vec::new();
-    let mut blend_psnrs = Vec::new();
-    let mut dup_count = 0usize;
-    let mut blend_buf = vec![0u8; FRAME_BYTES];
-
-    for k in start_k..end_k {
-        let g = k as isize + best_offset;
-        if g < 0 || (g as usize) >= n_gt {
-            continue;
-        }
-        let gi = g as usize;
-        if gi % anchor_mod == 0 {
-            even_psnrs.push(psnr(&out[k], &gt[gi]));
-            continue;
-        }
-        if k == 0 || k + 1 >= n_out {
-            continue;
-        }
-        // Map 60 fps index `gi` to bracketing 24 fps source frames (ratio 2/5).
-        let src_pos = (gi as f64) * 2.0 / 5.0;
-        let s0 = src_pos.floor() as usize;
-        let s1 = s0 + 1;
-        if s1 >= src.len() {
-            continue;
-        }
-        let alpha = src_pos - s0 as f64;
-        let src_a = &src[s0];
-        let src_b = &src[s1];
-        for ((dst, &p), &n) in blend_buf.iter_mut().zip(src_a.iter()).zip(src_b.iter()) {
-            *dst = ((1.0 - alpha) * p as f64 + alpha * n as f64).round().clamp(0.0, 255.0) as u8;
-        }
-        let nearest_src = if alpha < 0.5 { src_a } else { src_b };
-        let curr = &out[k];
-        interp_psnrs.push(psnr(curr, &gt[gi]));
-        dup_psnrs.push(psnr(nearest_src, &gt[gi]));
-        blend_psnrs.push(psnr(&blend_buf, &gt[gi]));
-        if psnr(curr, &out[k - 1]) > 48.0 {
-            dup_count += 1;
-        }
-    }
-
-    let synth_count = interp_psnrs.len();
-    assert!(synth_count > 20, "too few synthesized frames aligned: {synth_count}");
-
-    Metrics {
-        frames: n_out,
-        offset: best_offset,
-        synth_count,
-        med_interp: median(&mut interp_psnrs),
-        med_dup: median(&mut dup_psnrs),
-        med_blend: median(&mut blend_psnrs),
-        dup_ratio: dup_count as f64 / synth_count as f64,
-        even_med_psnr: median(&mut even_psnrs),
-    }
-}
-
+/// Live A/V run: 23.976 fps 1920x804 + AAC on a real VO and WASAPI (volume 0):
+/// 5 consecutive seeks, then `KMOTION_AV_SECS` (default 30) s of playback.
+/// Prints one `AVTEST` line.
+/// Env: `KMOTION_AV_ENGINE` ("gpu", the default, or "rife"), `KMOTION_AV_SET`
+/// ("option=value;..." written after the engine is on), `KMOTION_AV_FD`
+/// (hr-seek-framedrop), `KMOTION_AV_VO`, `KMOTION_AV_CLIP`, `KMOTION_AV_CLOCK`.
 #[test]
-#[ignore = "needs portable media/vapoursynth + open-svpflow, ffmpeg on PATH, and libmpv-2.dll"]
-fn open_svpflow_synthesizes_real_frames() {
-    if !has_ffmpeg() {
-        eprintln!("SKIP: ffmpeg not found on PATH");
-        return;
-    }
-    assert!(
-        crate::mpv::ffi::init_vapoursynth_env(),
-        "portable VapourSynth + Open-SVPFlow runtime not verified under media/vapoursynth/"
-    );
-
-    let tmp = TempDirGuard::new();
-    let (gt_path, src_path) = generate_clips_24_to_60(tmp.path()).expect("generate 24->60 clips");
-
-    let rate60 = motion::SvpRate { num: 60, den: 1, abs: true };
-    let vpy_path = tmp.path().join("open_svpflow_60.vpy");
-    std::fs::write(&vpy_path, motion::svp_script(Quality::Balanced, rate60, None)).expect("write vpy");
-    let svp_vf = motion::svp_vf_string(&vpy_path.to_string_lossy());
-
-    let svp_dir = tmp.path().join("svp60");
-    let t0 = Instant::now();
-    let (svp_frames, logs) = capture_vo_image(&src_path, &svp_dir, "auto-copy", &svp_vf)
-        .expect("capture open-svpflow 24->60 via libmpv");
-    let svp_wall = t0.elapsed().as_secs_f64();
-
-    let vs_err = logs
-        .iter()
-        .any(|l| (l.contains("vapoursynth") || l.contains("vf/error")) && l.contains("/error]"));
-    assert!(!vs_err, "VapourSynth reported errors:\n{}", logs.join("\n"));
-
-    let gt_dir = tmp.path().join("gt60");
-    let (gt_frames, _) = capture_vo_image(&gt_path, &gt_dir, "auto-copy", "")
-        .expect("capture 60 fps ground truth");
-
-    let src_dir = tmp.path().join("src24");
-    let (src_frames, _) = capture_vo_image(&src_path, &src_dir, "auto-copy", "")
-        .expect("capture 24 fps source");
-
-    let m = evaluate_fractional(&gt_frames, &src_frames, &svp_frames, 5);
-    println!(
-        "{:<14} {:>6} {:>10} {:>10} {:>10} {:>9} {:>8} {:>6} {:>9}",
-        "backend", "frames", "psnr_int", "psnr_dup", "psnr_bld", "dup_ratio", "wall_s", "off", "anc_psnr"
-    );
-    println!(
-        "{:<14} {:>6} {:>10.2} {:>10.2} {:>10.2} {:>9.3} {:>8.2} {:>6} {:>9.2}",
-        "open-svpflow",
-        m.frames,
-        m.med_interp,
-        m.med_dup,
-        m.med_blend,
-        m.dup_ratio,
-        svp_wall,
-        m.offset,
-        m.even_med_psnr
-    );
-
-    let expected_out = 60 * DURATION_SECS as usize; // 240
-    let diff = (m.frames as isize - expected_out as isize).unsigned_abs();
-    assert!(
-        diff <= 5,
-        "output frame count {} not within ±5 of 60 fps ({expected_out})",
-        m.frames
-    );
-    assert!(
-        m.med_interp >= m.med_dup + 3.0,
-        "median PSNR(interp) {:.2} dB < median PSNR(dup) {:.2} dB + 3 dB (synth_count={})",
-        m.med_interp,
-        m.med_dup,
-        m.synth_count
-    );
-    assert!(
-        m.med_interp >= m.med_blend + 2.0,
-        "median PSNR(interp) {:.2} dB < median PSNR(blend) {:.2} dB + 2 dB (synth_count={})",
-        m.med_interp,
-        m.med_blend,
-        m.synth_count
-    );
-    assert!(m.dup_ratio < 0.2, "dup_ratio {:.3} >= 0.2", m.dup_ratio);
-
-    // Live hwdec switching check: auto-safe -> auto-copy -> vf add -> vf remove -> auto-safe.
-    let player = MpvPlayer::headless_for_test(&[("vo", "null"), ("hwdec", "auto-safe"), ("idle", "yes")])
-        .expect("headless player for live hwdec check");
-    assert_eq!(player.get_property_string("hwdec").as_deref().ok(), Some("auto-safe"));
-    player.set::<&str>("hwdec", "auto-copy").expect("switch hwdec to auto-copy");
-    assert_eq!(player.get_property_string("hwdec").as_deref().ok(), Some("auto-copy"));
-    player
-        .command(&["vf", "add", &format!("@kmotion:{svp_vf}")])
-        .expect("vf add @kmotion vapoursynth");
-    assert!(player.get_property_string("vf").unwrap_or_default().contains("kmotion"));
-    player.command(&["vf", "remove", "@kmotion"]).expect("vf remove @kmotion");
-    player.set::<&str>("hwdec", "auto-safe").expect("restore hwdec to auto-safe");
-    assert_eq!(player.get_property_string("hwdec").as_deref().ok(), Some("auto-safe"));
-}
-
-/// Real-world regression: 1920x804 10-bit HEVC 23.976 fps, `Quality::Quality`,
-/// 60 fps absolute rate, with the process DLL search path restricted the way
-/// the app restricts it. Must produce ~60 fps of frames and no VapourSynth error.
-#[test]
-#[ignore = "needs portable media/vapoursynth + open-svpflow, ffmpeg with libx265 on PATH, and libmpv-2.dll"]
-fn open_svpflow_quality_hevc10_804p_60fps() {
-    if !has_ffmpeg() {
-        eprintln!("SKIP: ffmpeg not found on PATH");
-        return;
-    }
-    #[cfg(windows)]
-    {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn SetDefaultDllDirectories(flags: u32) -> i32;
-        }
-        const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
-        // SAFETY: plain Win32 call, no pointers.
-        assert_ne!(unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) }, 0);
-    }
-    assert!(crate::mpv::ffi::init_vapoursynth_env(), "portable VapourSynth runtime not verified");
-
-    let tmp = TempDirGuard::new();
-    let clip = tmp.path().join("hevc10_804p.mp4");
-    let clip_s = clip.to_string_lossy().into_owned();
-    run_ffmpeg(&[
-        "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1920x804:rate=24000/1001:duration=4",
-        "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error",
-        "-pix_fmt", "yuv420p10le", &clip_s,
-    ])
-    .expect("generate 1920x804 10-bit HEVC clip");
-
-    let rate60 = motion::SvpRate { num: 60, den: 1, abs: true };
-    let vpy = tmp.path().join("quality_60.vpy");
-    let mut script = motion::svp_script(Quality::Quality, rate60, None);
-    // Bisect aid: KMOTION_TEST_REPL="from=>to;from=>to" rewrites the script.
-    if let Ok(spec) = std::env::var("KMOTION_TEST_REPL") {
-        for pair in spec.split(';').filter(|p| !p.is_empty()) {
-            let (from, to) = pair.split_once("=>").expect("from=>to");
-            assert!(script.contains(from), "script lacks {from}");
-            script = script.replace(from, to);
-        }
-    }
-    println!("{script}");
-    std::fs::write(&vpy, script).expect("write vpy");
-    let vf = motion::svp_vf_string(&vpy.to_string_lossy());
-    // container_fps is not set by mpv's vf_vapoursynth: the script's fallback
-    // (24000/1001) must carry the 23.976 source.
-    let out = tmp.path().join("q60");
-    let logs = play_to_png(&clip, &out, "auto-copy", &vf).expect("play Quality 60 fps");
-    let vs_err = logs.iter().any(|l| {
-        (l.contains("vapoursynth") || l.contains("user_filter_wrapper") || l.contains("kmotion")) && (l.contains("/error]") || l.contains("/fatal]"))
-    });
-    assert!(!vs_err, "VapourSynth reported errors:\n{}", logs.join("\n"));
-    let frames = std::fs::read_dir(&out).expect("outdir").filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "png"))).count();
-    println!("quality 804p hevc10: {frames} frames in 4 s clip (expected ~240)");
-    assert!(frames.abs_diff(240) <= 6, "frame count {frames} not ~60 fps x 4 s");
-}
-
-/// Live A/V A/B: 23.976 fps 10-bit HEVC 1920x804 + AAC through Open-SVPFlow 2×
-/// with display-resample on a real VO and WASAPI (volume 0): 5 consecutive
-/// seeks, then `KMOTION_AV_SECS` (default 30) s of playback. Prints one `AVTEST` line.
-/// Env: `KMOTION_AV_FD` (hr-seek-framedrop, default "yes"), `KMOTION_AV_FRAMES`
-/// ("b:c", default "2:2"), `KMOTION_AV_THREADS` / `KMOTION_AV_CACHE` (vpy core
-/// settings), `KMOTION_AV_VO`, `KMOTION_AV_CLIP`. Use `KMOTION_AV_RIFE=1`
-/// for a 24000/1001 source and `KMOTION_AV_CLOCK` for clock comparisons.
-#[test]
-#[ignore = "needs portable VapourSynth + Open-SVPFlow, ffmpeg (libx265, aac), a GPU window and libmpv-2.dll; real-time"]
-fn open_svpflow_av_sync_live() {
+#[ignore = "needs ffmpeg (libx265, aac), a GPU window and libmpv-2.dll; real-time"]
+fn motion_av_sync_live() {
     assert!(has_ffmpeg(), "ffmpeg missing");
     #[cfg(windows)]
     {
@@ -583,12 +299,9 @@ fn open_svpflow_av_sync_live() {
         }
         assert_ne!(unsafe { SetDefaultDllDirectories(0x0000_1000) }, 0);
     }
-    assert!(crate::mpv::ffi::init_vapoursynth_env(), "portable VapourSynth runtime not verified");
     let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_owned());
     let secs: f64 = env("KMOTION_AV_SECS", "30").parse().unwrap_or(30.0);
     let fd = env("KMOTION_AV_FD", "yes");
-    let frames = env("KMOTION_AV_FRAMES", "2:2");
-    let (threads, cache) = (env("KMOTION_AV_THREADS", ""), env("KMOTION_AV_CACHE", ""));
     let vo = env("KMOTION_AV_VO", "gpu-next");
 
     let tmp = TempDirGuard::new();
@@ -604,30 +317,10 @@ fn open_svpflow_av_sync_live() {
         ])
         .expect("generate av clip");
     }
-    let rife = env("KMOTION_AV_RIFE", "") == "1";
+    let rife = env("KMOTION_AV_ENGINE", "gpu") == "rife";
     let clock = env("KMOTION_AV_CLOCK", if rife { "audio" } else { "display-resample" });
-    let mut script = if rife {
-        motion::rife_script(&crate::mpv::ffi::rife_path().expect("RIFE assets"), 24000. / 1001., Quality::Performance, None)
-    } else {
-        motion::svp_script(Quality::Balanced, motion::SvpRate { num: 2, den: 1, abs: false }, None)
-    };
-    let mut pre = String::new();
-    if !threads.is_empty() {
-        pre += &format!("core.num_threads = {threads}\n");
-    }
-    if !cache.is_empty() {
-        pre += &format!("core.max_cache_size = {cache}\n");
-    }
-    script = script.replacen("core = vs.core\n", &format!("core = vs.core\n{pre}"), 1);
-    let vpy = tmp.path().join("av_x2.vpy");
-    std::fs::write(&vpy, script).expect("vpy");
-    let (b, c) = frames.split_once(':').expect("b:c");
-    let vf_s = motion::svp_vf_string(&vpy.to_string_lossy())
-        .replace("buffered-frames=2:concurrent-frames=2", &format!("buffered-frames={b}:concurrent-frames={c}"));
-    let vf = format!("@kmotion:{vf_s}");
-
     let m = MpvPlayer::headless_for_test(&[
-        ("vo", &vo), ("ao", "wasapi"), ("volume", "0"), ("aid", "auto"), ("hwdec", "auto-copy"),
+        ("vo", &vo), ("ao", "wasapi"), ("volume", "0"), ("aid", "auto"), ("hwdec", "auto-safe"),
         ("video-sync", &clock), ("interpolation", "no"), ("hr-seek", if rife { "no" } else { "yes" }), ("hr-seek-framedrop", &fd),
         ("pause", "no"), ("keep-open", "yes"),
     ])
@@ -655,7 +348,21 @@ fn open_svpflow_av_sync_live() {
     while start.elapsed() < Duration::from_secs(20) && m.get::<f64>("time-pos").unwrap_or(0.0) < 0.5 {
         pump(&m, 0.1);
     }
-    m.command(&["vf", "add", &vf]).expect("vf add");
+    if rife {
+        m.command(&["vf", "add", &format!("@kmotion:{}", rife_vf(Quality::Performance, None, motion::rife_shares()))]).expect("vf add");
+    } else {
+        for (k, v) in motion::gpu_motion_options(Quality::Balanced) {
+            m.set::<&str>(k, v).expect(k);
+        }
+        for (k, v, _) in motion::gpu_motion_pacing() {
+            m.set::<&str>(k, v).expect(k);
+        }
+        m.set::<&str>("interpolation", "motion").expect("interpolation");
+    }
+    let set = env("KMOTION_AV_SET", "");
+    for (k, v) in set.split(';').filter_map(|kv| kv.split_once('=')) {
+        m.set::<&str>(k, v).expect(k);
+    }
     for _ in 0..20 {
         pump(&m, 0.1);
     }
@@ -669,7 +376,7 @@ fn open_svpflow_av_sync_live() {
     let mut done = 0usize;
     let mut last_seek = 0.0f64;
     let mut pts_gap = Vec::new();
-    let (mut all, mut steady, mut fps) = (vec![], vec![], vec![]);
+    let (mut all, mut steady, mut fps, mut jitters) = (vec![], vec![], vec![], vec![]);
     let (mut d_steady, mut mm_steady) = (0i64, 0i64);
     let (mut snap_d, mut snap_mm) = (None, None);
     while t0.elapsed().as_secs_f64() < 3.0 * offs.len() as f64 + secs {
@@ -699,6 +406,7 @@ fn open_svpflow_av_sync_live() {
                     snap_mm = Some(base("mistimed-frame-count"));
                 }
                 steady.push(av);
+                jitters.extend(m.get::<f64>("vsync-jitter").ok());
                 if let Ok(f) = m.get::<f64>("estimated-vf-fps") {
                     fps.push(f);
                 }
@@ -717,8 +425,11 @@ fn open_svpflow_av_sync_live() {
     let (smin, smax, slast) = stat(&steady);
     let (amin, amax, _) = stat(&all);
     let fps_avg = fps.iter().sum::<f64>() / fps.len().max(1) as f64;
+    // How far each frame's time on screen is from the display's own step.
+    let jitter = jitters.iter().sum::<f64>() / jitters.len().max(1) as f64;
     println!(
-        "AVTEST fd={fd} frames={frames} threads={threads:?} cache={cache:?} all[min={amin:.4} max={amax:.4}] steady[min={smin:.4} max={smax:.4} last={slast:.4} n={}] fps={fps_avg:.3} steady_delayed={d_steady} steady_mistimed={mm_steady} total_delayed={} total_mistimed={} drops={} underrun_logs={underruns} restarts={restarts}",
+        "AVTEST engine={} set={set:?} clock={clock} fd={fd} jitter={jitter:.5} all[min={amin:.4} max={amax:.4}] steady[min={smin:.4} max={smax:.4} last={slast:.4} n={}] fps={fps_avg:.3} steady_delayed={d_steady} steady_mistimed={mm_steady} total_delayed={} total_mistimed={} drops={} underrun_logs={underruns} restarts={restarts}",
+        if rife { "rife" } else { "gpu" },
         steady.len(),
         totals[0], totals[1], totals[2],
     );

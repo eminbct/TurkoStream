@@ -190,6 +190,10 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
 
+    if let Some(e) = brand::agent_isolation_error() {
+        eprintln!("TurkoStream: {e}");
+        std::process::exit(2);
+    }
     install_tracing();
     brand::migrate_legacy();
 
@@ -232,14 +236,35 @@ fn main() -> Result<(), slint::PlatformError> {
         sync_motion(&ui);
         let weak = ui.as_weak();
         let mut cursor = slint::PhysicalPosition::default();
+        let mut plain = true;
+        let focus = services::gamepad::Focus::default();
+        services::gamepad::start(focus.clone(), {
+            let (weak, mpv) = (ui.as_weak(), mpv_state.clone());
+            move |action| {
+                let mpv = mpv.clone();
+                let _ = weak.upgrade_in_event_loop(move |ui| bridge::nav::pad(&ui, action, &mpv));
+            }
+        });
         ui.window().on_winit_window_event(move |win, event| {
             // Winit samples SPI_GETCLIENTAREAANIMATION *after* this filter.
             if matches!(event, WindowEvent::Focused(true)) {
                 let _ = weak.upgrade_in_event_loop(|ui| bridge::catalog::sync_glass_env(&ui));
             }
             match event {
+                WindowEvent::Focused(focused) => focus.set(*focused),
+                WindowEvent::ModifiersChanged(m) => plain = m.state().is_empty(),
+                WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => {
+                    if weak.upgrade().is_some_and(|ui| bridge::nav::key(&ui, &event.logical_key, plain)) {
+                        return EventResult::PreventDefault;
+                    }
+                }
                 WindowEvent::CursorMoved { position, .. } => {
-                    cursor = slint::PhysicalPosition::new(position.x as i32, position.y as i32);
+                    let at = slint::PhysicalPosition::new(position.x as i32, position.y as i32);
+                    // A page scrolling under a resting pointer sends the same place again.
+                    if (at.x - cursor.x).abs() + (at.y - cursor.y).abs() > 2 {
+                        if let Some(ui) = weak.upgrade() { ui.global::<Nav>().set_shown(false); }
+                    }
+                    cursor = at;
                 }
                 // During playback the menu opens wherever the click lands, bars,
                 // buttons and panels included; their touch areas would swallow it.

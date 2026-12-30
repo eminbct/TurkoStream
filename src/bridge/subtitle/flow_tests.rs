@@ -695,7 +695,7 @@ async fn malformed_partial_or_reordered_translation_is_not_committed() {
             &mut d,
             &[0],
             &format!("bad{n}"),
-            |_| async move { Ok(reply.into_iter().map(str::to_owned).collect()) }
+            |_| std::future::ready(Ok(reply.iter().map(|s| (*s).to_owned()).collect()))
         )
         .await
         .is_err());
@@ -716,7 +716,7 @@ async fn malformed_partial_or_reordered_translation_is_not_committed() {
             &mut d,
             &[0],
             &format!("partial{n}"),
-            |_| async move { Ok(reply.into_iter().map(str::to_owned).collect()) },
+            |_| std::future::ready(Ok(reply.iter().map(|s| (*s).to_owned()).collect())),
         )
         .await
         .unwrap();

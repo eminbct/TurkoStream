@@ -762,6 +762,7 @@ async fn decode_impl(file: &str, local_seek: Option<(f64, f64)>, start: f64, end
 }
 
 async fn decode_with(file: &str, local_seek: Option<(f64, f64)>, start: f64, end: f64, keyframes_only: bool, audio_end: Option<f64>, hdr: bool) -> Result<Vec<(f64, Vec<u8>)>, String> {
+    super::fingerprint::not_web(file)?;
     let ff = find_ffmpeg_cached().ok_or("ffmpeg yok")?;
     let skip = if keyframes_only { "nokey" } else { "noref" };
     // `showinfo` reports each output frame's real PTS on stderr (one short

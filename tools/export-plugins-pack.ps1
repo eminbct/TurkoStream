@@ -46,6 +46,20 @@ if ($LASTEXITCODE) { throw 'export.py basarisiz' }
 Remove-Item $tmp -Recurse -Force
 
 Copy-Item (Join-Path $PSScriptRoot 'install-repos.ps1') $stage
+$merge = Join-Path $root 'target\release\merge-repos.exe'
+if (!(Test-Path $merge)) { throw "Eksik: $merge (cargo build --release -p merge-repos)" }
+Copy-Item $merge $stage
+# merge-repos.exe VC++ calisma zamanina bagli; hedef PC'de olmayabilir, yaninda gider.
+$vcName = 'vcruntime140.dll'
+$vcrt = $null
+$vsw = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+if (Test-Path $vsw) {
+  $vs = & $vsw -latest -products * -property installationPath
+  if ($vs) { $vcrt = Get-ChildItem (Join-Path $vs 'VC\Redist\MSVC') -Recurse -Filter $vcName -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC\d+\.CRT\\' -and $_.FullName -notmatch 'onecore' } | Select-Object -First 1 -ExpandProperty FullName }
+}
+if (!$vcrt) { $vcrt = Join-Path $env:SystemRoot "System32\$vcName" }
+if (!(Test-Path $vcrt)) { throw "$vcName bulunamadi" }
+Copy-Item $vcrt $stage
 
 # 3) dogrulama + Inno
 $chk = Join-Path $env:TEMP 'ts-pack-check.py'

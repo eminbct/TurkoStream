@@ -5,9 +5,9 @@ import { SeekBand, ChapterRow, TrackRow, PlaylistRow, SubSearchRow, InfoRow, Sho
 import { ContextMenu } from "context-menu.slint";
 import { SubtitlePanel } from "subtitle-panel.slint";
 import { SettingsPanel } from "settings-panel.slint";
-import { Curves, CaptionArea, Presence, NoticePresence, ContentTransition, Ts, Ti, GlassState, TsIcon, Glass, IconBtn, Btn, Chip, SeasonBar, SeasonItem } from "ts.slint";
-import { Shell, AppShell, HeroSlide, MediaCard, CardRow, ProviderChip, EpisodeItem, PluginItem, PickItem, RepoItem, SourceItem, FormRow } from "shell.slint";
-export { Ts, GlassState, Shell, SeasonItem, HeroSlide, MediaCard, CardRow, ProviderChip, EpisodeItem, PluginItem, PickItem, RepoItem, SourceItem, FormRow }
+import { Curves, CaptionArea, Presence, NoticePresence, ContentTransition, Ts, Ti, GlassState, Nav, FocusTarget, TsIcon, Glass, IconBtn, Btn, Chip, SeasonBar, SeasonItem } from "ts.slint";
+import { Shell, AppShell, HeroSlide, MediaCard, CardRow, ProviderChip, EpisodeItem, PluginItem, PickItem, RepoItem, SourceItem, AddonItem, FormRow, ProfileItem, DownloadItem, DownloadSource, PartyMember, PartyBadge, PartyDialog } from "shell.slint";
+export { Ts, GlassState, Nav, Shell, SeasonItem, HeroSlide, MediaCard, CardRow, ProviderChip, EpisodeItem, PluginItem, PickItem, RepoItem, SourceItem, AddonItem, FormRow, ProfileItem, DownloadItem, DownloadSource, PartyMember }
 
 // Re-export the data structs the Rust bridge builds, so the generated
 // module keeps exposing them under the same names. (RatioRow/NamedLang are used
@@ -18,12 +18,13 @@ export { VisionState, MotionState }
 
 component SourceBadge inherits Rectangle {
     in property <string> label;
+    in property <bool> strong;
     width: caption.preferred-width + Ts.space-3;
     height: Ts.space-5;
     border-radius: Ts.r-sm;
-    background: #ffffff18;
+    background: root.strong ? #f2efeae6 : #ffffff18;
     caption := Text {
-        text: root.label; color: #f2efeae6; font-size: 10.5px; font-weight: 600;
+        text: root.label; color: root.strong ? #101115 : #f2efeae6; font-size: 10.5px; font-weight: 600;
         horizontal-alignment: center; vertical-alignment: center;
     }
 }
@@ -137,6 +138,10 @@ export component MainWindow inherits Window {
 
     // --- Panels ---
     in-out property <[TrackRow]> panel-sub-tracks <=> PlayerState.panel-sub-tracks;
+    in-out property <[TrackRow]> panel-sub2-tracks <=> PlayerState.panel-sub2-tracks;
+    in-out property <string> sub2-label <=> PlayerState.sub2-label;
+    in-out property <bool> sub2-active <=> PlayerState.sub2-active;
+    in-out property <bool> sub2-bitmap <=> PlayerState.sub2-bitmap;
     in-out property <[TrackRow]> panel-audio-tracks <=> PlayerState.panel-audio-tracks;
     in-out property <bool> sub-active <=> PlayerState.sub-active;
     in-out property <float> sub-delay <=> PlayerState.sub-delay;
@@ -243,6 +248,7 @@ export component MainWindow inherits Window {
     callback submit-url(string);
     // Context-menu actions
     callback select-sub(int);
+    callback select-secondary-sub(int);
     callback select-audio(int);
     callback seek-chapter(int);
     callback set-aspect(string);
@@ -351,7 +357,20 @@ export component MainWindow inherits Window {
     episodes-motion := Presence { active: root.active-panel == "episodes"; }
     sources-motion := Presence { active: root.active-panel == "sources"; }
     function close-panels() { root.active-panel = ""; }
-    function toggle-panel(p: string) {
+    // The window's own scope takes the keyboard: the player's or the shell's.
+    public function take-keys() {
+        if (root.has-file) { keyfocus.focus(); } else { shell.grab(); }
+    }
+    public function step-tab(by: int) { shell.step-tab(by); }
+    public function wake-controls() {
+        root.controls-visible = true;
+        if (root.can-hide && root.hide-secs > 0) { hide-timer.restart(); }
+    }
+    // A button in the bar cannot keep the focus once the bar is gone.
+    changed controls-visible => {
+        if (!self.controls-visible && root.has-file && root.active-panel == "" && !root.ctx-show && !root.url-show) { keyfocus.focus(); }
+    }
+    public function toggle-panel(p: string) {
         root.active-panel = root.active-panel == p ? "" : p;
         if (root.active-panel != "") {
             if (p == "sub") { root.sub-page = "main"; }
@@ -470,6 +489,7 @@ export component MainWindow inherits Window {
         && !Shell.p-prep
         && !ctx-motion.mounted
         && !url-motion.mounted
+        && !party-motion.mounted
         && !cp-motion.mounted
         && !transport-flash.mounted
         && !volume-motion.mounted
@@ -511,6 +531,12 @@ export component MainWindow inherits Window {
                     root.rebind-key(root.keyname(e.text), e.modifiers.control, e.modifiers.shift, e.modifiers.alt);
                     root.rebinding-action = "";
                 }
+            } else if (e.text == Key.Escape && Shell.party-show) {
+                Shell.party-show = false;
+            } else if (e.text == Key.Escape && root.cp-show) {
+                root.cp-show = false;
+            } else if (e.text == Key.Escape && PlayerState.settings-dialog != "") {
+                PlayerState.settings-dialog = "";
             } else if (e.text == Key.Escape && root.ctx-show) {
                 root.ctx-show = false;
             } else if (e.text == Key.Escape && root.active-panel != "") {
@@ -768,6 +794,13 @@ export component MainWindow inherits Window {
                         Rectangle { horizontal-stretch: 1; }
                     }
                 }
+                if Shell.party-on: VerticalLayout {
+                    alignment: center;
+                    CrystalGroup {
+                        width: lobby.width; height: 40px;
+                        lobby := PartyBadge { x: 0; fg: root.p-fg; compact: root.width < 700px; }
+                    }
+                }
                 VerticalLayout {
                     alignment: center;
                     CrystalGroup {
@@ -795,6 +828,10 @@ export component MainWindow inherits Window {
     out property <int> caption-limit: root.has-file && root.controls-visible
         ? max(40, floor(100 - 100 * (Theme.panel-gap + (root.ab-enabled ? 40px : 0px)) / max(1px, root.height))) : 100;
     changed caption-limit => { root.caption-layout(); }
+    // Where the second subtitle's line ends (mpv anchors its bottom), in
+    // percent of the height: one line below the 84px top bar.
+    out property <int> caption-top: root.has-file && root.controls-visible ? ceil(100 * 112px / max(1px, root.height)) : 0;
+    changed caption-top => { if (root.sub2-active) { root.caption-layout(); } }
     property <bool> source-details;
     property <bool> fusion-expanded;
     changed active-panel => {
@@ -1068,6 +1105,7 @@ export component MainWindow inherits Window {
                                 width: controls.unit + 4px; height: controls.unit;
                                 mouse-cursor: pointer;
                                 clicked => { root.toggle-panel("speed"); }
+                                FocusTarget { gap: 0px; hit => { root.toggle-panel("speed"); } }
                                 Rectangle {
                                     background: root.active-panel == "speed" ? #ffffff1f : (spdbtn.has-hover ? #ffffff1a : transparent);
                                     border-radius: self.height / 2;
@@ -1259,7 +1297,10 @@ export component MainWindow inherits Window {
     if vision-motion.mounted: vp := VisionPanel {
         anchor: 0.32;
         pop: vision-motion.progress; leaving: !vision-motion.active;
-        property <length> stable-h: min(480px, max(200px, root.height - 136px));
+        has-sources: Shell.p-catalog && Shell.sources.length > 1;
+        open-sources => { root.active-panel = "sources"; }
+        // Room for the offer of another source under the Motion chips.
+        property <length> stable-h: min(MotionState.other-source && vp.has-sources ? 556px : 480px, max(200px, root.height - 136px));
         close => { root.close-panels(); }
         x: parent.width - self.width - Theme.chrome-inset + self.slide;
         y: max(8px, parent.height - vp.stable-h - root.panel-gap + self.slide);
@@ -1381,6 +1422,7 @@ export component MainWindow inherits Window {
                 for item[i] in root.playlist-items: Rectangle {
                     height: 32px;
                     pa := TouchArea { double-clicked => { root.playlist-play(item.index); } }
+                    FocusTarget { width: parent.width - 44px; x: 6px; radius: Ts.r-md; gap: 0px; hit => { root.playlist-play(item.index); } }
                     RowHover { fill: pa.has-hover ? Theme.hover : (item.current ? #ffffff0d : transparent); }
                     HorizontalLayout {
                         padding-left: 12px; padding-right: 6px; spacing: 8px;
@@ -1405,6 +1447,7 @@ export component MainWindow inherits Window {
                             rmta := TouchArea {
                                 width: 26px; height: 26px;
                                 clicked => { root.playlist-remove(item.index); }
+                                FocusTarget { gap: 0px; hit => { root.playlist-remove(item.index); } }
                                 Rectangle {
                                     background: rmta.has-hover ? #ef444433 : transparent;
                                     border-radius: self.height / 2;
@@ -1463,6 +1506,7 @@ export component MainWindow inherits Window {
         reset-sub-style => { root.reset-sub-style(); }
         reset-sub-color(t) => { root.reset-sub-color(t); }
         select-sub(id) => { root.select-sub(id); }
+        select-secondary-sub(id) => { root.select-secondary-sub(id); }
         load-external-sub => { root.load-external-sub(); }
         do-search => { root.do-search(); }
         apply-sub-style => { root.apply-sub-style(); }
@@ -1534,8 +1578,10 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px; alignment: end;
                     TouchArea { width: 80px; height: 30px; clicked => { root.url-show = false; }
+                        FocusTarget { radius: Theme.radius-sm; hit => { root.url-show = false; } }
                         Rectangle { background: #ffffff10; border-radius: Theme.radius-sm; Text { text: @tr("Cancel"); color: #ffffffb3; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; } } }
                     TouchArea { width: 80px; height: 30px; clicked => { root.submit-url(root.url-text); root.url-text = ""; }
+                        FocusTarget { radius: Theme.radius-sm; ring: white; hit => { root.submit-url(root.url-text); root.url-text = ""; } }
                         Rectangle { background: Theme.accent; border-radius: Theme.radius-sm; Text { text: @tr("OK"); color: black; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } } }
                 }
             }
@@ -1565,6 +1611,7 @@ export component MainWindow inherits Window {
                 for ep in Shell.d-episodes: Rectangle {
                     height: 52px;
                     eta := TouchArea { mouse-cursor: pointer; clicked => { Shell.play-episode(ep.idx); root.close-panels(); } }
+                    FocusTarget { radius: Ts.r-md; gap: -4px; hit => { Shell.play-episode(ep.idx); root.close-panels(); } }
                     RowHover { fill: eta.has-hover ? Theme.hover : (ep.idx == Shell.d-current-ep ? #ffffff0d : transparent); }
                     HorizontalLayout {
                         padding-left: 14px; padding-right: 14px; spacing: 12px;
@@ -1603,16 +1650,22 @@ export component MainWindow inherits Window {
                     }
                     Rectangle {
                         height: max(48px, srow.preferred-height);
-                        sta := TouchArea { mouse-cursor: pointer; clicked => { Shell.pick-source(s.idx); root.close-panels(); } }
+                        sta := TouchArea { mouse-cursor: s.dim ? default : pointer; clicked => { Shell.pick-source(s.idx); if !s.dim { root.close-panels(); } } }
+                        FocusTarget { x: 4px; width: parent.width - 88px; radius: Ts.r-md; gap: -2px; hit => { Shell.pick-source(s.idx); if !s.dim { root.close-panels(); } } }
                         RowHover { fill: sta.has-hover ? Theme.hover : (s.current ? #ffffff0d : transparent); }
                         srow := HorizontalLayout {
+                            opacity: s.dim ? 0.5 : 1.0;
                             padding-left: s.hidden ? 28px : 16px; padding-right: 14px; padding-top: 6px; padding-bottom: 6px; spacing: 10px;
                             VerticalLayout {
                                 alignment: center; spacing: 2px; horizontal-stretch: 1;
                                 Text { text: s.name; color: s.current ? Theme.accent : (s.warn ? #f2efea99 : #f2efeae6); font-size: 12.5px; font-weight: 600; overflow: elide; }
                                 if s.detail != "": Text { text: s.detail; color: #f2efea73; font-size: 11px; overflow: elide; }
-                                if s.seek != "" || s.last: HorizontalLayout {
+                                if s.badge != "" || s.seek != "" || s.last || s.cached || s.range != "" || s.size != "": HorizontalLayout {
                                     alignment: start; spacing: Ts.space-1;
+                                    if s.badge != "": SourceBadge { label: s.badge; strong: true; }
+                                    if s.cached: SourceBadge { label: "Önbellekte"; }
+                                    if s.range != "": SourceBadge { label: s.range; }
+                                    if s.size != "": SourceBadge { label: s.size; }
                                     if s.seek != "": SourceBadge { label: s.seek; }
                                     if s.last: SourceBadge { label: "Son kullanılan"; }
                                 }
@@ -1629,6 +1682,7 @@ export component MainWindow inherits Window {
                                 lta := TouchArea {
                                     width: 58px; height: 24px; mouse-cursor: pointer;
                                     clicked => { Shell.label-source(s.idx); }
+                                    FocusTarget { gap: 0px; hit => { Shell.label-source(s.idx); } }
                                     Rectangle {
                                         border-radius: 12px;
                                         background: lta.has-hover ? #ffffff26 : #ffffff12;
@@ -1643,16 +1697,18 @@ export component MainWindow inherits Window {
                 if Shell.sources-folded > 0: Rectangle {
                     height: 36px;
                     fta := TouchArea { mouse-cursor: pointer; clicked => { Shell.sources-all = !Shell.sources-all; } }
+                    FocusTarget { radius: Ts.r-md; gap: -4px; hit => { Shell.sources-all = !Shell.sources-all; } }
                     RowHover { fill: fta.has-hover ? Theme.hover : transparent; }
                     Text {
                         x: 16px;
-                        text: Shell.sources-all ? "Aynı dosyanın diğer sunucularını gizle" : "Tüm kaynaklar (+\{Shell.sources-folded} sunucu)";
+                        text: Shell.sources-all ? "Daha az göster" : "Tüm kaynaklar (+\{Shell.sources-folded})";
                         color: #f2efeab0; font-size: 11.5px; font-weight: 600; vertical-alignment: center;
                     }
                 }
                 TouchArea {
                     height: 36px; mouse-cursor: pointer;
                     clicked => { root.source-details = !root.source-details; }
+                    FocusTarget { radius: Ts.r-md; gap: -4px; hit => { root.source-details = !root.source-details; } }
                     Text {
                         x: Ts.space-4; vertical-alignment: center; color: #f2efeac0; font-size: Ts.type-secondary;
                         text: root.source-details ? "Teknik ayrıntıları gizle" : "Teknik ayrıntılar";
@@ -1694,11 +1750,13 @@ export component MainWindow inherits Window {
             if Shell.sk-count: TouchArea {
                 width: 104px; height: 38px; mouse-cursor: pointer;
                 clicked => { Shell.sk-watch(); }
+                FocusTarget { hit => { Shell.sk-watch(); } }
                 Rectangle { border-radius: 19px; background: parent.has-hover ? #ffffff26 : #ffffff12; Text { text: Shell.sk-watch-label; color: #f2efead0; font-size: 12.5px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } }
             }
             sktap := TouchArea {
                 width: 168px; height: 38px; mouse-cursor: pointer;
                 clicked => { Shell.sk-skip(); }
+                FocusTarget { hit => { Shell.sk-skip(); } }
                 Rectangle {
                     border-radius: 19px;
                     clip: true;
@@ -1793,6 +1851,7 @@ export component MainWindow inherits Window {
                 TouchArea {
                     width: 112px; height: 34px; mouse-cursor: pointer;
                     clicked => { Shell.autonext-show = false; Shell.next-dismiss(); }
+                    FocusTarget { hit => { Shell.autonext-show = false; Shell.next-dismiss(); } }
                     Rectangle { border-radius: 17px; background: parent.has-hover ? #ffffff26 : #ffffff14; Text { text: Shell.autonext-sk ? "Jeneriği İzle" : "İptal"; color: root.p-fg; font-size: 12.5px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } }
                 }
                 nxtap := TouchArea {
@@ -1801,6 +1860,7 @@ export component MainWindow inherits Window {
                         Shell.autonext-show = false;
                         if (Shell.autonext-sk) { Shell.sk-next(); } else { Shell.next-episode(); }
                     }
+                    FocusTarget { hit => { nxtap.clicked(); } }
                     Rectangle {
                         border-radius: 17px;
                         clip: true;
@@ -1853,6 +1913,31 @@ export component MainWindow inherits Window {
             }
             cancel => { root.cp-show = false; }
         }
+    }
+
+    // --- Birlikte İzle: one window for the shell and the player ---
+    party-motion := Presence { active: Shell.party-show; }
+    property <bool> party-open: Shell.party-show;
+    changed party-open => { if (!root.party-open) { root.take-keys(); } }
+    if party-motion.mounted: Rectangle {
+        background: Ts.scrim.with-alpha(0.4 * party-motion.progress);
+        TouchArea { clicked => { Shell.party-show = false; } }
+        party-fs := FocusScope {
+            focus-on-tab-navigation: false;
+            key-pressed(e) => {
+                if (e.text == Key.Escape) { Shell.party-show = false; return accept; }
+                return reject;
+            }
+            PartyDialog {
+                width: min(460px, root.width - 2 * Ts.space-6);
+                height: self.preferred-height;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                opacity: party-motion.progress; transform-scale: party-motion.scale;
+                close => { Shell.party-show = false; }
+            }
+        }
+        init => { party-fs.focus(); }
     }
 
     // Fade over both the shell and native video without sampling video frames.

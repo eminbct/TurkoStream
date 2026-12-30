@@ -14,7 +14,7 @@
 //! - Boundaries: `cuts` finds hard shot cuts in a short dense window, only
 //!   around a candidate end (`refine`), never over the whole episode.
 //!
-//! Measured on a synthetic clip: decoding
+//! Measured on a synthetic clip (`docs/OPERATION_10_4.md` E2.1): decoding
 //! dominates, ~0.06 CPU-s per media second for 1080p H.264 and ~0.22 for
 //! 4K HEVC 10-bit; the sample rate itself is almost free.
 
@@ -259,6 +259,8 @@ pub enum Input<'a> {
 /// seconds, or every decoded frame when `step` is `None` (short boundary
 /// windows only). Times are stream seconds.
 pub async fn sample(input: Input<'_>, start: f64, len: f64, step: Option<f64>) -> Result<Vec<(f64, u64, u8)>, String> {
+    let (Input::Concat(from) | Input::Local(from)) = &input;
+    super::fingerprint::not_web(from)?;
     let ff = find_ffmpeg_cached().ok_or("ffmpeg yok")?;
     let sel = step.map(|s| format!("select='isnan(prev_selected_t)+gte(t-prev_selected_t,{:.3})',", s * 0.98)).unwrap_or_default();
     let vf = format!("{sel}scale={GW}:{GH}:flags=area,format=gray,showinfo");

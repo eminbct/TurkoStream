@@ -41,7 +41,8 @@ pub struct Snapshot {
 }
 
 pub fn path() -> std::path::PathBuf {
-    crate::brand::data_dir().join("home_rows.json")
+    // A child's home page never starts from the rows of the other one.
+    crate::brand::data_dir().join(if crate::services::metadata::kids::on() { "home_rows-kids.json" } else { "home_rows.json" })
 }
 
 pub fn now_secs() -> u64 {

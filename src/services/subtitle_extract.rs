@@ -292,13 +292,12 @@ async fn run_ffmpeg_inner(
     if args.iter().any(|v| v == "-copyts") {
         c.args(["-probesize", "10485760", "-analyzeduration", "2000000"]);
     } else { c.args(PROBE_FLAGS); }
-    if let Some(ctx) = http {
-        if ctx.is_http() {
-            c.args(http_input_args(ctx));
-        }
+    let input = crate::services::fusion::for_child(&HttpCtx { url: source.to_owned(), headers: http.map(|h| h.headers.clone()).unwrap_or_default() });
+    if http.is_some() {
+        c.args(http_input_args(&input));
     }
     let mut child = c
-        .args(args)
+        .args(args.iter().map(|a| if a == source { &input.url } else { a }))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

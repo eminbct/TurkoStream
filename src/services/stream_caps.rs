@@ -325,6 +325,9 @@ pub enum LinkError {
     Empty(String),
     /// The connection closed before the bytes it announced.
     EarlyEof(String),
+    /// The file's download allowance is used up (the server says so itself):
+    /// final until it resets, on this or any other player.
+    Quota(String),
 }
 
 impl std::fmt::Display for LinkError {
@@ -338,6 +341,7 @@ impl std::fmt::Display for LinkError {
             Self::BadRange(host) => write!(f, "hatalı Content-Range ({host})"),
             Self::Empty(host) => write!(f, "boş yanıt ({host})"),
             Self::EarlyEof(host) => write!(f, "yanıt erken kesildi ({host})"),
+            Self::Quota(host) => write!(f, "indirme kotası dolmuş ({host})"),
         }
     }
 }
@@ -534,21 +538,103 @@ fn playlist_seek(head: &[u8], complete: bool) -> Option<bool> {
     else { None }
 }
 
-/// A distant read must agree with the first range. The caller limits total time.
-pub(crate) async fn probe_seek(url: &str, headers: &[String], referer: Option<&str>) -> Result<Option<bool>, LinkError> {
-    let a = range_get(url, headers, referer, "bytes=0-8191", 8192, None).await?;
+/// A refusal whose body says why, and that no other request will change: the
+/// file's download allowance is used up, or the file is gone.
+fn final_refusal(a: &Answer) -> Option<LinkError> {
+    if a.status != 403 { return None; }
+    let body = String::from_utf8_lossy(&a.head).to_ascii_lowercase();
+    if body.contains("quotaexceeded") {
+        Some(LinkError::Quota(a.host.clone()))
+    } else if body.contains("\"notfound\"") {
+        Some(LinkError::Http(404, a.host.clone()))
+    } else {
+        None
+    }
+}
+
+/// Whether `url` itself is known to be served in bounded requests only.
+pub(crate) fn bounded_only(url: &str) -> bool {
+    with_transport(|m| m.get(normalize_url(url).as_ref()).copied().flatten().is_some())
+}
+
+/// Asks for the file the way mpv will (`bytes=0-`, of which only the first
+/// bytes are read), then for a distant part, which must agree with the first.
+/// A server that refuses the open-ended request but serves bounded ones is
+/// remembered (`note_transport`), so mpv opens it right the first time
+/// instead of failing there. The caller limits total time. `doubt` is set at
+/// the first refusal, while the other ways are still being asked.
+pub(crate) async fn probe_seek(url: &str, headers: &[String], referer: Option<&str>, doubt: &std::sync::atomic::AtomicBool) -> Result<Option<bool>, LinkError> {
+    let mut a = range_get(url, headers, referer, "bytes=0-", 8192, None).await?;
+    let mut limit = None;
+    if let Some(e) = final_refusal(&a) {
+        // Nothing left to learn about it: a failed open is not probed again.
+        note_transport(url, Transport::Refused);
+        return Err(e);
+    }
+    if matches!(a.status, 400 | 403 | 416) {
+        doubt.store(true, std::sync::atomic::Ordering::Release);
+        for n in [REQUEST_SIZE, REQUEST_SIZE_FALLBACK] {
+            let b = range_get(url, headers, referer, &format!("bytes=0-{}", n - 1), 8192, None).await?;
+            if b.status == 206 {
+                (a, limit) = (b, Some(n));
+                break;
+            }
+        }
+    }
     let cr = a.crange.as_deref();
     match classify(a.status, &a.ctype, cr, &a.path, &a.head, a.complete, &a.host) {
         Ok(Served::Playlist) => Ok(playlist_seek(&a.head, a.complete)),
         Ok(Served::Whole) | Err(LinkError::BadRange(_)) => Ok(Some(false)),
         Err(e) => Err(e),
         Ok(Served::Ranges) => {
-            let Some(total) = bounded_answer(a.status, cr, a.head.len(), 0, 8191, None) else { return Ok(None) };
+            let Some((0, last, Some(total))) = cr.and_then(content_range) else { return Ok(None) };
+            if a.status != 206 || last + 1 != limit.unwrap_or(total).min(total) || (a.head.len() as u64) < total.min(8192) { return Ok(None) }
             let Some(mid) = mid_offset(total).filter(|&m| m >= 8192) else { return Ok(None) };
             let end = mid + PROBE_BYTES - 1;
             let b = range_get(url, headers, referer, &format!("bytes={mid}-{end}"), PROBE_BYTES as usize, None).await?;
-            Ok(Some(!looks_like_page(&b.head) && bounded_answer(b.status, b.crange.as_deref(), b.head.len(), mid, end, Some(total)).is_some()))
+            let far = !looks_like_page(&b.head) && bounded_answer(b.status, b.crange.as_deref(), b.head.len(), mid, end, Some(total)).is_some();
+            if let (true, Some(max_request)) = (far, limit) {
+                note_transport(url, Transport::Bounded { size: total, max_request });
+                tracing::info!(host = %host_of(url), max_request, "transport: the host needs bounded requests, known before opening");
+            }
+            if far && limit.is_none() {
+                crate::services::fusion::loopback::boost::note_ranged(url, total);
+            }
+            Ok(Some(far))
         }
+    }
+}
+
+/// Bytes per second `url` really gives over its first 4 MiB. `None` = it does
+/// not serve them.
+pub(crate) async fn measured_rate(url: &str, headers: &[String], referer: Option<&str>) -> Option<f64> {
+    let t = std::time::Instant::now();
+    let a = range_get(url, headers, referer, &format!("bytes=0-{}", REQUEST_SIZE_FALLBACK - 1), REQUEST_SIZE_FALLBACK as usize, None).await.ok()?;
+    (a.status == 206 && !looks_like_page(&a.head) && !a.head.is_empty()).then(|| a.head.len() as f64 / t.elapsed().as_secs_f64().max(0.001))
+}
+
+/// The status (or failure) of one range request and, for a refusal, the
+/// reason word its body names. For the live matrix.
+#[cfg(test)]
+pub async fn status_of(url: &str, headers: &[String], referer: Option<&str>, range: &str) -> (String, String) {
+    let client = crate::util::http::client();
+    let mut req = client.get(normalize_url(url).as_ref()).header("Range", range).timeout(std::time::Duration::from_secs(8));
+    for h in headers {
+        if let Some((k, v)) = h.split_once(':') { req = req.header(k.trim(), v.trim()); }
+    }
+    if let Some(r) = referer { req = req.header("Referer", r); }
+    match req.send().await {
+        Ok(r) if r.status().is_success() => (r.status().as_u16().to_string(), String::new()),
+        Ok(r) => {
+            let st = r.status().as_u16().to_string();
+            let body = r.text().await.unwrap_or_default();
+            let low = body.to_ascii_lowercase();
+            let hit: Vec<&str> = ["downloadquotaexceeded", "userratelimitexceeded", "ratelimitexceeded", "dailylimitexceeded", "quota", "insufficient", "sharingratelimit", "cloudflare", "captcha", "1015", "expired", "country", "forbidden"]
+                .into_iter().filter(|w| low.contains(w)).collect();
+            let reason = body.split("\"reason\"").nth(1).and_then(|r| r.split('"').nth(1)).filter(|r| r.len() < 40 && r.chars().all(char::is_alphanumeric)).unwrap_or("");
+            (st, format!("len={} {hit:?} {reason}", body.len()))
+        }
+        Err(e) => (if e.is_timeout() { "timeout" } else { "net" }.into(), String::new()),
     }
 }
 
@@ -624,7 +710,7 @@ async fn range_get(url: &str, headers: &[String], referer: Option<&str>, range: 
     let path = resp.url().path().to_owned();
     let mut head = Vec::new();
     let mut complete = false;
-    if (200..300).contains(&status) && body_max > 0 {
+    if ((200..300).contains(&status) || status == 403) && body_max > 0 {
         // At most `body_max`: a server that ignores the range would
         // otherwise send the whole file.
         loop {
@@ -700,8 +786,7 @@ pub fn mid_offset(size: u64) -> Option<u64> {
 /// it): whether the server refuses open-ended requests yet serves bounded
 /// ranges anywhere in the file. When mpv already failed with `Fault::Http(403)`,
 /// the open-ended `bytes=0-` step is skipped and bounded ranges are probed
-/// directly (`bytes=0-15` + middle). If the file exceeds `REQUEST_SIZE_FALLBACK`,
-/// an 8 MiB header-only range check decides between `REQUEST_SIZE` (8 MiB) and
+/// directly (`bytes=0-15` + middle). A header-only range check decides between `REQUEST_SIZE` (8 MiB) and
 /// `REQUEST_SIZE_FALLBACK` (4 MiB). A refusal of a bounded range is final
 /// (`Refused`): it is never asked again, on this or another connection.
 pub async fn probe_transport(url: &str, headers: &[String], referer: Option<&str>, fault: Option<Fault>) -> Transport {
@@ -728,16 +813,15 @@ pub async fn probe_transport(url: &str, headers: &[String], referer: Option<&str
     if !mid_ok {
         return Transport::Refused;
     }
-    let max_request = if size > REQUEST_SIZE_FALLBACK {
-        let probe_end = (REQUEST_SIZE - 1).min(size - 1);
-        match range_get(url, headers, referer, &format!("bytes=0-{probe_end}"), 0, t).await {
-            Ok(a) if a.status == 206 => REQUEST_SIZE,
-            _ => REQUEST_SIZE_FALLBACK,
+    // A file over its quota still gives a few bytes: the size playback will ask
+    // for must be served as well.
+    for max_request in [REQUEST_SIZE, REQUEST_SIZE_FALLBACK] {
+        let last = max_request.min(size) - 1;
+        if range_get(url, headers, referer, &format!("bytes=0-{last}"), 0, t).await.is_ok_and(|a| a.status == 206) {
+            return Transport::Bounded { size, max_request };
         }
-    } else {
-        REQUEST_SIZE
-    };
-    Transport::Bounded { size, max_request }
+    }
+    Transport::Refused
 }
 
 /// Links probed after a failure, by url (this process only, never stored):
@@ -874,26 +958,7 @@ pub fn file_options(url: &str) -> Option<String> {
     max_req.map(|n| format!("curl-max-request-size={n}"))
 }
 
-/// Whether a url carries something that must not be stored: credentials in
-/// the authority, or a query parameter that is a token, signature, key or
-/// session (`?token=…`, `X-Amz-Signature`, `hdnts`, …). Local paths are never
-/// sensitive here.
-pub fn is_sensitive_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("http://").or_else(|| lower.strip_prefix("https://")) else { return false };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
-        return true;
-    }
-    let Some(query) = rest.split_once('?').map(|(_, q)| q.split('#').next().unwrap_or("")) else { return false };
-    query.split('&').filter_map(|kv| kv.split('=').next()).any(|k| {
-        let k = k.trim();
-        ["token", "sig", "auth", "key", "secret", "session", "password", "passwd", "cookie", "jwt", "credential", "policy", "hdnts", "hmac", "hash", "expires"]
-            .iter()
-            .any(|w| k.contains(w))
-            || matches!(k, "st" | "e" | "s" | "h" | "p" | "pass" | "sid" | "code")
-    })
-}
+pub use turkostream_sources::is_sensitive_url;
 
 /// What files on each stream host were seen to do, as a ranking hint for links
 /// not opened yet. Never the verdict: the open file's ability always comes
@@ -1190,18 +1255,14 @@ mod tests {
                         }
                         let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
                         let mode = path.trim_start_matches('/').split('/').next().unwrap_or("").to_owned();
-                        let n = {
-                            let mut g = hits.lock().unwrap();
-                            let e = g.entry(path.clone()).or_default();
-                            *e += 1;
-                            *e
-                        };
+                        *hits.lock().unwrap().entry(path.clone()).or_default() += 1;
                         let size = file.as_ref().map_or(100_000, |f| std::fs::metadata(f).unwrap().len());
                         let span = range.as_deref().and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')).and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok())));
                         let refuse = match (mode.as_str(), span) {
                             ("open", Some(_)) => false,
                             ("bounded" | "liar" | "resize", Some((_, Some(_)))) => false,
-                            ("quota", Some((_, Some(_)))) => n > 2,
+                            // A few bytes anywhere, never what a player asks for.
+                            ("quota", Some((a, Some(b)))) => b - a >= PROBE_BYTES,
                             _ => true,
                         };
                         if refuse {
@@ -1270,13 +1331,46 @@ mod tests {
         assert_eq!(probe("/open/a.mkv"), Transport::Open);
         assert_eq!(probe("/bounded/a.mkv"), Transport::Bounded { size: 100_000, max_request: REQUEST_SIZE });
         assert_eq!(probe("/denied/a.mkv"), Transport::Refused, "a refused bounded range is final");
-        assert_eq!(probe("/quota/a.mkv"), Transport::Refused, "one 206 is not enough: the middle must be served too");
+        assert_eq!(probe("/quota/a.mkv"), Transport::Refused, "a few bytes are not enough: a playback-sized range must be served too");
         assert_eq!(probe("/liar/a.mkv"), Transport::Refused, "the middle must be the span asked");
         assert_eq!(probe("/resize/a.mkv"), Transport::Refused, "one total size");
         let h = hits.lock().unwrap().clone();
         assert_eq!(h["/open/a.mkv"], 1, "a server that serves open-ended requests costs one request");
         assert_eq!(h["/denied/a.mkv"], 2, "no retry after a refusal");
-        assert!(h.values().all(|n| *n <= 3), "at most three requests: {h:?}");
+        assert!(h.values().all(|n| *n <= 5), "at most five requests: {h:?}");
+    }
+
+    #[test]
+    fn the_race_learns_a_bounded_host_before_mpv_opens_it() {
+        let (base, hits) = range_server(None);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let ask = |p: &str| rt.block_on(probe_seek(&format!("{base}{p}"), &[], None, &Default::default()));
+        assert_eq!(ask("/open/race.mkv").unwrap(), Some(true));
+        assert_eq!(hits.lock().unwrap()["/open/race.mkv"], 2, "a normal server costs what it did");
+        assert_eq!(file_options(&format!("{base}/open/race.mkv")), None);
+        assert!(ask("/denied/race.mkv").is_err(), "refused every way");
+        assert_eq!(file_options(&format!("{base}/denied/race.mkv")), None);
+        assert_eq!(ask("/bounded/race.mkv").unwrap(), Some(true));
+        assert_eq!(file_options(&format!("{base}/bounded/race.mkv")), Some(format!("curl-max-request-size={REQUEST_SIZE}")));
+    }
+
+    #[test]
+    fn a_used_up_allowance_is_named_and_not_asked_again() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/spent.mkv", l.local_addr().unwrap());
+        let gone = url.replace("spent", "gone");
+        std::thread::spawn(move || for mut c in l.incoming().flatten() {
+            let mut b = [0; 4096];
+            let n = c.read(&mut b).unwrap_or(0);
+            let reason = if b[..n].starts_with(b"GET /gone") { "notFound" } else { "downloadQuotaExceeded" };
+            let body = format!(r#"{{"error":{{"errors":[{{"reason":"{reason}"}}],"code":403}}}}"#);
+            let _ = write!(c, "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(matches!(rt.block_on(probe_seek(&url, &[], None, &Default::default())), Err(LinkError::Quota(_))));
+        assert!(matches!(rt.block_on(probe_seek(&gone, &[], None, &Default::default())), Err(LinkError::Http(404, _))), "a deleted file behind a 403");
+        assert!(transport_probed(&url) && !bounded_only(&url) && file_options(&url).is_none());
     }
 
     #[test]
@@ -1285,7 +1379,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let tr = rt.block_on(probe_transport(&format!("{base}/bounded/fast403.mkv"), &[], None, Some(Fault::Http(403))));
         assert_eq!(tr, Transport::Bounded { size: 100_000, max_request: REQUEST_SIZE });
-        assert_eq!(hits.lock().unwrap()["/bounded/fast403.mkv"], 2, "open-ended bytes=0- step is skipped after Http(403)");
+        assert_eq!(hits.lock().unwrap()["/bounded/fast403.mkv"], 3, "open-ended bytes=0- step is skipped after Http(403)");
 
         // Large file (> 4 MiB) where 8 MiB range is rejected -> falls back to 4 MiB;
         // and where 8 MiB range is accepted -> keeps 8 MiB.
@@ -1324,7 +1418,7 @@ mod tests {
                             continue;
                         };
                         let len = b - a + 1;
-                        if path.starts_with("/cap4m") && len > REQUEST_SIZE_FALLBACK {
+                        if path.starts_with("/cap4m") && len > REQUEST_SIZE_FALLBACK || path.starts_with("/quota") && len > 1024 {
                             let _ = w.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
                             continue;
                         }
@@ -1348,6 +1442,7 @@ mod tests {
             rt.block_on(probe_transport(&format!("{base_lg}/cap8m/v.mkv"), &[], None, Some(Fault::Http(403)))),
             Transport::Bounded { size: 16 * 1024 * 1024, max_request: REQUEST_SIZE }
         );
+        assert_eq!(rt.block_on(probe_transport(&format!("{base_lg}/quota/v.mkv"), &[], None, Some(Fault::Http(403)))), Transport::Refused);
         let seen = reqs.lock().unwrap();
         assert!(!seen.iter().any(|r| r.ends_with("bytes=0-")), "403 shortcut never sent open-ended bytes=0-: {seen:?}");
     }

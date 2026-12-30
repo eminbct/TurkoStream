@@ -20,6 +20,44 @@ use crate::{ChapterRow, MainWindow, Shell};
 /// 2 buffer only. Set on every file load.
 static SEEK_CAP: AtomicU8 = AtomicU8::new(0);
 
+/// What is read ahead at most, restored before every load. With it a stream up
+/// to 27 Mbit/s holds the whole [`READAHEAD_S`].
+pub(crate) const FORWARD_BUFFER: u64 = 384 << 20;
+const FORWARD_BUFFER_MAX: u64 = 1 << 30;
+/// mpv `demuxer-readahead-secs`.
+pub(crate) const READAHEAD_S: &str = "120";
+
+/// Bytes to read ahead of a network file that plays `rate` bytes per second:
+/// the same time as of a lighter one, as far as memory goes round (at most a
+/// sixteenth of it, and a quarter of what is free). `ram`: total, free.
+fn forward_buffer(rate: f64, ram: (u64, u64)) -> u64 {
+    let want = (rate * READAHEAD_S.parse().unwrap_or(120.0)) as u64;
+    want.min(FORWARD_BUFFER_MAX).min(ram.0 / 16).min(ram.1 / 4).max(FORWARD_BUFFER)
+}
+
+/// Total and free memory; nothing known: none.
+fn memory() -> (u64, u64) {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: `m` is a valid MEMORYSTATUSEX with its length set.
+    if unsafe { GlobalMemoryStatusEx(&raw mut m) }.is_err() { return (0, 0) }
+    (m.ullTotalPhys, m.ullAvailPhys)
+}
+
+/// The file's own rate decides how much is read ahead and how fast its
+/// connection has to be.
+fn fit_to_rate(mpv: &MpvPlayer, path: &str, dur: f64) {
+    let size = mpv.get::<i64>("file-size").unwrap_or(0);
+    if size <= 0 || !dur.is_finite() || dur < 60.0 { return }
+    let rate = size as f64 / dur;
+    crate::services::fusion::loopback::boost::plays_at(path, rate);
+    let bytes = forward_buffer(rate, memory());
+    if bytes > FORWARD_BUFFER {
+        tracing::info!(mbit = (rate * 8e-6) as u64, buffer_mb = bytes >> 20, "stream: more read ahead of a heavy file");
+        let _ = mpv.set::<&str>("demuxer-max-bytes", &bytes.to_string());
+    }
+}
+
 /// mpv's own default back buffer, restored before every load.
 pub(crate) const BACK_BUFFER_DEFAULT: &str = "50MiB";
 /// Back buffer for a stream the server serves only from the start: what has
@@ -619,6 +657,7 @@ pub(crate) fn on_file_loaded(ui: &MainWindow, mpv: &MpvPlayer) {
         let host = stream_caps::host_of(&path);
         stream_caps::remember(&host, cap != Seek::CacheOnly);
         tracing::info!(%host, ?cap, "stream seek ability");
+        fit_to_rate(mpv, &path, dur);
     }
     if cap == Seek::CacheOnly {
         let _ = mpv.set::<&str>("demuxer-max-back-bytes", BACK_BUFFER_CACHE_ONLY);
@@ -674,8 +713,8 @@ pub(crate) fn seek_to(ui: &MainWindow, mpv: &MpvPlayer, target: f64, exact: bool
     // The user chose where to be: a resume not reached no longer holds.
     *resume_slot() = None;
     play_state().note_seek(crate::mpv::events::current_entry(), f64::from(ui.get_current_time()), t, Instant::now());
-    // Open-SVPFlow: keyframe seek only; an exact GOP scan on release would cut the audio.
-    let exact = exact && !crate::bridge::motion::is_open_svpflow();
+    // RIFE: keyframe seek only; an exact GOP scan on release would cut the audio.
+    let exact = exact && !crate::bridge::motion::rife_active();
     crate::bridge::motion::note_seek();
     PlaybackService::seek_absolute(mpv, t, exact).log_err("seek");
 }
@@ -741,7 +780,7 @@ fn accumulate_seek(previous: Option<(i64, f64)>, entry: i64, delta: f64) -> (i64
 /// Repeated keys flush only once per short interval. A held key still moves
 /// through the film, and opposite steps in one interval cancel each other.
 pub(crate) fn seek_by(ui: &MainWindow, mpv: &Arc<MpvPlayer>, delta: f64) {
-    if !crate::bridge::motion::is_open_svpflow() {
+    if !crate::bridge::motion::rife_active() {
         MOTION_SEEK.set(None);
         return issue_relative(ui, mpv, delta);
     }
@@ -759,6 +798,7 @@ pub(crate) fn seek_by(ui: &MainWindow, mpv: &Arc<MpvPlayer>, delta: f64) {
 }
 
 fn issue_relative(ui: &MainWindow, mpv: &MpvPlayer, delta: f64) {
+    if crate::bridge::party::seek_by(ui, delta) { return; }
     if seek_cap() == Seek::CacheOnly {
         let pos = mpv.get::<f64>("time-pos").unwrap_or(0.0);
         seek_to(ui, mpv, (pos + delta).max(0.0), false);
@@ -806,14 +846,20 @@ pub(crate) fn toggle_mute(ui: &MainWindow, mpv_state: &Arc<MpvState>) {
     ui.invoke_flash_volume_osd();
 }
 
+/// The user's choice of speed.
 pub(crate) fn set_speed(ui: &MainWindow, mpv_state: &Arc<MpvState>, speed: f32) {
     let s = (speed * 100.0).round() / 100.0;
+    if !crate::bridge::party::speed(ui, s) { apply_speed(ui, mpv_state, s); }
+}
+
+pub(crate) fn apply_speed(ui: &MainWindow, mpv_state: &Arc<MpvState>, s: f32) {
     ui.set_speed(s);
     if let Ok(mpv) = mpv_state.get() {
         PlaybackService::set_speed(mpv, f64::from(s)).log_err("set speed");
         crate::mpv::motion_trace::change("speed");
         crate::mpv::io::exec(mpv_state, crate::bridge::video::sync_interpolation);
     }
+    crate::bridge::now_playing::changed(ui);
 }
 
 /// Where this grab is going, with the folder made and ready for it.
@@ -899,10 +945,15 @@ fn fmt_clock(secs: i32) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
+/// The user pauses or goes on, for the lobby too when there is one.
+pub(crate) fn toggle_pause(ui: &MainWindow, mpv: &MpvPlayer) {
+    if !crate::bridge::party::pause(ui, None) { PlaybackService::toggle_pause(mpv).log_err("toggle pause"); }
+}
+
 pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>) {
     ui.on_toggle_pause({
-        let mpv = mpv_state.clone();
-        move || { if let Ok(m) = mpv.get() { PlaybackService::toggle_pause(m).log_err("toggle pause"); } }
+        let (ui_w, mpv) = (ui.as_weak(), mpv_state.clone());
+        move || { if let (Some(ui), Ok(m)) = (ui_w.upgrade(), mpv.get()) { toggle_pause(&ui, m); } }
     });
     ui.on_prev_file({
         let mpv = mpv_state.clone();
@@ -916,10 +967,12 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
         let (ui_w, mpv) = (ui.as_weak(), mpv_state.clone());
         move |frac, exact| {
             // Slint already updates the cursor and preview on each move.
-            // Flush the VapourSynth pipeline just once, on pointer release.
-            if !exact && crate::bridge::motion::is_open_svpflow() { return; }
+            // Flush RIFE just once, on pointer release.
+            if !exact && crate::bridge::motion::rife_active() { return; }
             let Some(ui) = ui_w.upgrade() else { return };
             let t = f64::from(frac) * f64::from(ui.get_duration());
+            // The others follow where the drag ends, not all the way.
+            if !exact && crate::bridge::party::in_step() || exact && crate::bridge::party::seek(&ui, t) { return; }
             if let Ok(m) = mpv.get() { seek_to(&ui, m, t, exact); }
         }
     });
@@ -943,6 +996,7 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
         let (ui_w, mpv) = (ui.as_weak(), mpv_state.clone());
         move || {
             let Some(ui) = ui_w.upgrade() else { return };
+            if crate::bridge::party::alone_only(&ui) { return; }
             PlaybackService::set_ab_loop_a(Some(f64::from(ui.get_current_time())));
             if let Ok(m) = mpv.get() { m.wakeup(); }
             push_ab(&ui);
@@ -952,6 +1006,7 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
         let (ui_w, mpv) = (ui.as_weak(), mpv_state.clone());
         move || {
             let Some(ui) = ui_w.upgrade() else { return };
+            if crate::bridge::party::alone_only(&ui) { return; }
             PlaybackService::set_ab_loop_b(Some(f64::from(ui.get_current_time())));
             if let Ok(m) = mpv.get() { m.wakeup(); }
             push_ab(&ui);
@@ -973,7 +1028,7 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
                 PlaybackService::clear_ab_loop();
                 ui.set_ab_enabled(false);
                 push_ab(&ui);
-            } else {
+            } else if !crate::bridge::party::alone_only(&ui) {
                 ui.set_ab_enabled(true);
             }
         }
@@ -983,10 +1038,13 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
         move || { if let Some(ui) = ui_w.upgrade() { screenshot_to_toast(&ui, &mpv); } }
     });
     ui.on_seek_chapter({
-        let mpv = mpv_state.clone();
+        let (ui_w, mpv) = (ui.as_weak(), mpv_state.clone());
         move |idx| {
             play_state().faulty_eof = None;
-            if let Ok(m) = mpv.get() { PlaybackService::seek_chapter(m, i64::from(idx)).log_err("seek chapter"); }
+            let (Some(ui), Ok(m)) = (ui_w.upgrade(), mpv.get()) else { return };
+            if crate::bridge::party::in_step() {
+                if let Ok(t) = m.get::<f64>(&format!("chapter-list/{idx}/time")) { crate::bridge::party::seek(&ui, t); }
+            } else { PlaybackService::seek_chapter(m, i64::from(idx)).log_err("seek chapter"); }
         }
     });
 
@@ -1007,7 +1065,9 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
                 if r <= 0 {
                     timer2.stop();
                     left2.set(0);
-                    if let Ok(m) = mpv.get() { PlaybackService::pause(m).log_err("sleep-timer pause"); }
+                    if let (Some(ui), Ok(m)) = (ui_w.upgrade(), mpv.get()) {
+                        if !crate::bridge::party::sleep(&ui) { PlaybackService::pause(m).log_err("sleep-timer pause"); }
+                    }
                     if let Some(ui) = ui_w.upgrade() { ui.set_sleep_min(0); ui.set_sleep_remaining(String::new().into()); }
                 } else {
                     left2.set(r);
@@ -1024,6 +1084,90 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
             if let Some(ui) = ui_w.upgrade() { ui.set_sleep_min(0); ui.set_sleep_remaining(String::new().into()); }
         }
     });
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::*;
+    use std::io::{Read, Seek as _, SeekFrom, Write};
+
+    #[test]
+    fn a_heavy_file_is_read_further_ahead_as_memory_allows() {
+        const GIB: u64 = 1 << 30;
+        let mbit = |m: f64| m * 1e6 / 8.0;
+        let roomy = (32 * GIB, 16 * GIB);
+        assert_eq!(forward_buffer(mbit(8.0), roomy), FORWARD_BUFFER);
+        assert_eq!(forward_buffer(mbit(26.0), roomy), FORWARD_BUFFER);
+        assert_eq!(forward_buffer(mbit(44.0), roomy), 660_000_000);
+        assert_eq!(forward_buffer(mbit(88.0), roomy), GIB);
+        assert_eq!(forward_buffer(mbit(88.0), (8 * GIB, 6 * GIB)), GIB / 2);
+        assert_eq!(forward_buffer(mbit(88.0), (32 * GIB, GIB)), FORWARD_BUFFER, "little is free");
+        assert_eq!(forward_buffer(mbit(88.0), (0, 0)), FORWARD_BUFFER);
+        let (total, free) = memory();
+        assert!(total > GIB && free > 0 && free < total);
+    }
+
+    /// Serves `file` with ranges until `cut`, then nothing more comes.
+    fn serve(file: std::path::PathBuf, cut: Arc<std::sync::atomic::AtomicBool>) -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || for c in l.incoming() {
+            let (Ok(mut c), file, cut) = (c, file.clone(), cut.clone()) else { continue };
+            std::thread::spawn(move || {
+                let (mut head, mut b) = (Vec::new(), vec![0u8; 256 << 10]);
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut b) { Ok(n) if n > 0 => head.extend_from_slice(&b[..n]), _ => return }
+                }
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let from: u64 = head.split("range: bytes=").nth(1).and_then(|r| r.split('-').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
+                let mut f = std::fs::File::open(file).unwrap();
+                let size = f.metadata().unwrap().len();
+                f.seek(SeekFrom::Start(from)).unwrap();
+                let wait = || while cut.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(20)); };
+                wait();
+                let _ = write!(c, "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{size}\r\nConnection: close\r\n\r\n", size - from, size - 1);
+                while let Ok(n @ 1..) = f.read(&mut b) {
+                    wait();
+                    if c.write_all(&b[..n]).is_err() { return }
+                }
+            });
+        });
+        port
+    }
+
+    /// How much of a heavy film a broken line leaves to play, before and after.
+    #[test]
+    #[ignore = "live: TURKOSTREAM_HEAVY_FILE, an mkv of 80 Mbit/s and 100 s"]
+    fn an_outage_is_bridged_for_longer() {
+        let file = std::path::PathBuf::from(std::env::var("TURKOSTREAM_HEAVY_FILE").unwrap());
+        let mut held = Vec::new();
+        for fitted in [false, true] {
+            let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let url = format!("http://127.0.0.1:{}/film.mkv", serve(file.clone(), cut.clone()));
+            let m = MpvPlayer::new(None).unwrap();
+            for (k, v) in [("vo", "null"), ("ao", "null"), ("pause", "yes")] { m.set::<&str>(k, v).unwrap(); }
+            m.command(&["loadfile", &url]).unwrap();
+            let pump = |until: &dyn Fn() -> bool, secs: f64| {
+                let t = Instant::now();
+                while !until() && t.elapsed().as_secs_f64() < secs { m.wait_event(0.02); }
+            };
+            pump(&|| m.get::<f64>("duration").unwrap_or(0.0) > 0.0, 10.0);
+            let t = Instant::now();
+            if fitted { fit_to_rate(&m, &url, m.get::<f64>("duration").unwrap()); }
+            pump(&|| m.get::<bool>("demuxer-cache-idle").unwrap_or(false), 20.0);
+            let filled = t.elapsed();
+            let state: serde_json::Value = serde_json::from_str(&m.get_property_string("demuxer-cache-state").unwrap()).unwrap();
+            let ahead = m.get::<f64>("demuxer-cache-duration").unwrap();
+            cut.store(true, Ordering::Relaxed);
+            m.set::<f64>("speed", 8.0).unwrap();
+            m.set::<bool>("pause", false).unwrap();
+            pump(&|| m.get::<bool>("paused-for-cache").unwrap_or(false) || m.get::<bool>("eof-reached").unwrap_or(false), 25.0);
+            let played = m.get::<f64>("time-pos").unwrap_or(0.0);
+            println!("fitted {fitted}, limit {}: {} MiB ahead = {ahead:.0} s, full after {filled:.1?}, played on for {played:.0} s", m.get_property_string("demuxer-max-bytes").unwrap(), state["fw-bytes"].as_u64().unwrap() >> 20);
+            held.push(played);
+        }
+        assert!(held[1] > held[0] * 1.8, "{held:?}");
+    }
 }
 
 #[cfg(test)]

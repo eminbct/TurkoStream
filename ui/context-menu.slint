@@ -70,6 +70,7 @@ export component ContextMenu inherits Rectangle {
                 MenuItem { icon: Ic.aspect; label: @tr("Aspect Ratio"); arrow: true; clicked => { PlayerState.ctx-page = "aspect"; } }
                 MenuSep {}
                 MenuItem { icon: Ic.tune; label: "Görüntü profili"; value-hint: PlayerState.profile-label; arrow: true; clicked => { PlayerState.ctx-page = "profile"; } }
+                if Shell.p-catalog && !Shell.p-offline: MenuItem { icon: Ic.download; label: "İndir"; clicked => { PlayerState.ctx-show = false; Shell.dl-now(); } }
                 MenuItem { icon: Ic.info; label: @tr("Media Info"); key-hint: "I"; clicked => { root.open-info(); PlayerState.ctx-show = false; } }
                 MenuSep {}
                 MenuItem {

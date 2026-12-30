@@ -47,6 +47,7 @@ pub(crate) fn refresh_panel(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_stat
             ui.set_sub_active(rows.iter().any(|r| r.selected) && mpv.get::<bool>("sub-visibility").unwrap_or(false));
             ui.set_panel_sub_tracks(ModelRc::new(VecModel::from(rows)));
             ui.set_sub_delay(mpv.get::<f64>("sub-delay").unwrap_or(0.0) as f32);
+            crate::bridge::subtitle::dual::push_rows(ui, mpv);
             push_sub_style(ui, app_state);
             reset_search_for_current_file(ui);
         }

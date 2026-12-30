@@ -108,9 +108,13 @@ pub mod fusion_visual;
 pub mod health;
 pub mod images;
 pub mod keys;
-pub mod media_id;
+pub use turkostream_sources::media_id;
 pub mod motion;
+#[cfg(windows)]
+pub mod nav;
+pub mod now_playing;
 pub mod panels;
+pub mod party;
 pub mod persist;
 pub mod playback;
 pub mod playlist;
@@ -127,6 +131,8 @@ pub mod window;
 
 /// Register every domain's callbacks on the window.
 pub fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>) {
+    now_playing::wire(ui, mpv_state, app_state);
+    party::wire(ui, mpv_state, app_state);
     app::wire(ui, mpv_state, app_state);
     playback::wire(ui, mpv_state, app_state);
     window::wire(ui, app_state);

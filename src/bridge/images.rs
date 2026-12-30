@@ -264,6 +264,13 @@ fn key(url: &str) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The picture of `url` as the disk cache holds it, in any size.
+pub(super) fn cached_file(url: &str) -> Option<PathBuf> {
+    if url.is_empty() { return None; }
+    let sizes = [342, 500, 780].into_iter().filter_map(|px| upgrade_image_url(url, px));
+    sizes.chain([url.to_owned()]).map(|u| cache_dir().join(key(&u))).find(|p| p.is_file())
+}
+
 /// Trim the disk cache to its budget (oldest first). Run once on the shared
 /// blocking pool instead of spawning a raw OS thread.
 pub fn prune_disk_cache() {

@@ -224,17 +224,7 @@ pub fn classify(steps: &[StepResult]) -> Health {
 /// Error texts are kept and shown, so any URL in them is cut to its host
 /// (tokens, signed paths and credentials never reach disk or the screen).
 pub fn redact(e: &str) -> String {
-    let mut out = String::with_capacity(e.len());
-    let mut rest = e;
-    while let Some(i) = rest.find("http://").into_iter().chain(rest.find("https://")).min() {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        let end = tail.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | ',')).unwrap_or(tail.len());
-        out.push_str(&format!("<{}>", crate::services::stream_caps::host_of(&tail[..end])));
-        rest = &tail[end..];
-    }
-    out.push_str(rest);
-    out
+    turkostream_sources::redact(e)
 }
 
 /// The first problem worth showing, in step order.
@@ -707,6 +697,7 @@ mod tests {
         assert_eq!(redact("403 for https://cdn.example.com/v/abc?token=secret&e=1 then"), "403 for <cdn.example.com> then");
         assert_eq!(redact("a http://u:p@h.io/x, b https://k.net"), "a <h.io>, b <k.net>");
         assert_eq!(redact("no url here"), "no url here");
+        assert_eq!(redact("stremio://t.io/providers=a,b|torbox=KEY/manifest.json açılmadı"), "<t.io> açılmadı");
         let dir = std::env::temp_dir().join(format!("ks-health-r-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut v = all_ok(10);

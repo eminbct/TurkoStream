@@ -1,4 +1,4 @@
-import { Ts } from "ts.slint";
+import { Ts, FocusTarget } from "ts.slint";
 // Vision: the in-player picture/audio enhancement panel.
 //
 // State and callbacks live on the `VisionState` global so the Rust bridge
@@ -33,12 +33,10 @@ export global VisionState {
     callback set(string, string);
 }
 
-// Motion: frame interpolation (`src/bridge/motion.rs`, Open-SVPFlow 2×).
-// Choices the video or runtime cannot honour are greyed out with the reason below.
+// Motion: frame interpolation (`src/bridge/motion.rs`), off or on. The bridge
+// picks the engine: RIFE 2×, or a spare one where RIFE cannot run.
+// What the video or runtime cannot honour is greyed out with the reason below.
 export global MotionState {
-    in-out property <bool> rife;
-    in-out property <bool> svp-ok;
-    in-out property <string> svp-status;
     in-out property <string> mode: "off";
     in-out property <string> quality: "auto";
     in-out property <bool> x2-ok: true;
@@ -52,6 +50,10 @@ export global MotionState {
     in-out property <string> measured: "—";
     in-out property <string> backend: "—";
     in-out property <string> note;
+    /// The spare engine runs; `note` says why.
+    in-out property <bool> spare;
+    /// Only another version of the video can have Motion.
+    in-out property <bool> other-source;
     /// key: "mode" (off|x2) | "quality" (auto|quality|balanced|performance).
     callback set(string, string);
 }
@@ -76,6 +78,7 @@ component VChip {
         animate transform-scale { duration: Ts.d-press; }
         animate background, border-color { duration: Ts.d-selection; }
     }
+    FocusTarget { enabled: root.enabled; gap: 0px; hit => { root.clicked(); } }
     t := Text {
         text: root.label;
         color: root.active ? #f2efea : #f2efeaa6;
@@ -117,6 +120,9 @@ component Hint inherits Text {
 
 export component VisionPanel inherits SidePanel {
     in property <length> max-body: 520px;
+    /// The player knows other sources of this video.
+    in property <bool> has-sources;
+    callback open-sources;
     heading: "Vision ve Motion";
     panel-width: 360px;
 
@@ -190,21 +196,21 @@ export component VisionPanel inherits SidePanel {
             }
             if VisionState.audio-note != "": Hint { text: VisionState.audio-note; }
 
-            Heading { text: "Motion · Akıcı 2×"; }
-            HorizontalLayout {
-                spacing: 6px;
-                VChip { label: "Open-SVPFlow"; active: !MotionState.rife; clicked => { MotionState.set("engine", "svp"); } }
-                VChip { label: "RIFE · Vulkan"; active: MotionState.rife; clicked => { MotionState.set("engine", "rife"); } }
-            }
+            Heading { text: "Motion · Ara kare üretimi"; }
             HorizontalLayout {
                 spacing: 6px;
                 VChip { label: "Kapalı"; active: MotionState.mode == "off"; clicked => { MotionState.set("mode", "off"); } }
-                VChip { label: "Akıcı 2×"; active: MotionState.mode == "x2"; enabled: MotionState.x2-ok; clicked => { MotionState.set("mode", "x2"); } }
+                VChip { label: "Akıcı"; active: MotionState.mode == "x2"; enabled: MotionState.x2-ok; clicked => { MotionState.set("mode", "x2"); } }
             }
-            if !MotionState.svp-ok && MotionState.svp-status != "" && MotionState.svp-status != MotionState.note: Hint {
-                text: MotionState.svp-status;
+            if MotionState.note != "": Hint { text: MotionState.note; }
+            if !MotionState.x2-ok && MotionState.x2-why != "" && MotionState.x2-why != MotionState.note: Hint {
+                text: MotionState.x2-why;
             }
-            Rectangle {
+            if MotionState.other-source && root.has-sources: HorizontalLayout {
+                VChip { label: "Kaynak Değiştir"; clicked => { root.open-sources(); } }
+            }
+            if MotionState.active && !VisionState.advanced: Hint { text: "\{MotionState.source} → \{MotionState.target}"; }
+            if VisionState.advanced: Rectangle {
                 border-radius: 10px;
                 background: #ffffff0a;
                 border-width: 1px;
@@ -213,23 +219,20 @@ export component VisionPanel inherits SidePanel {
                     padding: 10px;
                     spacing: 2px;
                     Stat { label: "Kaynak FPS"; value: MotionState.source; }
-                    Stat { label: "Hedef (2×)"; value: MotionState.target; }
-                    Stat { label: "Filtre çıkışı"; value: MotionState.measured; }
+                    Stat { label: MotionState.spare ? "Hedef (ekran)" : "Hedef (2×)"; value: MotionState.target; }
+                    if !MotionState.spare: Stat { label: "Filtre çıkışı"; value: MotionState.measured; }
                     Stat { label: "GPU"; value: MotionState.gpu; }
                     Stat { label: "Motion"; value: MotionState.active ? MotionState.backend : "Kapalı"; }
                     if MotionState.active && MotionState.verified: Stat { label: "Durum"; value: "Doğrulandı"; }
-                    if VisionState.advanced: Hint { text: "Filtre çıkışı mpv’nin kare zamanlarına dayanır. Ekranda sunulan kare sayısı ölçülmüyor."; }
-                    if MotionState.note != "": Hint { text: MotionState.note; }
+                    if !MotionState.spare: Hint { text: "Filtre çıkışı mpv’nin kare zamanlarına dayanır. Ekranda sunulan kare sayısı ölçülmüyor."; }
                 }
-            }
-            if !MotionState.x2-ok && MotionState.x2-why != "" && MotionState.x2-why != MotionState.note: Hint {
-                text: MotionState.x2-why;
             }
 
             adv := TouchArea {
                 height: 30px;
                 mouse-cursor: pointer;
                 clicked => { VisionState.advanced = !VisionState.advanced; }
+                FocusTarget { radius: Ts.r-sm; hit => { VisionState.advanced = !VisionState.advanced; } }
                 HorizontalLayout {
                     Text { text: "Gelişmiş"; color: adv.has-hover ? #f2efea : #f2efeac0; font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
                     Text { text: VisionState.advanced ? "−" : "+"; color: #f2efeac0; font-size: 15px; vertical-alignment: center; }
@@ -276,7 +279,7 @@ export component VisionPanel inherits SidePanel {
                     VChip { label: "Dengeli"; active: MotionState.quality == "balanced"; clicked => { MotionState.set("quality", "balanced"); } }
                     VChip { label: "Performans"; active: MotionState.quality == "performance"; clicked => { MotionState.set("quality", "performance"); } }
                 }
-                Hint { text: MotionState.rife ? "RIFE 4.25 Lite · Ara kareler en fazla 1080p, 720p veya 540p üretilir." : "Open-SVPFlow (2×) · Otomatik profil çözünürlüğe göre seçilir."; }
+                Hint { text: "Ara kareler tam çözünürlükte üretilir, kalite ekran kartına göre ayarlanır. Dolby Vision Profile 7 ve 8 videoda temel HDR görüntü kullanılır."; }
                 HorizontalLayout {
                     height: 34px;
                     spacing: 10px;

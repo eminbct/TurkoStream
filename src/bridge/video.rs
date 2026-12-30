@@ -138,16 +138,19 @@ pub(crate) fn mpv_state() -> Option<&'static Arc<MpvState>> {
 #[cfg(windows)]
 pub(crate) fn sync_interpolation(mpv: &crate::mpv::player::MpvPlayer) {
     use crate::services::video::PresentSync;
+    // GPU Motion lives in these two properties: judged below, the 24 fps under
+    // it would switch it off, or 4K would put it on the audio clock.
+    if crate::bridge::motion::gpu_active() {
+        hold_gpu_motion(mpv);
+        return;
+    }
     let rates = refresh(mpv);
-    let motion = crate::bridge::motion::active();
-    let (w, h) = if motion {
-        (mpv.get::<i64>("width").unwrap_or_default(), mpv.get::<i64>("height").unwrap_or_default())
-    } else { (0, 0) };
+    let rife = crate::bridge::motion::rife_active();
     let windowed = !crate::win::is_fullscreen();
     let sync = match crate::services::video::ab("vsync") {
         Some("display-resample") => PresentSync::DisplayResample,
         Some("audio") => PresentSync::Audio,
-        _ => match crate::services::video::motion_clock(motion, crate::bridge::motion::rife_active(), w, h, windowed, rates) {
+        _ => match crate::services::video::motion_clock(rife, windowed, rates) {
             Some(clock) => clock,
             None => return,
         },
@@ -165,14 +168,15 @@ pub(crate) fn sync_interpolation(mpv: &crate::mpv::player::MpvPlayer) {
         tracing::info!(
             mode = vsync_str,
             windowed,
-            motion = crate::bridge::motion::active(),
+            motion = rife,
             dwm_hz,
             monitor_hz,
             display_hz = display_fps,
             "video: present sync"
         );
     }
-    if sync == PresentSync::Audio {
+    // Never stack mpv's temporal display interpolation on top of RIFE.
+    if sync == PresentSync::Audio || (rife && crate::services::video::ab("interp").is_none()) {
         set_interpolation(mpv, false);
         return;
     }
@@ -205,8 +209,6 @@ pub(crate) fn sync_interpolation(mpv: &crate::mpv::player::MpvPlayer) {
     let want = match crate::services::video::ab("interp") {
         Some("yes") => true,
         Some("no") => false,
-        // Never stack mpv's temporal display interpolation on top of Open-SVPFlow.
-        _ if crate::bridge::motion::is_open_svpflow() => false,
         _ => crate::services::video::needs_interpolation(video_fps * speed, display_fps),
     };
     set_interpolation(mpv, want);
@@ -214,10 +216,20 @@ pub(crate) fn sync_interpolation(mpv: &crate::mpv::player::MpvPlayer) {
 
 #[cfg(windows)]
 fn set_interpolation(mpv: &crate::mpv::player::MpvPlayer, want: bool) {
-    if mpv.get::<bool>("interpolation").ok() != Some(want)
-        && mpv.set::<&str>("interpolation", if want { "yes" } else { "no" }).is_ok() {
+    let value = if want { "yes" } else { "no" };
+    // Read as text: `motion` is not a flag.
+    if mpv.get_property_string("interpolation").as_deref().ok() != Some(value)
+        && mpv.set::<&str>("interpolation", value).is_ok() {
         crate::mpv::motion_trace::change(if want { "interp on" } else { "interp off" });
     }
+}
+
+/// The display clock and libplacebo's motion interpolation, written only where
+/// they differ. `false` when mpv refuses one of them.
+pub(super) fn hold_gpu_motion(mpv: &crate::mpv::player::MpvPlayer) -> bool {
+    [("video-sync", "display-resample"), ("interpolation", "motion")].into_iter().all(|(k, v)| {
+        mpv.get_property_string(k).as_deref().ok() == Some(v) || mpv.set::<&str>(k, v).is_ok()
+    })
 }
 
 #[cfg(unix)]

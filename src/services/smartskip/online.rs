@@ -84,6 +84,18 @@ impl Query {
     }
 }
 
+/// Whether an answer may be used for `q`. An intro or a recap belongs to one
+/// episode: without a season and an episode (`AniSkip`: the season's own id and
+/// an episode) the answer is about a film or a whole show. Intros must also
+/// have an intro's shape in a file this long.
+fn belongs(s: &Segment, q: &Query) -> bool {
+    if !s.kind.is_skip() {
+        return true;
+    }
+    let episode = q.episode.is_some() && (q.season.is_some() || s.source == Source::AniSkip);
+    episode && (s.kind != Kind::Intro || super::segment::online_intro_fits(s, q.duration))
+}
+
 // ───────────────────────────── parsers ─────────────────────────────
 
 fn ms(v: &Value, k: &str) -> Option<f64> {
@@ -357,7 +369,7 @@ impl ApiState {
 async fn cached(key: String, host: &'static str, url: String, parse: fn(&Value, &Query) -> Vec<Segment>, q: &Query) -> (Vec<Segment>, ApiState) {
     if let Ok(n) = net().lock() {
         if let Some(e) = n.cache.get(&key).filter(|e| e.at.elapsed() < FOUND_TTL) {
-            let segs: Vec<Segment> = e.segs.iter().cloned().map(|s| restamp(s, q)).collect();
+            let segs: Vec<Segment> = e.segs.iter().cloned().map(|s| restamp(s, q)).filter(|s| belongs(s, q)).collect();
             let n = segs.len();
             return (segs, ApiState::Cached(n));
         }
@@ -375,6 +387,7 @@ async fn cached(key: String, host: &'static str, url: String, parse: fn(&Value, 
         }
         n.cache.insert(key, Entry { at: Instant::now(), segs: segs.clone() });
     }
+    let segs: Vec<Segment> = segs.into_iter().filter(|s| belongs(s, q)).collect();
     let st = if segs.is_empty() { ApiState::Empty } else { ApiState::Found(segs.len()) };
     (segs, st)
 }
@@ -970,6 +983,31 @@ mod tests {
         assert_eq!((s[0].confidence, s[0].duration_checked), (Confidence::Low, false));
         let v = json!({"segments": {"intro": {"start_ms": 1, "end_ms": 90000, "match": "agnostic", "confidence": 0.95}}});
         assert_eq!(parse_skipdb(&v, &q(2700.0))[0].confidence, Confidence::Low);
+    }
+
+    #[test]
+    fn an_intro_belongs_to_one_episode_and_looks_like_one() {
+        let v = json!({"segments": {
+            "intro": {"start_ms": 60000, "end_ms": 150000, "match": "exact", "confidence": 0.9},
+            "recap": {"start_ms": 0, "end_ms": 40000, "match": "exact", "confidence": 0.9},
+            "outro": {"start_ms": 2600000, "end_ms": 2690000, "match": "exact", "confidence": 0.9}}});
+        let kept = |q: &Query| parse_skipdb(&v, q).into_iter().filter(|s| belongs(s, q)).map(|s| s.kind).collect::<Vec<_>>();
+        let mut e = q(2700.0);
+        (e.season, e.episode) = (Some(1), Some(3));
+        assert_eq!(kept(&e), [Kind::Intro, Kind::Recap, Kind::Outro]);
+        for (season, episode) in [(None, None), (Some(1), None), (None, Some(3))] {
+            let mut x = e.clone();
+            (x.season, x.episode) = (season, episode);
+            assert_eq!(kept(&x), [Kind::Outro], "{season:?} {episode:?}");
+        }
+        // AniSkip's id is the season's own.
+        let mut anime = e.clone();
+        (anime.season, anime.anime) = (None, true);
+        assert!(belongs(&stamp(&anime, Kind::Intro, 60.0, 150.0, Source::AniSkip, Confidence::High, true, true), &anime));
+        // Five minutes, or past the middle: not an opening.
+        for (a, b) in [(60.0, 360.0), (1400.0, 1490.0), (60.0, 70.0)] {
+            assert!(!belongs(&stamp(&e, Kind::Intro, a, b, Source::TheIntroDb, Confidence::Medium, false, true), &e));
+        }
     }
 
     #[test]

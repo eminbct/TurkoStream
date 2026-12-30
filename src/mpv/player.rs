@@ -110,9 +110,9 @@ impl MpvPlayer {
             ("gpu-shader-cache", "yes"),
             ("hls-bitrate", "max"),
             ("cache", "yes"),
-            ("demuxer-max-bytes", "384MiB"),
-            ("demuxer-readahead-secs", "120"),
-            ("cache-secs", "120"),
+            ("demuxer-max-bytes", &crate::bridge::playback::FORWARD_BUFFER.to_string()),
+            ("demuxer-readahead-secs", crate::bridge::playback::READAHEAD_S),
+            ("cache-secs", crate::bridge::playback::READAHEAD_S),
             ("demuxer-mkv-subtitle-preroll", "yes"),
             ("demuxer-mkv-subtitle-preroll-secs", "2"),
             ("stream-buffer-size", "1MiB"),
@@ -162,6 +162,16 @@ impl MpvPlayer {
                 ("video-sync", "display-resample"),
                 ("interpolation", "no"),
                 ("tscale", "oversample"),
+                // The scaler under every Vision profile. `scale` is the one that
+                // differs from mpv's default; the rest are pinned so a libmpv
+                // update cannot move them.
+                ("scale", "ewa_lanczossharp"),
+                // Unset it follows `scale`, and polar chroma is no better than
+                // this one while it takes 4K from 0.69 to 1.02 ms a frame.
+                ("cscale", "lanczos"),
+                ("dscale", "hermite"),
+                ("correct-downscaling", "yes"),
+                ("linear-downscaling", "yes"),
             ] {
                 Self::set_option_string_raw(ffi, handle, k, v);
             }
@@ -362,10 +372,23 @@ impl MpvPlayer {
         out
     }
 
-    /// Read `vo-passes` directly via `MPV_FORMAT_NODE` (avoiding JSON
-    /// formatting inside libmpv and JSON parsing in Rust). Returns
-    /// `(fresh_ms, redraw_ms)` excluding the `map frame` hwdec upload pass.
+    /// GPU time `(per source frame, per redraw)`, without the `map frame`
+    /// hwdec upload pass. GPU Motion's search runs once per source frame too.
     pub fn vo_passes_ms(&self) -> Option<(f64, f64)> {
+        let [fresh, redraw, motion] = self.vo_pass_lists()?;
+        Some((fresh? + motion.unwrap_or_default(), redraw.unwrap_or_default()))
+    }
+
+    /// GPU time of libplacebo's motion search for the last frame. `None` when
+    /// it did not run: the proof that GPU Motion works.
+    pub fn vo_motion_ms(&self) -> Option<f64> {
+        self.vo_pass_lists()?[2]
+    }
+
+    /// `fresh`, `redraw` and `motion` of `vo-passes` in ms, `None` for an empty
+    /// one, read via `MPV_FORMAT_NODE` (avoiding JSON formatting inside libmpv
+    /// and JSON parsing in Rust).
+    fn vo_pass_lists(&self) -> Option<[Option<f64>; 3]> {
         use super::types::{MpvNode, MPV_FORMAT_NODE, MPV_FORMAT_NODE_ARRAY, MPV_FORMAT_NODE_MAP, MPV_FORMAT_STRING};
         let ffi = &self.ffi;
         let mut node = std::mem::MaybeUninit::<MpvNode>::zeroed();
@@ -418,6 +441,7 @@ impl MpvPlayer {
             let top = unsafe { &*node.u.list };
             let mut fresh = (0usize, 0.0);
             let mut redraw = (0usize, 0.0);
+            let mut motion = (0usize, 0.0);
             for i in 0..top.num.max(0) as usize {
                 let k = unsafe { CStr::from_ptr(*top.keys.add(i)) }.to_bytes();
                 let v = unsafe { &*top.values.add(i) };
@@ -425,11 +449,11 @@ impl MpvPlayer {
                     fresh = sum_passes(v, true);
                 } else if k == b"redraw" {
                     redraw = sum_passes(v, false);
+                } else if k == b"motion" {
+                    motion = sum_passes(v, false);
                 }
             }
-            if fresh.0 > 0 {
-                result = Some((fresh.1 / 1e6, redraw.1 / 1e6));
-            }
+            result = Some([fresh, redraw, motion].map(|(n, ns)| (n > 0).then_some(ns / 1e6)));
         }
         unsafe { (ffi.free_node_contents)(&raw mut node) };
         result
@@ -535,6 +559,24 @@ impl MpvPlayer {
     pub fn wait_event(&self, timeout: f64) -> &MpvEvent {
         let ffi = &self.ffi;
         unsafe { &*(ffi.wait_event)(self.handle, timeout) }
+    }
+
+    /// Stop at hook `name` until `hook_continue`; delivered as `MPV_EVENT_HOOK`.
+    pub fn hook_add(&self, name: &str) -> Result<(), MpvError> {
+        let c_name = CString::new(name)?;
+        let rc = unsafe { (self.ffi.hook_add)(self.handle, 0, c_name.as_ptr(), 50) };
+        if rc < 0 {
+            return Err(MpvError::api(rc, &format!("hook_add({name})")));
+        }
+        Ok(())
+    }
+
+    /// Let the core go on after a hook. It waits until this is called.
+    pub fn hook_continue(&self, id: u64) {
+        let rc = unsafe { (self.ffi.hook_continue)(self.handle, id) };
+        if rc < 0 {
+            tracing::warn!(rc, "mpv hook_continue failed");
+        }
     }
 
     /// Interrupt a sleeping `wait_event` call (e.g. when AB-loop is armed).

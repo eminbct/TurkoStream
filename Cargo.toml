@@ -1,6 +1,6 @@
 [package]
 name = "kasmayanstream"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 description = "TurkoStream — video player and CloudStream catalog (libmpv + Slint). Single window, frameless, GPU video."
 authors = ["Ohgawa"]
@@ -11,8 +11,8 @@ name = "TurkoStream"
 path = "src/main.rs"
 
 [workspace]
-members = ["crates/ac-launch", "crates/media-timeline"]
-default-members = [".", "crates/ac-launch", "crates/media-timeline"]
+members = ["crates/ac-launch", "crates/media-timeline", "crates/merge-repos", "crates/turkostream-sources", "crates/turkostream-sync", "crates/turkostream-party"]
+default-members = [".", "crates/ac-launch", "crates/media-timeline", "crates/merge-repos", "crates/turkostream-sources", "crates/turkostream-sync", "crates/turkostream-party"]
 
 [dependencies]
 # The OpenGL underlay (mpv renders into the GL framebuffer under the UI) needs
@@ -32,6 +32,10 @@ raw-window-handle = "0.6"
 libloading = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Discord Rich Presence over Discord's local pipe; off unless the user turns it on.
+discord-rich-presence = "1.2"
+# The pairing code of the device sync as a picture, drawn here.
+qrcode = { version = "0.14", default-features = false }
 thiserror = "2"
 dirs = "5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -76,6 +80,11 @@ rusty-chromaprint = "0.3"
 rustfft = "6"
 # Audio Fusion: bounded time map from matched anchors (workspace crate).
 media-timeline = { path = "crates/media-timeline" }
+# Stremio addon client, no UI (workspace crate).
+turkostream-sources = { path = "crates/turkostream-sources" }
+# Account-free encrypted sync, no UI (workspace crate).
+turkostream-sync = { path = "crates/turkostream-sync" }
+turkostream-party = { path = "crates/turkostream-party" }
 
 # --- Platform-specific. Everything above this line is cross-platform. ---
 
@@ -105,6 +114,12 @@ i-slint-core = { version = "=1.19.1", default-features = false }
 # equivalent in Slint's API — the same reason the Unix side reaches for winit.
 slint = { version = "~1.19", features = ["unstable-winit-030"] }
 windows = { version = "0.59", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Gaming_Input",
+    "Media",
+    "Storage_Streams",
+    "Win32_System_WinRT",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
@@ -115,11 +130,19 @@ windows = { version = "0.59", features = [
     "Win32_System_SystemInformation",
     "Win32_Security",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
+# Reads DualSense, DualShock 4 and Xbox pads alike, over Windows.Gaming.Input
+# and SDL's button table.
+gilrs = "0.11"
+
+[target.'cfg(windows)'.dev-dependencies]
+# Asks Windows which media sessions it lists.
+windows = { version = "0.59", features = ["Foundation_Collections", "Media_Control"] }
 
 [build-dependencies]
 slint-build = "~1.19"

@@ -48,6 +48,14 @@ pub const MPV_EVENT_FILE_LOADED: c_int = 8;
 pub const MPV_EVENT_SEEK: c_int = 20;
 pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 pub const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
+pub const MPV_EVENT_HOOK: c_int = 25;
+
+/// Payload of `MPV_EVENT_HOOK`.
+#[repr(C)]
+pub struct MpvEventHook {
+    pub name: *const c_char,
+    pub id: u64,
+}
 
 /// Raw mpv event as returned by `mpv_wait_event`.
 #[repr(C)]

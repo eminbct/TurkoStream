@@ -19,11 +19,20 @@ New-Item -ItemType Directory $stage | Out-Null
 Copy-Item "$rel\TurkoStream.exe", "$rel\ac-launch.exe" $stage
 Copy-Item 'binaries\libmpv-2.dll', 'binaries\ffmpeg.exe', 'THIRD_PARTY.md', 'LICENSE' $stage
 Copy-Item 'licenses' "$stage\licenses" -Recurse
+Copy-Item 'LICENSE-VAYOU-MIT', 'ui\fonts\OFL-Inter.txt', 'shaders\LICENSE.LGPL-3.0', 'shaders\LICENSE.GPL-3.0' "$stage\licenses"
 Copy-Item $jre "$stage\jre" -Recurse
 Copy-Item 'engine' "$stage\engine" -Recurse
 New-Item -ItemType Directory "$stage\media" | Out-Null
-& robocopy 'media\vapoursynth' "$stage\media\vapoursynth" /E /XD __pycache__ /NFL /NDL /NJH /NJS /NP | Out-Null
-if ($LASTEXITCODE -ge 8) { throw 'robocopy başarısız' }
+foreach ($f in 'media\rife\rife.dll', 'media\rife\models\rife-4.25.lite-exits.gguf') { if (!(Test-Path $f)) { throw "Eksik: $f (tools\prepare-rife.ps1)" } }
+& robocopy 'media\rife' "$stage\media\rife" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+if ($LASTEXITCODE -ge 8) { throw 'robocopy başarısız (media\rife)' }
+
+# TurkoStream.exe ve ac-launch.exe'nin System32 dışındaki tek bağımlılığı. Kurulum VC++ paketi kurmaz.
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$vs = if (Test-Path $vswhere) { & $vswhere -latest -products * -property installationPath }
+$crt = if ($vs) { Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" | Sort-Object { [version]$_.VersionInfo.FileVersion } | Select-Object -Last 1 }
+if (!$crt) { throw 'vcruntime140.dll yok: Visual Studio C++ derleme araçları gerekli' }
+Copy-Item $crt.FullName $stage
 
 $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (!$iscc) { throw 'ISCC.exe yok: winget install --id JRSoftware.InnoSetup -e' }

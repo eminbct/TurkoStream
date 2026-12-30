@@ -244,6 +244,12 @@ fn prefix_range(
     (end - p0 >= VIS_FIRST + 1.).then_some((read_start, end))
 }
 
+/// End of the second read, from [`PREFILL_S`] on.
+fn far_end(p0: f64, rate: f64, buffered: f64, speed: f64, idle: bool) -> Option<f64> {
+    if !rate.is_finite() || rate <= 0. || buffered < 60. || !(idle || speed >= 5. * rate) { return None; }
+    Some((p0 + PREFILL_FAR_S).min(p0 + PREFILL_S + PREFILL_FAR_BYTES / rate))
+}
+
 #[cfg(test)]
 fn prefix_end(p0: f64, rate: f64, buffered: f64, speed: f64, idle: bool) -> Option<f64> {
     prefix_range(p0, true, rate, buffered, speed, idle).map(|(_, end)| end)
@@ -397,7 +403,7 @@ pub(super) fn start(
         && !sync::hls_master_candidate(&main)
         && !sync::stalled(&main);
     let (live, ms) = (live.clone(), ms.clone());
-    let deadline = end.min(Instant::now() + Duration::from_secs(14));
+    let mut deadline = end.min(Instant::now() + Duration::from_secs(14));
     runtime().spawn(async move {
         let started = Instant::now();
         let mut last_budget = None;
@@ -406,6 +412,7 @@ pub(super) fn start(
         });
         let mut retried = false;
         let mut resume = None;
+        let mut further = false;
         loop {
             if CUR_GEN.load(Ordering::SeqCst) != gen
                 || live.ended().is_some()
@@ -484,7 +491,11 @@ pub(super) fn start(
                 let rate = cs
                     .byte_rate
                     .max(m.get_num::<i64>("file-size", 0) as f64 / duration);
-                let limit = prefix_range(p0, seekable, rate, buffer, speed, cs.idle);
+                let mut limit = prefix_range(p0, seekable, rate, buffer, speed, cs.idle);
+                if further {
+                    let Some(to) = far_end(p0, rate, buffer, speed, cs.idle) else { return };
+                    limit = limit.map(|(from, _)| (from, to));
+                }
                 if limit.is_none() && last_budget.is_none() {
                     tracing::info!(p0, buffer, speed, rate, "fusion: waiting for prefix headroom");
                     last_budget = Some(buffer);
@@ -586,12 +597,26 @@ pub(super) fn start(
                 read.refused.store(true, Ordering::Relaxed);
                 resume = fed.until.map(|t| t - PIECE_OVERLAP_S).or(resume);
                 match result {
-                    Some(Ok(())) if fed.seen.0 == Same::Yes => tracing::info!(
-                        added = fed.added,
-                        wall_ms = started.elapsed().as_millis() as u64,
-                        estimated_bytes = (rate * (until - read_start)) as u64,
-                        "fusion: sequential main reference"
-                    ),
+                    Some(Ok(())) if fed.seen.0 == Same::Yes => {
+                        tracing::info!(
+                            added = fed.added,
+                            further,
+                            wall_ms = started.elapsed().as_millis() as u64,
+                            estimated_bytes = (rate * (until - read_start)) as u64,
+                            "fusion: sequential main reference"
+                        );
+                        // Read on only for a match these pictures left open.
+                        if further { return; }
+                        let wait = end.min(Instant::now() + Duration::from_secs(10));
+                        while !live.undecided.load(Ordering::Relaxed) {
+                            if Instant::now() >= wait || CUR_GEN.load(Ordering::SeqCst) != gen || live.ended().is_some() { return; }
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        further = true;
+                        retried = true;
+                        deadline = end.min(Instant::now() + Duration::from_secs(12));
+                        continue;
+                    }
                     Some(Err(reason)) => {
                         // The player needed the network for a moment: once more.
                         let again = matches!(reason, "cut" | "read failed") && !retried
@@ -781,6 +806,19 @@ mod tests {
         assert_eq!(alignment(&live, &prefix), None);
         live[4].f[3] ^= 1;
         assert_eq!(alignment(&live, &prefix), None);
+    }
+
+    /// An open match reads on only with plenty to spare, within its budget.
+    #[test]
+    fn a_second_prefix_needs_a_fast_line_and_a_full_buffer() {
+        let rate = 2.5 * 1024. * 1024.;
+        assert_eq!(far_end(180., rate, 120., 0., true), Some(216.));
+        assert_eq!(far_end(0., rate, 60., 5. * rate, false), Some(36.));
+        assert_eq!(far_end(0., rate, 59., 9. * rate, true), None);
+        assert_eq!(far_end(0., rate, 120., 4. * rate, false), None);
+        assert_eq!(far_end(0., 4. * 1024. * 1024., 90., 0., true), Some(36.));
+        assert_eq!(far_end(0., 8. * 1024. * 1024., 90., 0., true), Some(30.));
+        assert_eq!(far_end(0., 0., 90., 0., true), None);
     }
 
     #[test]

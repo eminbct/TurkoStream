@@ -117,26 +117,28 @@ fn motion_failure(evt: &MpvEvent) -> Option<String> {
     let text = unsafe { CStr::from_ptr(m.text) }.to_string_lossy();
     let text = text.trim();
     (prefix == "vf" && matches!(text, "Disabling filter kmotion because it has failed." |
-        "Disabling filter kmotionup because it has failed.")).then(|| text.to_owned())
+        "Disabling filter kmotionup because it has failed." |
+        "Disabling filter kmotiondv because it has failed.")).then(|| text.to_owned())
 }
 
-/// Last VapourSynth/user_filter_wrapper error mpv logged, so the generic
+/// Last error of the RIFE filter mpv logged, so the generic
 /// "Disabling filter kmotion" line can carry the real cause.
-static LAST_VS_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static LAST_RIFE_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// error/fatal lines of the VapourSynth filter (redacted, one line, bounded).
-fn vapoursynth_error_text(prefix: &str, level: &str, text: &str) -> Option<String> {
+/// error/fatal lines of the RIFE filter, by its name or our label (redacted,
+/// one line, bounded).
+fn rife_error_text(prefix: &str, level: &str, text: &str) -> Option<String> {
     if level != "error" && level != "fatal" {
         return None;
     }
-    if !(prefix.contains("vapoursynth") || prefix.contains("user_filter_wrapper")) {
+    if !(matches!(prefix.rsplit('/').next(), Some("rife" | "kmotion"))) {
         return None;
     }
     let one_line = crate::bridge::health::redact(text.trim()).replace(['\r', '\n'], " ");
     Some(one_line.chars().take(200).collect())
 }
 
-fn vapoursynth_error(evt: &MpvEvent) -> Option<String> {
+fn rife_error(evt: &MpvEvent) -> Option<String> {
     if evt.data.is_null() {
         return None;
     }
@@ -147,13 +149,13 @@ fn vapoursynth_error(evt: &MpvEvent) -> Option<String> {
     let prefix = unsafe { CStr::from_ptr(m.prefix) }.to_string_lossy();
     let level = unsafe { CStr::from_ptr(m.level) }.to_string_lossy();
     let text = unsafe { CStr::from_ptr(m.text) }.to_string_lossy();
-    vapoursynth_error_text(&prefix, &level, &text)
+    rife_error_text(&prefix, &level, &text)
 }
 
-/// The failure text for `MotionFailed`: the remembered VapourSynth cause when
+/// The failure text for `MotionFailed`: the remembered cause when
 /// there is one, otherwise mpv's own line.
-fn with_vs_cause(base: String) -> String {
-    let cause = LAST_VS_ERROR.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+fn with_rife_cause(base: String) -> String {
+    let cause = LAST_RIFE_ERROR.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     match cause {
         Some(c) => format!("{base} ({c})"),
         None => base,
@@ -464,6 +466,8 @@ fn run_loop(mpv: &MpvPlayer, app: &AppState, sink: &EventSink) {
 
     // Error lines name why an open failed (and which shader libplacebo refused).
     mpv.request_log_messages("error").log_err("log level");
+    mpv.hook_add("on_preloaded").log_err("preloaded hook");
+    mpv.hook_add("on_load").log_err("load hook");
     loop {
         let mut timeout = wait_timeout(has_file, paused, state::ab_loop::is_armed(), next_sample, last_save, Instant::now());
         if pending_timepos.is_some() {
@@ -546,6 +550,8 @@ fn run_loop(mpv: &MpvPlayer, app: &AppState, sink: &EventSink) {
 
             MPV_EVENT_PLAYBACK_RESTART => {
                 super::motion_trace::discontinuity("restart");
+                crate::bridge::motion::note_shown();
+                tracing::debug!("player: playback restart");
                 STAGE.store(STAGE_PLAYING, std::sync::atomic::Ordering::SeqCst);
                 if !stale(current_entry()) {
                     sink(PlayerEvent::PlaybackRestart { entry: current_entry() });
@@ -555,17 +561,38 @@ fn run_loop(mpv: &MpvPlayer, app: &AppState, sink: &EventSink) {
             MPV_EVENT_LOG_MESSAGE => {
                 if let Some(text) = shader_failure(evt) {
                     sink(PlayerEvent::VisionShaderError(text));
-                } else if let Some(text) = vapoursynth_error(evt) {
-                    tracing::warn!(error = %text, "motion: vapoursynth error");
-                    super::motion_trace::event("vapoursynth error");
-                    *LAST_VS_ERROR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
+                } else if let Some(text) = rife_error(evt) {
+                    tracing::warn!(error = %text, "motion: RIFE error");
+                    super::motion_trace::event("rife error");
+                    *LAST_RIFE_ERROR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
                 } else if let Some(text) = motion_failure(evt) {
-                    sink(PlayerEvent::MotionFailed(with_vs_cause(text)));
+                    sink(PlayerEvent::MotionFailed(with_rife_cause(text)));
                 } else if let Some(line) = open_error(evt) {
                     record_error_line(line, Instant::now());
                 }
             }
 
+            // `on_load`: nothing was asked for yet. `on_preloaded`: the file is
+            // open and no decoder exists yet.
+            super::types::MPV_EVENT_HOOK => {
+                if !evt.data.is_null() {
+                    // SAFETY: MPV_EVENT_HOOK carries an mpv_event_hook, valid until the next wait.
+                    let hook = unsafe { &*evt.data.cast::<super::types::MpvEventHook>() };
+                    // SAFETY: mpv names every hook event.
+                    let loading = !hook.name.is_null() && unsafe { std::ffi::CStr::from_ptr(hook.name) } == c"on_load";
+                    let id = hook.id;
+                    if loading {
+                        // Only where the bytes come from changes: `path` stays the file's own address.
+                        let local = mpv.get_property_string("path").ok().and_then(|p| crate::services::fusion::loopback::boost::address(&p));
+                        if let Some(local) = local {
+                            mpv.set::<&str>("stream-open-filename", &local).log_err("read through the bridge");
+                        }
+                    } else {
+                        crate::bridge::motion::before_decoder(mpv, app);
+                    }
+                    mpv.hook_continue(id);
+                }
+            }
             super::types::MPV_EVENT_SEEK => {
                 super::motion_trace::discontinuity("seek");
                 crate::bridge::motion::note_seek();
@@ -756,15 +783,15 @@ mod tests {
     use super::VISION_WATCHED;
 
     #[test]
-    fn vapoursynth_error_lines_are_captured() {
-        use super::{vapoursynth_error_text as vs, with_vs_cause, LAST_VS_ERROR};
-        assert!(vs("vapoursynth", "error", "Script evaluation failed:\nboom").is_some_and(|t| !t.contains('\n') && t.contains("boom")));
-        assert!(vs("user_filter_wrapper", "fatal", "x").is_some());
-        assert!(vs("vapoursynth", "info", "x").is_none());
-        assert!(vs("vf", "error", "x").is_none());
-        *LAST_VS_ERROR.lock().unwrap() = Some("cause".into());
-        assert_eq!(with_vs_cause("base".into()), "base (cause)");
-        assert_eq!(with_vs_cause("base".into()), "base");
+    fn rife_error_lines_are_captured() {
+        use super::{rife_error_text as rife, with_rife_cause, LAST_RIFE_ERROR};
+        assert!(rife("rife", "error", "rife.dll has no rife_open:\nboom").is_some_and(|t| !t.contains('\n') && t.contains("boom")));
+        assert!(rife("kmotion", "fatal", "x").is_some());
+        assert!(rife("rife", "info", "x").is_none());
+        assert!(rife("vf", "error", "x").is_none() && rife("kmotionup", "error", "x").is_none());
+        *LAST_RIFE_ERROR.lock().unwrap() = Some("cause".into());
+        assert_eq!(with_rife_cause("base".into()), "base (cause)");
+        assert_eq!(with_rife_cause("base".into()), "base");
     }
 
     #[test]

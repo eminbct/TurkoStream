@@ -170,6 +170,29 @@ pub fn plausible(s: &Segment, duration: f64) -> bool {
     }
 }
 
+/// How long an online intro may be, and how much of the episode it may reach into.
+const ONLINE_INTRO: std::ops::RangeInclusive<f64> = 15.0..=180.0;
+const ONLINE_INTRO_BY: f64 = 0.5;
+
+/// Whether an intro from an online database has an intro's shape in an episode
+/// of `duration` seconds: 15 to 180 s long and over within the first half.
+#[must_use]
+pub fn online_intro_fits(s: &Segment, duration: f64) -> bool {
+    ONLINE_INTRO.contains(&(s.end - s.start)) && s.start >= 0.0 && s.end <= duration * ONLINE_INTRO_BY
+}
+
+/// Whether `s` may be offered with nothing else behind it. Music in one
+/// episode's own sound is no proof of an opening: a long scene with a score
+/// looks the same. A database answer that nothing ties to this cut (`Low`) is
+/// not either. Both only back or bound an intro that another source found.
+fn stands_alone(s: &Segment) -> bool {
+    match (s.kind, s.source) {
+        (Kind::Intro, Source::AudioVisual) => false,
+        (Kind::Intro, Source::SkipDb | Source::IntroDb | Source::TheIntroDb | Source::AniSkip) => s.confidence > Confidence::Low,
+        _ => true,
+    }
+}
+
 fn agree(a: &Segment, b: &Segment) -> bool {
     let start_ok = (a.start - b.start).abs() <= 3.0;
     // An implied end ("to the end") says nothing about where it ends.
@@ -221,9 +244,15 @@ pub fn merge(cands: &[Segment], duration: f64) -> Vec<Segment> {
                 s
             })
             .collect();
-        if v.is_empty() {
+        // Without a source that stands alone there is no segment. With one, a
+        // guess counts only where it touches it; elsewhere it is about
+        // something else and may not cast doubt either.
+        let (sure, guesses): (Vec<Segment>, Vec<Segment>) = v.into_iter().partition(stands_alone);
+        if sure.is_empty() {
             continue;
         }
+        let touches = |g: &Segment| sure.iter().any(|s| g.start < s.end && s.start < g.end);
+        let v: Vec<Segment> = guesses.into_iter().filter(touches).chain(sure.iter().cloned()).collect();
         // At equal confidence, a candidate other sources independently agree
         // with beats a lone one, whatever their order of priority.
         let support = |s: &Segment| {
@@ -249,6 +278,7 @@ pub fn merge(cands: &[Segment], duration: f64) -> Vec<Segment> {
         v.sort_by(|(na, a), (nb, b)| {
             (b.source == Source::User)
                 .cmp(&(a.source == Source::User))
+                .then(stands_alone(b).cmp(&stands_alone(a)))
                 .then(weight(*nb, b).cmp(&weight(*na, a)))
                 .then(nb.cmp(na))
                 .then(b.confidence.cmp(&a.confidence))
@@ -864,6 +894,49 @@ mod tests {
 
     fn cfg() -> FlowCfg {
         FlowCfg { auto_intro: true, auto_next: true, countdown: 5.0, outro_countdown: 4.0, first_of_season_watch: false, has_next: true }
+    }
+
+    /// A 114 minute Turkish episode without subtitles or earlier episodes:
+    /// two minutes of score at 17:36 are not an opening.
+    #[test]
+    fn music_in_one_episode_is_no_intro_by_itself() {
+        use Confidence::{High, Low, Medium};
+        let d = 6840.0;
+        let music = seg(Kind::Intro, 1056.0, 1180.0, Source::AudioVisual, Medium);
+        assert!(plausible(&music, d), "only its source rules it out");
+        assert!(merge(std::slice::from_ref(&music), d).is_empty());
+        let mut f = Flow::new(merge(std::slice::from_ref(&music), d), d, cfg());
+        assert_eq!(run(&mut f, 1050.0, 1190.0).1, (View::Hidden, Cmd::None));
+        // An answer nothing ties to this cut does not turn it into one.
+        let loose = seg(Kind::Intro, 1057.0, 1181.0, Source::IntroDb, Low);
+        assert!(merge(&[music.clone(), loose], d).is_empty());
+        // The real opening is untouched by it, and is still found by each of these.
+        for (source, confidence) in [(Source::Chapter, High), (Source::Fingerprint, High), (Source::VisualFingerprint, Medium), (Source::Learned, High), (Source::User, High), (Source::SkipDb, High), (Source::IntroDb, Medium)] {
+            let real = seg(Kind::Intro, 60.0, 150.0, source, confidence);
+            assert_eq!(merge(&[music.clone(), real.clone()], d), merge(std::slice::from_ref(&real), d), "{source:?}");
+            assert_eq!(merge(&[real], d).len(), 1, "{source:?}");
+        }
+    }
+
+    /// Music that matches an intro another source found still backs it, and
+    /// never replaces its bounds.
+    #[test]
+    fn music_backs_an_intro_found_elsewhere() {
+        let d = 2700.0;
+        let music = seg(Kind::Intro, 61.0, 151.0, Source::AudioVisual, Confidence::Medium);
+        let found = seg(Kind::Intro, 60.0, 150.0, Source::VisualFingerprint, Confidence::Medium);
+        let m = merge(&[music, found], d);
+        assert_eq!((m[0].source, m[0].start, m[0].end, m[0].confidence), (Source::VisualFingerprint, 60.0, 150.0, Confidence::High));
+    }
+
+    #[test]
+    fn online_intros_need_an_intros_shape() {
+        let fits = |a: f64, b: f64, d: f64| online_intro_fits(&seg(Kind::Intro, a, b, Source::SkipDb, Confidence::High), d);
+        assert!(fits(0.0, 15.0, 2700.0) && fits(60.0, 240.0, 2700.0) && fits(1200.0, 1290.0, 2700.0));
+        assert!(!fits(0.0, 14.0, 2700.0), "too short");
+        assert!(!fits(60.0, 241.0, 2700.0), "too long");
+        assert!(!fits(1300.0, 1390.0, 2700.0), "reaches into the second half");
+        assert!(!fits(60.0, 150.0, 200.0), "longer than this file allows");
     }
 
     /// Real cases (Game of Thrones): the opening came as "Özet" from one

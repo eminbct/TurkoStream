@@ -14,7 +14,7 @@ $dir = Join-Path $PSScriptRoot "../target/motion/$(Get-Date -Format yyyyMMdd-HHm
 New-Item -ItemType Directory "$dir/profile","$dir/config" | Out-Null
 $dir = (Get-Item $dir).FullName
 $dir
-$engine = if ($env:KS_MEASURE_ENGINE) { $env:KS_MEASURE_ENGINE } else { 'auto' }
+$engine = if ($env:KS_MEASURE_ENGINE) { $env:KS_MEASURE_ENGINE } else { 'rife' }
 $quality = if ($env:KS_MEASURE_QUALITY) { $env:KS_MEASURE_QUALITY } else { 'auto' }
 $duration = if ($env:KS_MEASURE_DURATION) { [int]$env:KS_MEASURE_DURATION } else { 14 }
 $hevc804 = $env:KS_MEASURE_FIXTURE -eq 'hevc10_804'
@@ -43,7 +43,7 @@ if ($hevc804) {
 }
 @{
     volume=50; speed=1; remember_position=$false; auto_play=$true
-    motion=@{mode=$Mode; engine=$engine; quality=$quality}
+    motion=@{mode=$Mode; quality=$quality}
     window=@{x=$screen.Bounds.X+160; y=$screen.Bounds.Y+100; width=1440; height=810; fullscreen=!$Windowed}
 } | ConvertTo-Json | Set-Content "$dir/config/config.json" -Encoding UTF8
 $oldLog = $env:TURKOSTREAM_LOG
@@ -52,6 +52,7 @@ try {
     $env:TURKOSTREAM_LOG = 'debug'
     $abParts = @('sample=yes')
     if ($oldAB) { $abParts += $oldAB }
+    if ($engine -eq 'gpu') { $abParts += 'motion.engine=gpu' } # the spare engine
     if ($ResampleControl) { $abParts += 'vsync=display-resample' }
     $env:TURKOSTREAM_MOTION_AB = ($abParts -join ';')
     $launch = & "$PSScriptRoot/run-isolated.ps1" -Dir $dir -Exe $Exe -LocalClip $clip

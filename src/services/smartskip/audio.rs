@@ -373,7 +373,8 @@ pub fn find_music_runs(stats: &[FrameStats], peaks: &[f64], min_len: f64, max_le
 
 /// Single-episode intro candidate from head audio alone: sustained music run
 /// with strong start/end novelty boundaries (anime ~90 s prior boosted).
-/// Always `Confidence::Medium` (manual button) unless corroborated externally.
+/// Always `Confidence::Medium`, and never a segment by itself: `segment::merge`
+/// uses it only to back or bound an intro that another source found.
 #[must_use]
 pub fn detect_intro(stats: &[FrameStats], peaks: &[f64], anime: bool, duration: f64, content: &str, version: &str) -> Option<Segment> {
     let min_len = if anime { 60.0 } else { 20.0 };
@@ -506,6 +507,7 @@ pub fn dialogue_share(stats: &[FrameStats], a: f64, b: f64) -> Option<f32> {
 /// Decode stereo 8 kHz PCM (`mid`, `side`) from a local file or dumped slice.
 /// Single thread, below-normal priority, nothing written to disk.
 pub async fn decode_stereo(path: &str, start: Option<f64>, len: f64, concat: bool, audio_stream: Option<&str>) -> Result<(Vec<f32>, Vec<f32>), String> {
+    super::fingerprint::not_web(path)?;
     let ff = find_ffmpeg_cached().ok_or("ffmpeg yok")?;
     let mut c = cmd(&ff);
     c.kill_on_drop(true).args(["-hide_banner", "-nostdin", "-loglevel", "error"]);

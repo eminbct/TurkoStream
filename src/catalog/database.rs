@@ -1,10 +1,12 @@
 // TurkoStream: taken from Cloudstream-Desktop-App (Rust Edition) src-tauri/src/database.rs @4ebc128.
 // Use permitted per docs/PERMISSIONS.md; modifications are listed in THIRD_PARTY.md.
-use super::models::{PluginManifest, RepositoryEntry, RepositoryManifest, SearchHistoryItem, WatchHistoryItem, WatchlistItem};
+use super::models::{PluginManifest, Profile, RepositoryEntry, RepositoryManifest, SearchHistoryItem, WatchHistoryItem, WatchlistItem};
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+mod sync;
 
 /// One installed plugin file, keyed by its repo-scoped plugin key.
 #[derive(Debug, Clone, Default)]
@@ -28,9 +30,28 @@ pub struct InstalledRecord {
     pub info_sig: Option<String>,
 }
 
+/// One installed Stremio addon. Its address holds the user's keys and is not
+/// here: it is sealed in `source_secrets`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StremioAddon {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub manifest_json: String,
+    pub enabled: bool,
+    pub refreshed_at: i64,
+}
+
+/// The profile every installation has. It cannot be deleted.
+pub const DEFAULT_PROFILE: &str = "default";
+/// Name of the default profile until the user gives it one.
+pub const DEFAULT_PROFILE_NAME: &str = "Varsayılan";
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    /// Whose history and favourites are read and written.
+    profile: Arc<Mutex<String>>,
 }
 
 impl Database {
@@ -38,7 +59,7 @@ impl Database {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)?;
+        let conn = Connection::open(&db_path)?;
         let _ = conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -48,8 +69,10 @@ impl Database {
             PRAGMA cache_size = -4000;
             ",
         );
+        keep_v1_copy(&conn, &db_path);
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            profile: Arc::new(Mutex::new(DEFAULT_PROFILE.into())),
         };
         db.init_tables()?;
         Ok(db)
@@ -59,6 +82,7 @@ impl Database {
         let conn = Connection::open_in_memory()?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            profile: Arc::new(Mutex::new(DEFAULT_PROFILE.into())),
         };
         db.init_tables()?;
         Ok(db)
@@ -156,6 +180,8 @@ impl Database {
         let _ = conn.execute("ALTER TABLE repositories ADD COLUMN plugin_count INTEGER DEFAULT 0", []);
         // v2: persist custom request headers so resume can replay them
         let _ = conn.execute("ALTER TABLE downloads ADD COLUMN headers_json TEXT", []);
+        // Offline downloads: the job, without any address or key in it.
+        let _ = conn.execute("ALTER TABLE downloads ADD COLUMN job_json TEXT", []);
         // TurkoStream: repo-scoped plugin identity (see catalog::identity).
         let _ = conn.execute("ALTER TABLE installed_plugins ADD COLUMN internal_name TEXT", []);
         let _ = conn.execute("ALTER TABLE installed_plugins ADD COLUMN repo_id TEXT", []);
@@ -163,28 +189,203 @@ impl Database {
         let _ = conn.execute("ALTER TABLE installed_plugins ADD COLUMN sha256 TEXT", []);
         let _ = conn.execute("ALTER TABLE installed_plugins ADD COLUMN info_json TEXT", []);
         let _ = conn.execute("ALTER TABLE installed_plugins ADD COLUMN info_sig TEXT", []);
-
-        let _ = conn.execute_batch(
+        drop(conn);
+        self.migrate()?;
+        let _ = self.conn.lock().unwrap().execute_batch(
             "
-            CREATE INDEX IF NOT EXISTS idx_watch_history_last ON watch_history(last_watched_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_watch_history_media ON watch_history(media_id, last_watched_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_watch_history_title ON watch_history(LOWER(title));
-            CREATE INDEX IF NOT EXISTS idx_watchlist_added ON watchlist(added_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_history_profile_last ON watch_history(profile_id, last_watched_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_history_profile_title ON watch_history(profile_id, LOWER(title));
+            CREATE INDEX IF NOT EXISTS idx_watchlist_profile_added ON watchlist(profile_id, added_at DESC);
             ",
         );
+        Ok(())
+    }
 
+    /// Numbered schema steps, each applied once and whole. A build from before
+    /// step 2 cannot save progress into a newer file: `catalog-v1.db`, written
+    /// beside it before that step, is what such a build can go back to.
+    fn migrate(&self) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        // The write lock comes first, so two processes cannot both apply a step.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 1 {
+            // An addon's address holds the user's keys, so it is not here: it
+            // lives encrypted in `source_secrets`, and `host` is what is shown.
+            tx.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS stremio_addons (
+                    id TEXT PRIMARY KEY,
+                    manifest_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    manifest_json TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    added_at INTEGER NOT NULL,
+                    refreshed_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS source_secrets (
+                    key TEXT PRIMARY KEY,
+                    sealed BLOB NOT NULL
+                );
+
+                PRAGMA user_version = 1;
+                ",
+            )?;
+        }
+        if version < 2 {
+            // SQLite cannot change a UNIQUE rule in place, so both tables are
+            // written anew. Row ids stay as they were.
+            let rows = |sql: &str| tx.query_row(sql, [], |r| r.get::<_, i64>(0));
+            let before = (rows("SELECT COUNT(*) FROM watch_history")?, rows("SELECT COUNT(*) FROM watchlist")?);
+            tx.execute_batch(
+                "
+                CREATE TABLE profiles (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    avatar_color TEXT NOT NULL,
+                    kids INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE watch_history_v2 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id TEXT NOT NULL DEFAULT 'default',
+                    media_id TEXT NOT NULL,
+                    provider_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    poster_url TEXT,
+                    episode_num INTEGER,
+                    season_num INTEGER,
+                    episode_name TEXT,
+                    position_ms INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    last_watched_at INTEGER NOT NULL,
+                    is_completed INTEGER DEFAULT 0,
+                    UNIQUE(profile_id, media_id, episode_num, season_num)
+                );
+                INSERT INTO watch_history_v2 (id, media_id, provider_id, title, poster_url, episode_num, season_num,
+                        episode_name, position_ms, duration_ms, last_watched_at, is_completed)
+                    SELECT id, media_id, provider_id, title, poster_url, episode_num, season_num,
+                        episode_name, position_ms, duration_ms, last_watched_at, is_completed FROM watch_history;
+
+                CREATE TABLE watchlist_v2 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id TEXT NOT NULL DEFAULT 'default',
+                    media_id TEXT NOT NULL,
+                    provider_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    poster_url TEXT,
+                    tv_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    score REAL,
+                    added_at INTEGER NOT NULL,
+                    UNIQUE(profile_id, media_id)
+                );
+                INSERT INTO watchlist_v2 (id, media_id, provider_id, title, poster_url, tv_type, status, score, added_at)
+                    SELECT id, media_id, provider_id, title, poster_url, tv_type, status, score, added_at FROM watchlist;
+                ",
+            )?;
+            let after = (rows("SELECT COUNT(*) FROM watch_history_v2")?, rows("SELECT COUNT(*) FROM watchlist_v2")?);
+            // Leaving here undoes the whole step.
+            anyhow::ensure!(before == after, "profile migration copied {after:?} of {before:?} rows");
+            tx.execute(
+                "INSERT INTO profiles (id, name, avatar_color, kids, created_at) VALUES (?1, ?2, '#7157D9', 0, ?3)",
+                params![DEFAULT_PROFILE, DEFAULT_PROFILE_NAME, chrono::Utc::now().timestamp()],
+            )?;
+            tx.execute_batch(
+                "
+                DROP TABLE watch_history;
+                ALTER TABLE watch_history_v2 RENAME TO watch_history;
+                DROP TABLE watchlist;
+                ALTER TABLE watchlist_v2 RENAME TO watchlist;
+                PRAGMA user_version = 2;
+                ",
+            )?;
+        }
+        if version < 3 {
+            tx.execute_batch(sync::STEP)?;
+        }
+        sync::prune(&tx);
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The profile whose history and favourites are in use.
+    pub fn active_profile(&self) -> String {
+        self.profile.lock().unwrap().clone()
+    }
+
+    /// Switches to `id`. A profile that no longer exists falls back to the default
+    /// one. Returns the one now in use.
+    pub fn use_profile(&self, id: &str) -> Result<Profile> {
+        let all = self.profiles()?;
+        let chosen = all.iter().find(|p| p.id == id).or_else(|| all.iter().find(|p| p.id == DEFAULT_PROFILE)).cloned();
+        let chosen = chosen.ok_or_else(|| anyhow::anyhow!("no default profile"))?;
+        self.profile.lock().unwrap().clone_from(&chosen.id);
+        Ok(chosen)
+    }
+
+    /// Every profile, the default one first, then oldest first.
+    pub fn profiles(&self) -> Result<Vec<Profile>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, avatar_color, kids, created_at FROM profiles ORDER BY id <> 'default', created_at, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Profile { id: r.get(0)?, name: r.get(1)?, avatar_color: r.get(2)?, kids: r.get::<_, i64>(3)? != 0, created_at: r.get(4)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Adds a profile or changes the name, colour and kids mode of one.
+    pub fn save_profile(&self, p: &Profile) -> Result<()> {
+        anyhow::ensure!(!p.id.trim().is_empty() && !p.name.trim().is_empty(), "a profile needs an id and a name");
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO profiles (id, name, avatar_color, kids, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, avatar_color = excluded.avatar_color, kids = excluded.kids",
+            params![p.id, p.name.trim(), p.avatar_color, i64::from(p.kids), p.created_at],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a profile with its history and favourites. The default one stays.
+    pub fn delete_profile(&self, id: &str) -> Result<()> {
+        anyhow::ensure!(id != DEFAULT_PROFILE, "the default profile cannot be deleted");
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM watch_history WHERE profile_id = ?1", params![id])?;
+            tx.execute("DELETE FROM watchlist WHERE profile_id = ?1", params![id])?;
+            tx.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+            tx.commit()?;
+        }
+        let mut active = self.profile.lock().unwrap();
+        if *active == id {
+            *active = DEFAULT_PROFILE.into();
+        }
         Ok(())
     }
 
     pub fn save_watch_progress(&self, item: &WatchHistoryItem) -> Result<()> {
+        self.save_watch_progress_for(&self.active_profile(), item)
+    }
+
+    /// Saves for `profile`, whichever is in use now: a video belongs to whoever
+    /// started it. Nothing is saved for a profile deleted since.
+    pub fn save_watch_progress_for(&self, profile: &str, item: &WatchHistoryItem) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "
             INSERT INTO watch_history (
                 media_id, provider_id, title, poster_url, episode_num, season_num,
-                episode_name, position_ms, duration_ms, last_watched_at, is_completed
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-            ON CONFLICT(media_id, episode_num, season_num) DO UPDATE SET
+                episode_name, position_ms, duration_ms, last_watched_at, is_completed, profile_id
+            ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+                WHERE EXISTS (SELECT 1 FROM profiles WHERE id = ?12)
+            ON CONFLICT(profile_id, media_id, episode_num, season_num) DO UPDATE SET
                 position_ms = excluded.position_ms,
                 duration_ms = excluded.duration_ms,
                 last_watched_at = excluded.last_watched_at,
@@ -204,21 +405,24 @@ impl Database {
                 item.duration_ms,
                 item.last_watched_at,
                 if item.is_completed { 1 } else { 0 },
+                profile,
             ],
         )?;
         Ok(())
     }
 
     pub fn get_watch_history(&self, limit: usize) -> Result<Vec<WatchHistoryItem>> {
+        let profile = self.active_profile();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, media_id, provider_id, title, poster_url, episode_num, season_num,
                     episode_name, position_ms, duration_ms, last_watched_at, is_completed
              FROM watch_history
+             WHERE profile_id = ?2
              ORDER BY last_watched_at DESC
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
+        let rows = stmt.query_map(params![limit as i64, profile], |row| {
             Ok(WatchHistoryItem {
                 id: Some(row.get(0)?),
                 media_id: row.get(1)?,
@@ -243,16 +447,17 @@ impl Database {
     }
 
     pub fn get_progress_for_media(&self, media_id: &str) -> Result<Option<WatchHistoryItem>> {
+        let profile = self.active_profile();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, media_id, provider_id, title, poster_url, episode_num, season_num,
                     episode_name, position_ms, duration_ms, last_watched_at, is_completed
              FROM watch_history
-             WHERE media_id = ?1
+             WHERE profile_id = ?2 AND media_id = ?1
              ORDER BY last_watched_at DESC
              LIMIT 1",
         )?;
-        let mut rows = stmt.query_map(params![media_id], |row| {
+        let mut rows = stmt.query_map(params![media_id, profile], |row| {
             Ok(WatchHistoryItem {
                 id: Some(row.get(0)?),
                 media_id: row.get(1)?,
@@ -277,16 +482,17 @@ impl Database {
     }
 
     pub fn get_media_watch_history(&self, media_id: &str, title: Option<&str>) -> Result<Vec<WatchHistoryItem>> {
+        let profile = self.active_profile();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, media_id, provider_id, title, poster_url, episode_num, season_num,
                     episode_name, position_ms, duration_ms, last_watched_at, is_completed
              FROM watch_history
-             WHERE media_id = ?1
-                OR (?2 IS NOT NULL AND LOWER(title) = LOWER(?2))
+             WHERE profile_id = ?3
+               AND (media_id = ?1 OR (?2 IS NOT NULL AND LOWER(title) = LOWER(?2)))
              ORDER BY season_num ASC, episode_num ASC",
         )?;
-        let rows = stmt.query_map(params![media_id, title], |row| {
+        let rows = stmt.query_map(params![media_id, title, profile], |row| {
             Ok(WatchHistoryItem {
                 id: Some(row.get(0)?),
                 media_id: row.get(1)?,
@@ -311,13 +517,15 @@ impl Database {
     }
 
     pub fn get_watchlist(&self) -> Result<Vec<WatchlistItem>> {
+        let profile = self.active_profile();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, media_id, provider_id, title, poster_url, tv_type, status, score, added_at
              FROM watchlist
+             WHERE profile_id = ?1
              ORDER BY added_at DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![profile], |row| {
             Ok(WatchlistItem {
                 id: Some(row.get(0)?),
                 media_id: row.get(1)?,
@@ -339,12 +547,13 @@ impl Database {
     }
 
     pub fn set_watchlist_item(&self, item: &WatchlistItem) -> Result<()> {
+        let profile = self.active_profile();
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "
-            INSERT INTO watchlist (media_id, provider_id, title, poster_url, tv_type, status, score, added_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-            ON CONFLICT(media_id) DO UPDATE SET
+            INSERT INTO watchlist (media_id, provider_id, title, poster_url, tv_type, status, score, added_at, profile_id)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(profile_id, media_id) DO UPDATE SET
                 status = excluded.status,
                 score = excluded.score,
                 poster_url = COALESCE(excluded.poster_url, watchlist.poster_url)
@@ -358,26 +567,30 @@ impl Database {
                 item.status,
                 item.score,
                 item.added_at,
+                profile,
             ],
         )?;
         Ok(())
     }
 
     pub fn remove_from_watchlist(&self, media_id: &str) -> Result<()> {
+        let profile = self.active_profile();
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM watchlist WHERE media_id = ?1", params![media_id])?;
+        conn.execute("DELETE FROM watchlist WHERE profile_id = ?2 AND media_id = ?1", params![media_id, profile])?;
         Ok(())
     }
 
     pub fn clear_watch_history(&self) -> Result<()> {
+        let profile = self.active_profile();
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM watch_history", [])?;
+        conn.execute("DELETE FROM watch_history WHERE profile_id = ?1", params![profile])?;
         Ok(())
     }
 
     pub fn remove_watch_history_item(&self, media_id: &str) -> Result<()> {
+        let profile = self.active_profile();
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM watch_history WHERE media_id = ?1", params![media_id])?;
+        conn.execute("DELETE FROM watch_history WHERE profile_id = ?2 AND media_id = ?1", params![media_id, profile])?;
         Ok(())
     }
 
@@ -476,6 +689,75 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let d = dest.to_string_lossy().replace('\'', "''");
         conn.execute_batch(&format!("VACUUM INTO '{d}'"))?;
+        Ok(())
+    }
+
+    /// A value of `source_secrets`, still encrypted (`services::secret_store`).
+    pub fn source_secret(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("SELECT sealed FROM source_secrets WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_source_secret(&self, key: &str, sealed: &[u8]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("INSERT INTO source_secrets (key, sealed) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET sealed = excluded.sealed", params![key, sealed])?;
+        Ok(())
+    }
+
+    pub fn delete_source_secret(&self, key: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM source_secrets WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// Installed Stremio addons, in the user's order.
+    pub fn stremio_addons(&self) -> Result<Vec<StremioAddon>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, name, host, manifest_json, enabled, refreshed_at FROM stremio_addons ORDER BY position, added_at, id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(StremioAddon { id: r.get(0)?, name: r.get(1)?, host: r.get(2)?, manifest_json: r.get(3)?, enabled: r.get::<_, i64>(4)? != 0, refreshed_at: r.get(5)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Adds an addon at the end, or refreshes one that is there: its place and
+    /// whether it is on stay as the user left them.
+    pub fn save_stremio_addon(&self, a: &StremioAddon, manifest_id: &str, version: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO stremio_addons (id, manifest_id, name, version, host, manifest_json, enabled, position, added_at, refreshed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, (SELECT COALESCE(MAX(position), -1) + 1 FROM stremio_addons), ?8, ?8)
+             ON CONFLICT(id) DO UPDATE SET manifest_id = excluded.manifest_id, name = excluded.name, version = excluded.version,
+                host = excluded.host, manifest_json = excluded.manifest_json, refreshed_at = excluded.refreshed_at",
+            params![a.id, manifest_id, a.name, version, a.host, a.manifest_json, a.enabled as i64, a.refreshed_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_stremio_addon_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE stremio_addons SET enabled = ?2 WHERE id = ?1", params![id, enabled as i64])?;
+        Ok(())
+    }
+
+    /// Stores the order of `ids`, all of it or none.
+    pub fn order_stremio_addons(&self, ids: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (i, id) in ids.iter().enumerate() {
+            tx.execute("UPDATE stremio_addons SET position = ?2 WHERE id = ?1", params![id, i as i64])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The addon and its sealed address go together.
+    pub fn delete_stremio_addon(&self, id: &str, secret: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM source_secrets WHERE key = ?1", [secret])?;
+        tx.execute("DELETE FROM stremio_addons WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -708,6 +990,9 @@ impl Database {
         Ok(())
     }
 
+    /// Adds a download or writes what changed about it. The address it is fetched
+    /// from and its headers are never stored: they carry access keys, and are asked
+    /// for again from the source when needed.
     pub fn upsert_download(&self, item: &DownloadDbRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -715,22 +1000,23 @@ impl Database {
             INSERT INTO downloads (
                 id, parent_id, url, source_api, media_title, episode_title,
                 season_num, episode_num, tv_type, poster_url, file_path,
-                total_bytes, downloaded_bytes, status, error_message, headers_json,
+                total_bytes, downloaded_bytes, status, error_message, job_json,
                 created_at, completed_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            ) VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
             ON CONFLICT(id) DO UPDATE SET
-                url = excluded.url,
+                url = '',
+                headers_json = NULL,
+                file_path = excluded.file_path,
                 total_bytes = excluded.total_bytes,
                 downloaded_bytes = excluded.downloaded_bytes,
                 status = excluded.status,
                 error_message = excluded.error_message,
-                headers_json = COALESCE(excluded.headers_json, downloads.headers_json),
+                job_json = excluded.job_json,
                 completed_at = excluded.completed_at
             ",
             params![
                 item.id,
                 item.parent_id,
-                item.url,
                 item.source_api,
                 item.media_title,
                 item.episode_title,
@@ -739,11 +1025,11 @@ impl Database {
                 item.tv_type,
                 item.poster_url,
                 item.file_path,
-                item.total_bytes as i64,
-                item.downloaded_bytes as i64,
+                item.total_bytes.cast_signed(),
+                item.downloaded_bytes.cast_signed(),
                 item.status,
                 item.error_message,
-                item.headers_json,
+                item.job_json,
                 item.created_at,
                 item.completed_at
             ],
@@ -751,135 +1037,44 @@ impl Database {
         Ok(())
     }
 
+    /// Every download, the newest first.
     pub fn get_all_downloads(&self) -> Result<Vec<DownloadDbRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, parent_id, url, source_api, media_title, episode_title,
+            "SELECT id, parent_id, source_api, media_title, episode_title,
                     season_num, episode_num, tv_type, poster_url, file_path,
-                    total_bytes, downloaded_bytes, status, error_message, headers_json,
+                    total_bytes, downloaded_bytes, status, error_message, job_json,
                     created_at, completed_at
              FROM downloads
-             ORDER BY created_at DESC",
+             ORDER BY created_at DESC, season_num, episode_num",
         )?;
-
         let rows = stmt.query_map([], |row| {
-            let total_bytes_raw: i64 = row.get(11)?;
-            let downloaded_bytes_raw: i64 = row.get(12)?;
-
             Ok(DownloadDbRecord {
                 id: row.get(0)?,
                 parent_id: row.get(1)?,
-                url: row.get(2)?,
-                source_api: row.get(3)?,
-                media_title: row.get(4)?,
-                episode_title: row.get(5)?,
-                season_num: row.get(6)?,
-                episode_num: row.get(7)?,
-                tv_type: row.get(8)?,
-                poster_url: row.get(9)?,
-                file_path: row.get(10)?,
-                total_bytes: total_bytes_raw.max(0) as u64,
-                downloaded_bytes: downloaded_bytes_raw.max(0) as u64,
-                status: row.get(13)?,
-                error_message: row.get(14)?,
-                headers_json: row.get(15)?,
-                created_at: row.get(16)?,
-                completed_at: row.get(17)?,
+                source_api: row.get(2)?,
+                media_title: row.get(3)?,
+                episode_title: row.get(4)?,
+                season_num: row.get(5)?,
+                episode_num: row.get(6)?,
+                tv_type: row.get(7)?,
+                poster_url: row.get(8)?,
+                file_path: row.get(9)?,
+                total_bytes: row.get::<_, i64>(10)?.max(0).cast_unsigned(),
+                downloaded_bytes: row.get::<_, i64>(11)?.max(0).cast_unsigned(),
+                status: row.get(12)?,
+                error_message: row.get(13)?,
+                job_json: row.get(14)?,
+                created_at: row.get(15)?,
+                completed_at: row.get(16)?,
             })
         })?;
-
-        let mut list = Vec::new();
-        for r in rows {
-            list.push(r?);
-        }
-        Ok(list)
-    }
-
-    pub fn get_download_by_id(&self, id: &str) -> Result<Option<DownloadDbRecord>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, parent_id, url, source_api, media_title, episode_title,
-                    season_num, episode_num, tv_type, poster_url, file_path,
-                    total_bytes, downloaded_bytes, status, error_message, headers_json,
-                    created_at, completed_at
-             FROM downloads
-             WHERE id = ?1",
-        )?;
-
-        let mut rows = stmt.query_map(params![id], |row| {
-            let total_bytes_raw: i64 = row.get(11)?;
-            let downloaded_bytes_raw: i64 = row.get(12)?;
-
-            Ok(DownloadDbRecord {
-                id: row.get(0)?,
-                parent_id: row.get(1)?,
-                url: row.get(2)?,
-                source_api: row.get(3)?,
-                media_title: row.get(4)?,
-                episode_title: row.get(5)?,
-                season_num: row.get(6)?,
-                episode_num: row.get(7)?,
-                tv_type: row.get(8)?,
-                poster_url: row.get(9)?,
-                file_path: row.get(10)?,
-                total_bytes: total_bytes_raw.max(0) as u64,
-                downloaded_bytes: downloaded_bytes_raw.max(0) as u64,
-                status: row.get(13)?,
-                error_message: row.get(14)?,
-                headers_json: row.get(15)?,
-                created_at: row.get(16)?,
-                completed_at: row.get(17)?,
-            })
-        })?;
-
-        if let Some(r) = rows.next() {
-            Ok(Some(r?))
-        } else {
-            Ok(None)
-        }
-    }
-
-    pub fn update_download_progress(
-        &self,
-        id: &str,
-        downloaded_bytes: u64,
-        total_bytes: u64,
-        status: &str,
-        error_message: Option<&str>,
-        completed_at: Option<i64>,
-    ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE downloads
-             SET downloaded_bytes = ?1,
-                 total_bytes = CASE WHEN ?2 > 0 THEN ?2 ELSE total_bytes END,
-                 status = ?3,
-                 error_message = ?4,
-                 completed_at = COALESCE(?5, completed_at)
-             WHERE id = ?6",
-            params![
-                downloaded_bytes as i64,
-                total_bytes as i64,
-                status,
-                error_message,
-                completed_at,
-                id
-            ],
-        )?;
-        Ok(())
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn delete_download(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
-        Ok(())
-    }
-
-    pub fn delete_downloads_batch(&self, ids: &[String]) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        for id in ids {
-            let _ = conn.execute("DELETE FROM downloads WHERE id = ?1", params![id]);
-        }
         Ok(())
     }
 }
@@ -888,7 +1083,6 @@ impl Database {
 pub struct DownloadDbRecord {
     pub id: String,
     pub parent_id: String,
-    pub url: String,
     pub source_api: String,
     pub media_title: String,
     pub episode_title: Option<String>,
@@ -901,16 +1095,204 @@ pub struct DownloadDbRecord {
     pub downloaded_bytes: u64,
     pub status: String,
     pub error_message: Option<String>,
-    /// JSON-serialised `HashMap<String, String>` of custom request headers.
-    /// Stored so that resume can replay auth / referer headers.
-    pub headers_json: Option<String>,
+    /// What to fetch, the choices made and how far each stage is, as JSON.
+    pub job_json: Option<String>,
     pub created_at: i64,
     pub completed_at: Option<i64>,
+}
+
+/// Before step 2 rewrites the history and favourites of an existing file, a copy
+/// of the file is left beside it. Failing to is no reason not to open: the step
+/// itself is all or nothing.
+fn keep_v1_copy(conn: &Connection, path: &std::path::Path) {
+    let one = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    let copy = path.with_file_name("catalog-v1.db");
+    if one("PRAGMA user_version") >= 2 || copy.exists() {
+        return;
+    }
+    // Asked one by one: a very old file may have only one of the tables.
+    if one("SELECT COUNT(*) FROM watch_history") + one("SELECT COUNT(*) FROM watchlist") == 0 {
+        return;
+    }
+    if let Err(e) = conn.execute("VACUUM INTO ?1", params![copy.to_string_lossy()]) {
+        eprintln!("[catalog] no copy of the old catalogue: {e}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ts-{name}-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seen(media: &str, episode: Option<i32>, position_ms: i64) -> WatchHistoryItem {
+        WatchHistoryItem {
+            id: None,
+            media_id: media.into(),
+            provider_id: "p".into(),
+            title: format!("T {media}"),
+            poster_url: None,
+            episode_num: episode,
+            season_num: episode.map(|_| 1),
+            episode_name: None,
+            position_ms,
+            duration_ms: 100_000,
+            last_watched_at: position_ms,
+            is_completed: false,
+        }
+    }
+
+    fn liked(media: &str) -> WatchlistItem {
+        WatchlistItem {
+            id: None,
+            media_id: media.into(),
+            provider_id: "p".into(),
+            title: format!("T {media}"),
+            poster_url: None,
+            tv_type: "Movie".into(),
+            status: "favorite".into(),
+            score: None,
+            added_at: 1,
+        }
+    }
+
+    fn profile(id: &str) -> Profile {
+        Profile { id: id.into(), name: id.to_uppercase(), avatar_color: "#2563A8".into(), kids: false, created_at: 10 }
+    }
+
+    /// A real v1 file: every history and favourite row comes through with its id
+    /// and values, now owned by the default profile.
+    #[test]
+    fn profiles_step_keeps_every_row_of_a_v1_file() {
+        let dir = temp("db-v2");
+        let path = dir.join("catalog.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "
+                CREATE TABLE watch_history (id INTEGER PRIMARY KEY AUTOINCREMENT, media_id TEXT NOT NULL, provider_id TEXT NOT NULL,
+                    title TEXT NOT NULL, poster_url TEXT, episode_num INTEGER, season_num INTEGER, episode_name TEXT,
+                    position_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL, last_watched_at INTEGER NOT NULL,
+                    is_completed INTEGER DEFAULT 0, UNIQUE(media_id, episode_num, season_num));
+                CREATE TABLE watchlist (id INTEGER PRIMARY KEY AUTOINCREMENT, media_id TEXT NOT NULL UNIQUE, provider_id TEXT NOT NULL,
+                    title TEXT NOT NULL, poster_url TEXT, tv_type TEXT NOT NULL, status TEXT NOT NULL, score REAL, added_at INTEGER NOT NULL);
+                PRAGMA user_version = 1;
+                ",
+            )
+            .unwrap();
+            for i in 0..500 {
+                // One film in five has no episode number.
+                let episode = (i % 5 != 0).then_some(i % 5);
+                old.execute(
+                    "INSERT INTO watch_history (media_id, provider_id, title, poster_url, episode_num, season_num, episode_name, position_ms, duration_ms, last_watched_at, is_completed)
+                     VALUES (?1, 'p', ?2, 'https://i.example/a.jpg', ?3, ?4, 'Bölüm', ?5, 90000, ?6, ?7)",
+                    params![format!("m{}", i / 5), format!("Başlık {}", i / 5), episode, episode.map(|_| 1), i * 10, 1000 + i, i % 2],
+                )
+                .unwrap();
+            }
+            for i in 0..80 {
+                old.execute(
+                    "INSERT INTO watchlist (media_id, provider_id, title, tv_type, status, score, added_at) VALUES (?1, 'p', 'F', 'Movie', 'favorite', 7.5, ?2)",
+                    params![format!("m{i}"), i],
+                )
+                .unwrap();
+            }
+            old.execute("DELETE FROM watch_history WHERE id = 7", []).unwrap();
+        }
+        let dump = |conn: &Connection, sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let n = stmt.column_count();
+            stmt.query_map([], |r| Ok((0..n).map(|i| format!("{:?}|", r.get_ref(i).unwrap())).collect())).unwrap().map(Result::unwrap).collect()
+        };
+        let history = "SELECT id, media_id, provider_id, title, poster_url, episode_num, season_num, episode_name, position_ms, duration_ms, last_watched_at, is_completed FROM watch_history ORDER BY id";
+        let favourites = "SELECT id, media_id, provider_id, title, poster_url, tv_type, status, score, added_at FROM watchlist ORDER BY id";
+        let (h, f) = {
+            let old = Connection::open(&path).unwrap();
+            (dump(&old, history), dump(&old, favourites))
+        };
+        assert_eq!((h.len(), f.len()), (499, 80));
+        for _ in 0..2 {
+            let db = Database::new(path.clone()).unwrap();
+            {
+                let conn = db.conn.lock().unwrap();
+                assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+                assert_eq!(dump(&conn, history), h);
+                assert_eq!(dump(&conn, favourites), f);
+            }
+            assert_eq!(db.get_watch_history(1000).unwrap().len(), 499);
+            assert_eq!(db.get_watchlist().unwrap().len(), 80);
+            let all = db.profiles().unwrap();
+            assert_eq!(all.iter().map(|p| (p.id.as_str(), p.name.as_str())).collect::<Vec<_>>(), [(DEFAULT_PROFILE, DEFAULT_PROFILE_NAME)]);
+        }
+        // The copy an older build can open is still a v1 file.
+        let copy = Connection::open(dir.join("catalog-v1.db")).unwrap();
+        assert_eq!(copy.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(dump(&copy, history), h);
+        drop(copy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profiles_keep_separate_progress_and_favourites() {
+        let db = Database::in_memory().unwrap();
+        db.save_profile(&profile("p2")).unwrap();
+        db.save_watch_progress(&seen("m", Some(1), 1_000)).unwrap();
+        db.set_watchlist_item(&liked("m")).unwrap();
+        db.set_watchlist_item(&liked("only-default")).unwrap();
+
+        assert_eq!(db.use_profile("p2").unwrap().id, "p2");
+        assert!(db.get_watch_history(10).unwrap().is_empty());
+        assert!(db.get_watchlist().unwrap().is_empty());
+        db.save_watch_progress(&seen("m", Some(1), 70_000)).unwrap();
+        db.set_watchlist_item(&liked("m")).unwrap();
+        assert_eq!(db.get_progress_for_media("m").unwrap().unwrap().position_ms, 70_000);
+        assert_eq!(db.get_media_watch_history("m", Some("T m")).unwrap().len(), 1);
+        // A video started before the switch still belongs to who started it.
+        db.save_watch_progress_for(DEFAULT_PROFILE, &seen("m", Some(1), 2_000)).unwrap();
+        assert_eq!(db.get_progress_for_media("m").unwrap().unwrap().position_ms, 70_000);
+        db.remove_from_watchlist("m").unwrap();
+        db.clear_watch_history().unwrap();
+
+        db.use_profile(DEFAULT_PROFILE).unwrap();
+        assert_eq!(db.get_progress_for_media("m").unwrap().unwrap().position_ms, 2_000);
+        assert_eq!(db.get_watchlist().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn default_profile_cannot_be_deleted_and_others_take_their_rows_along() {
+        let db = Database::in_memory().unwrap();
+        db.save_watch_progress(&seen("m", None, 5)).unwrap();
+        assert!(db.delete_profile(DEFAULT_PROFILE).is_err());
+        assert_eq!(db.profiles().unwrap().len(), 1);
+
+        db.save_profile(&profile("p2")).unwrap();
+        db.use_profile("p2").unwrap();
+        db.save_watch_progress(&seen("m", None, 9)).unwrap();
+        db.set_watchlist_item(&liked("m")).unwrap();
+        db.delete_profile("p2").unwrap();
+        assert_eq!(db.active_profile(), DEFAULT_PROFILE);
+        assert_eq!(db.get_watch_history(10).unwrap().iter().map(|h| h.position_ms).collect::<Vec<_>>(), [5]);
+        // Late progress of a deleted profile leaves nothing behind.
+        db.save_watch_progress_for("p2", &seen("m", Some(1), 9)).unwrap();
+        let left = |sql: &str| db.conn.lock().unwrap().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(left("SELECT COUNT(*) FROM watch_history WHERE profile_id = 'p2'"), 0);
+        assert_eq!(left("SELECT COUNT(*) FROM watchlist"), 0);
+        assert_eq!(db.use_profile("p2").unwrap().id, DEFAULT_PROFILE, "an unknown profile opens the default one");
+    }
+
+    #[test]
+    fn editing_a_profile_keeps_its_age() {
+        let db = Database::in_memory().unwrap();
+        db.save_profile(&profile("p2")).unwrap();
+        db.save_profile(&Profile { name: " Çocuk ".into(), kids: true, created_at: 99, ..profile("p2") }).unwrap();
+        let p = db.profiles().unwrap().pop().unwrap();
+        assert_eq!((p.name.as_str(), p.kids, p.created_at), ("Çocuk", true, 10));
+        assert!(db.save_profile(&Profile { name: "  ".into(), ..profile("p3") }).is_err());
+    }
 
     #[test]
     fn test_database_watch_progress() {
@@ -942,6 +1324,31 @@ mod tests {
 
         let list = db.get_watch_history(10).unwrap();
         assert_eq!(list.len(), 1);
+    }
+
+    #[test]
+    fn stremio_addons_keep_their_order_and_state() {
+        let db = Database::in_memory().unwrap();
+        let addon = |id: &str, at| StremioAddon { id: id.into(), name: id.to_uppercase(), host: "h.io".into(), manifest_json: "{}".into(), enabled: true, refreshed_at: at };
+        let ids = || db.stremio_addons().unwrap().into_iter().map(|a| a.id).collect::<Vec<_>>();
+        for id in ["a", "b", "c"] {
+            db.save_stremio_addon(&addon(id, 1), "m", "1.0").unwrap();
+            db.set_source_secret(&format!("addon:{id}"), b"x").unwrap();
+        }
+        assert_eq!(ids(), ["a", "b", "c"]);
+        db.order_stremio_addons(&["c".into(), "a".into(), "b".into()]).unwrap();
+        db.set_stremio_addon_enabled("a", false).unwrap();
+        // A refresh changes neither the place nor the switch.
+        db.save_stremio_addon(&StremioAddon { name: "Yeni".into(), ..addon("a", 9) }, "m", "2.0").unwrap();
+        assert_eq!(ids(), ["c", "a", "b"]);
+        let a = db.stremio_addons().unwrap().remove(1);
+        assert_eq!((a.name.as_str(), a.enabled, a.refreshed_at), ("Yeni", false, 9));
+        db.delete_stremio_addon("c", "addon:c").unwrap();
+        assert_eq!(ids(), ["a", "b"]);
+        assert_eq!(db.source_secret("addon:c").unwrap(), None);
+        assert!(db.source_secret("addon:a").unwrap().is_some());
+        db.save_stremio_addon(&addon("d", 1), "m", "1.0").unwrap();
+        assert_eq!(ids(), ["a", "b", "d"]);
     }
 
     #[test]
@@ -1032,6 +1439,79 @@ mod tests {
         let left = db.installed_records().unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].key, "repo:b");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file from before numbered steps keeps its rows and gains the new
+    /// tables; opening it again changes nothing.
+    #[test]
+    fn older_files_are_migrated_once_and_keep_their_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "ts-db-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("catalog.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "
+                CREATE TABLE installed_plugins (id TEXT PRIMARY KEY, name TEXT NOT NULL, version INTEGER NOT NULL, repo_url TEXT NOT NULL,
+                    file_path TEXT NOT NULL, is_enabled INTEGER DEFAULT 1, installed_at INTEGER NOT NULL);
+                INSERT INTO installed_plugins VALUES ('p', 'P', 3, 'https://example.com/r.json', 'p.cs3', 1, 100);
+                CREATE TABLE watchlist (id INTEGER PRIMARY KEY AUTOINCREMENT, media_id TEXT NOT NULL UNIQUE, provider_id TEXT NOT NULL,
+                    title TEXT NOT NULL, poster_url TEXT, tv_type TEXT NOT NULL, status TEXT NOT NULL, score REAL, added_at INTEGER NOT NULL);
+                INSERT INTO watchlist (media_id, provider_id, title, tv_type, status, added_at) VALUES ('m', 'x', 'Film', 'Movie', 'Watching', 5);
+                ",
+            )
+            .unwrap();
+        }
+        let count = |db: &Database, sql: &str| db.conn.lock().unwrap().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        for pass in 0..2 {
+            let db = Database::new(path.clone()).unwrap();
+            assert_eq!(count(&db, "PRAGMA user_version"), 3);
+            assert_eq!(count(&db, "SELECT COUNT(*) FROM watchlist WHERE title = 'Film'"), 1);
+            assert_eq!(count(&db, "SELECT version FROM installed_plugins WHERE id = 'p'"), 3);
+            assert_eq!(count(&db, "SELECT COUNT(*) FROM source_secrets"), pass);
+            if pass == 0 {
+                db.conn.lock().unwrap().execute("INSERT INTO source_secrets VALUES ('k', x'00')", []).unwrap();
+            }
+        }
+        // A file from a newer build is opened as it is.
+        Connection::open(&path).unwrap().execute_batch("PRAGMA user_version = 9").unwrap();
+        assert_eq!(count(&Database::new(path.clone()).unwrap(), "PRAGMA user_version"), 9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downloads_table_keeps_the_job_and_no_address() {
+        let dir = std::env::temp_dir().join(format!("ts_db_downloads_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("catalog.db");
+        {
+            // A row an older build left, with an address and headers in it.
+            let db = Database::new(path.clone()).unwrap();
+            db.conn.lock().unwrap().execute(
+                "INSERT INTO downloads (id, parent_id, url, source_api, media_title, tv_type, file_path, status, headers_json, created_at)
+                 VALUES ('a', 'm', 'https://cdn.example/x?token=GIZLI', 'p', 'Film', 'Movie', 'eski', 'paused', '{\"Cookie\":\"GIZLI\"}', 1)", []).unwrap();
+        }
+        let db = Database::new(path.clone()).unwrap();
+        let mut r = db.get_all_downloads().unwrap().remove(0);
+        assert_eq!((r.status.as_str(), r.job_json.as_deref(), r.total_bytes), ("paused", None, 0));
+        r.file_path = "yeni".into();
+        r.job_json = Some("{}".into());
+        r.total_bytes = 5_000_000_000;
+        db.upsert_download(&r).unwrap();
+        let back = db.get_all_downloads().unwrap().remove(0);
+        assert_eq!((back.file_path.as_str(), back.job_json.as_deref(), back.total_bytes), ("yeni", Some("{}"), 5_000_000_000));
+        let kept: (String, Option<String>) = db.conn.lock().unwrap()
+            .query_row("SELECT url, headers_json FROM downloads", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(kept, (String::new(), None));
+        db.delete_download("a").unwrap();
+        assert!(db.get_all_downloads().unwrap().is_empty());
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

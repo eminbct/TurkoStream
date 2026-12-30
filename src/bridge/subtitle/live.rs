@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::tracks::user_secondary;
 use services::{
     opensubtitles as os,
     smartskip::stream,
@@ -256,6 +257,9 @@ struct SecondaryPin {
 }
 
 fn restore_pin_record(pin: SecondaryPin) {
+    if user_secondary().is_some() {
+        return;
+    }
     if pin.mpv.get_property_string("path").ok().as_deref() == Some(pin.path.as_str())
         && pin.mpv.get::<i64>("secondary-sid").ok() == Some(pin.source_id)
     {
@@ -264,6 +268,22 @@ fn restore_pin_record(pin: SecondaryPin) {
             .mpv
             .set::<&str>("secondary-sub-visibility", &pin.prev_secondary_vis);
     }
+}
+
+/// The user took the second subtitle slot (`dual`): forget the pins without
+/// touching mpv, so their end cannot undo the user's choice.
+pub(super) fn yield_pins() {
+    SECONDARY_PIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    REFERENCE_PIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(w) = SECONDARY_WATCHER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        w.abort();
+    }
+}
+
+/// The track a hidden pin keeps demuxed now.
+pub(super) fn pinned_source() -> Option<i64> {
+    SECONDARY_PIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|p| p.source_id)
+        .or_else(|| REFERENCE_PIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|p| p.pin.source_id))
 }
 
 pub(super) fn restore_secondary_pin() {
@@ -292,7 +312,34 @@ struct ReferencePin {
 
 static REFERENCE_PIN: Mutex<Option<ReferencePin>> = Mutex::new(None);
 
+/// The embedded track a sync may need to have pinned: file, track, coordinator
+/// generation. Selecting a track makes mpv read everything it has buffered
+/// again, so it is pinned only when nothing cheaper gave a reference.
+static REFERENCE_WANTED: Mutex<Option<(String, i64, u64)>> = Mutex::new(None);
+
+pub(super) fn want_reference(path: &str, id: i64, generation: u64) {
+    *REFERENCE_WANTED.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.to_owned(), id, generation));
+}
+
+/// Pins the wanted track of `path` now.
+pub(super) fn pin_wanted_reference(m: &Arc<MpvPlayer>, path: &str) {
+    let wanted = REFERENCE_WANTED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some((_, id, generation)) = wanted.filter(|w| w.0 == path) {
+        if let Some(since) = pin_reference_sub(m, path, id, generation) {
+            tracing::debug!(id, since, "subtitle: sync reference cached");
+        }
+    }
+}
+
+fn forget_wanted_reference(generation: Option<u64>) {
+    let mut w = REFERENCE_WANTED.lock().unwrap_or_else(|e| e.into_inner());
+    if generation.is_none_or(|g| w.as_ref().is_some_and(|w| w.2 == g)) {
+        w.take();
+    }
+}
+
 pub(super) fn restore_reference_pin() {
+    forget_wanted_reference(None);
     let pin = REFERENCE_PIN.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(p) = pin {
         restore_pin_record(p.pin);
@@ -301,6 +348,7 @@ pub(super) fn restore_reference_pin() {
 
 /// Restores the reference pin only while `generation` still owns it.
 fn restore_reference_pin_of(generation: u64) {
+    forget_wanted_reference(Some(generation));
     let pin = {
         let mut guard = REFERENCE_PIN.lock().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref().is_some_and(|p| p.generation == generation) {
@@ -349,6 +397,9 @@ fn reference_pin_action(
 /// against this track's cached cues. Never takes a secondary that is in use.
 /// Returns the playback position its cached packets start from.
 pub(super) fn pin_reference_sub(m: &Arc<MpvPlayer>, path: &str, id: i64, generation: u64) -> Option<f64> {
+    if user_secondary().is_some() {
+        return None;
+    }
     let secondary = m.get_property_string("secondary-sid").unwrap_or_default();
     let translation_pinned = SECONDARY_PIN.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     let mut guard = REFERENCE_PIN.lock().unwrap_or_else(|e| e.into_inner());
@@ -405,8 +456,10 @@ pub(super) fn reference_pin_since(path: &str, id: i64) -> Option<f64> {
 /// Pin `source_id` as a hidden `secondary-sid` while an embedded translation
 /// session is active so mpv keeps demuxing and caching its packets for
 /// subsequent CacheOnly windows. Saves and restores the previous values.
-fn pin_secondary_sub(m: &Arc<MpvPlayer>, path: &str, source_id: i64) {
-    if m.get::<i64>("sid").ok() == Some(source_id) {
+pub(super) fn pin_secondary_sub(m: &Arc<MpvPlayer>, path: &str, source_id: i64) {
+    // The slot is the user's while they see a second subtitle. If it is this
+    // very track, `demuxed_now` already reads it from there.
+    if user_secondary().is_some() || m.get::<i64>("sid").ok() == Some(source_id) {
         return;
     }
     // The translation owns the secondary from here; the previous value it
@@ -668,11 +721,9 @@ impl Live {
         });
     }
 
-    fn pin_reference(&self) {
+    fn want_reference(&self) {
         let (Some(id), Some(generation)) = (self.reference_track, self.owner.generation) else { return };
-        if let Some(since) = pin_reference_sub(&self.owner.m, &self.owner.path, id, generation) {
-            tracing::debug!(id, since, "subtitle: sync reference cached");
-        }
+        want_reference(&self.owner.path, id, generation);
     }
 }
 
@@ -759,13 +810,7 @@ impl Live {
         tracks: &[TrackInfo],
     ) -> Option<SubDoc> {
         let o = self.owner.clone();
-        if !track_in_demuxer_cache_with_secondary(
-            t,
-            o.m.get::<i64>("sid").ok(),
-            o.m.get::<i64>("current-tracks/sub/ff-index").ok(),
-            o.m.get::<i64>("secondary-sid").ok(),
-            o.m.get::<bool>("secondary-sub-visibility").unwrap_or(true),
-        ) {
+        if !demuxed_now(&o.m, t) {
             return None;
         }
         let sub_ordinal = embedded_sub_ordinal(
@@ -778,9 +823,7 @@ impl Live {
             let dir = stream::TempDir::new("sub-window").ok()?;
             let alive = || {
                 o.alive()
-                    && (o.m.get::<i64>("sid").ok() == Some(id)
-                        || (o.m.get::<i64>("secondary-sid").ok() == Some(id)
-                            && !o.m.get::<bool>("secondary-sub-visibility").unwrap_or(true)))
+                    && (o.m.get::<i64>("sid").ok() == Some(id) || secondary_held(&o.m, id))
             };
             let path = stream::dump_slice(&o.m, &dir.0, start, end, &alive).ok()?;
             Some((dir, path))
@@ -994,6 +1037,35 @@ pub(super) fn track_in_demuxer_cache_with_secondary(
     primary || hidden_secondary
 }
 
+/// The user's visible second subtitle is demuxed like a hidden pin, and a dump
+/// counts it (`embedded_sub_ordinal`), so it rules out neither track.
+fn demuxed(t: &TrackInfo, sid: Option<i64>, ff: Option<i64>, secondary: Option<i64>, visible: bool, user: Option<i64>) -> bool {
+    if secondary.is_some() && secondary == user {
+        track_in_demuxer_cache_with_secondary(t, sid, ff, None, true)
+            || track_in_demuxer_cache_with_secondary(t, sid, ff, secondary, false)
+    } else {
+        track_in_demuxer_cache_with_secondary(t, sid, ff, secondary, visible)
+    }
+}
+
+/// `t` is being demuxed into mpv's cache now, as the main or second subtitle.
+pub(super) fn demuxed_now(m: &MpvPlayer, t: &TrackInfo) -> bool {
+    demuxed(
+        t,
+        m.get::<i64>("sid").ok(),
+        m.get::<i64>("current-tracks/sub/ff-index").ok(),
+        m.get::<i64>("secondary-sid").ok(),
+        m.get::<bool>("secondary-sub-visibility").unwrap_or(true),
+        user_secondary(),
+    )
+}
+
+/// `id` still is the second subtitle, hidden by a pin or shown by the user.
+pub(super) fn secondary_held(m: &MpvPlayer, id: i64) -> bool {
+    m.get::<i64>("secondary-sid").ok() == Some(id)
+        && (user_secondary() == Some(id) || !m.get::<bool>("secondary-sub-visibility").unwrap_or(true))
+}
+
 /// Whether an embedded subtitle window may be dumped from mpv's demuxer cache:
 /// only remote embedded tracks currently cached as the sole primary subtitle
 /// stream, while Audio Fusion analysis is idle, and only at start == 0 or on
@@ -1070,10 +1142,7 @@ impl Io for Live {
             } else {
                 self.finished.store(true, Ordering::Relaxed);
                 restore_secondary_pin();
-                // The reference was the primary until now (it cannot be
-                // both): it is free to pin only from here, and its cached
-                // packets were dropped with the switch.
-                self.pin_reference();
+                self.want_reference();
             }
             self.owner.post(move |_, _| {
                 if let Some(mut s) = AUTO_SESSION.get() {
@@ -1246,15 +1315,7 @@ impl Io for Live {
             }
             self.cache = Some(p);
         }
-        let cached_now = || {
-            track_in_demuxer_cache_with_secondary(
-                t,
-                m.get::<i64>("sid").ok(),
-                m.get::<i64>("current-tracks/sub/ff-index").ok(),
-                m.get::<i64>("secondary-sid").ok(),
-                m.get::<bool>("secondary-sub-visibility").unwrap_or(true),
-            )
-        };
+        let cached_now = || demuxed_now(&m, t);
         let mut in_demuxer_cache = cached_now();
         let a = (near - 2.).max(0.);
         let bounded = remote && !t.external && services::stream_caps::file_options(&path).is_some();
@@ -1532,15 +1593,7 @@ impl Io for Live {
         take_preloaded(&episode_key(&self.hint)).map(|v| v.0)
     }
     async fn search(&mut self, fit: &Fit) -> Result<Vec<SubResult>, &'static str> {
-        let path = self.owner.path.clone();
-        let hash = if path.contains("://") {
-            None
-        } else {
-            tokio::task::spawn_blocking(move || os::compute_hash(&path).ok())
-                .await
-                .ok()
-                .flatten()
-        };
+        let hash = file_hash(self.owner.path.clone(), &self.hint).await;
         if !self.current() {
             return Err("Arama iptal edildi.");
         }
@@ -1667,12 +1720,7 @@ impl Io for Live {
             return None;
         }
         self.note("Çevrilecek altyazı çevrimiçi aranıyor…");
-        let path = self.owner.path.clone();
-        let hash = if path.contains("://") {
-            None
-        } else {
-            tokio::task::spawn_blocking(move || os::compute_hash(&path).ok()).await.ok().flatten()
-        };
+        let hash = file_hash(self.owner.path.clone(), &self.hint).await;
         let query = if self.hint.query.is_empty() && fit.share_filename && !self.owner.path.contains("://") {
             os::shareable_name(&fit.release)
         } else {
@@ -1766,7 +1814,7 @@ impl Io for Live {
             .into_iter()
             .find(|t| t.ff_index.is_some_and(|i| i >= 0))
             .map(|t| t.id);
-        self.pin_reference();
+        self.want_reference();
     }
     async fn latest_tracks(&mut self) -> Vec<TrackInfo> {
         self.refresh_tracks().await.unwrap_or_default()
@@ -1881,6 +1929,18 @@ mod tests {
         // External track as hidden secondary -> false (not in main demuxer cache).
         let ext = sub_track(4, Some(14), false, true);
         assert!(!track_in_demuxer_cache_with_secondary(&ext, Some(9), None, Some(4), false));
+    }
+
+    #[test]
+    fn the_users_visible_secondary_is_a_readable_source() {
+        let main = sub_track(4, Some(14), true, false);
+        let source = sub_track(5, Some(15), false, false);
+        // Shown by the user: both the main and the second track are cached.
+        assert!(demuxed(&main, Some(4), Some(14), Some(5), true, Some(5)));
+        assert!(demuxed(&source, Some(4), Some(14), Some(5), true, Some(5)));
+        // Another track is not, and an unowned visible secondary still is not.
+        assert!(!demuxed(&sub_track(6, Some(16), false, false), Some(4), Some(14), Some(5), true, Some(5)));
+        assert!(!demuxed(&source, Some(4), Some(14), Some(5), true, None));
     }
 
     #[test]

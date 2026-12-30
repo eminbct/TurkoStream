@@ -338,20 +338,34 @@ pub fn relaunch() {
 /// Open the releases page in the default browser (no console window). Offered as
 /// a fallback when the in-app update can't be applied.
 pub fn open_release_page() {
-    let url = format!("https://github.com/{REPO}/releases");
+    open_in_browser(&format!("https://github.com/{REPO}/releases"));
+}
+
+/// Where a person gets a free TMDB key.
+pub fn open_tmdb_key_page() {
+    open_in_browser("https://www.themoviedb.org/settings/api");
+}
+
+/// Where a person makes the Discord application their presence runs under.
+pub fn open_discord_apps_page() {
+    open_in_browser("https://discord.com/developers/applications");
+}
+
+/// Only for the app's own fixed addresses: the text goes through `cmd`.
+fn open_in_browser(url: &str) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("cmd")
-            .args(["/c", "start", "", &url])
+            .args(["/c", "start", "", url])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
     // The freedesktop way in: whatever the session set as the browser. Present
     // on every desktop that ships a portal, which the file dialog already needs.
     #[cfg(unix)]
-    let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 #[cfg(test)]

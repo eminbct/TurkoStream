@@ -172,6 +172,15 @@ pub fn missing_seasons(seasons: &[i64]) -> Vec<i64> {
     (1..max).filter(|s| !regular.contains(s)).collect()
 }
 
+/// How many episodes the show has: specials (season 0) are extras next to
+/// regular seasons and are not counted, but a list of nothing else is.
+pub fn episode_count(eps: &[Ep]) -> usize {
+    match eps.iter().filter(|e| e.season != 0).count() {
+        0 => eps.len(),
+        n => n,
+    }
+}
+
 /// Episodes reached by next/previous from `i`. Regular seasons form one run
 /// (the last episode of a season leads to the first of the next); specials and
 /// season-less episodes only move within their own group, so the series finale
@@ -237,6 +246,17 @@ mod tests {
         assert_eq!(missing_seasons(&[2, 3]), vec![1]);
         assert!(missing_seasons(&[2019, 2020]).is_empty());
         assert!(missing_seasons(&[]).is_empty());
+    }
+
+    #[test]
+    fn specials_are_not_counted_as_episodes() {
+        let list = |seasons: &[i64]| -> Vec<Ep> {
+            let v: Vec<_> = seasons.iter().enumerate().map(|(i, s)| json!({ "season": s, "episode": i + 1, "data": i.to_string() })).collect();
+            parse(&json!({ "episodes": v }))
+        };
+        assert_eq!(episode_count(&list(&[0, 0, 1, 1, 2])), 3);
+        assert_eq!(episode_count(&list(&[0, 0])), 2);
+        assert_eq!(episode_count(&[]), 0);
     }
 
     #[test]
