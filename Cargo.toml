@@ -1,6 +1,6 @@
 [package]
 name = "kasmayanstream"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "TurkoStream — video player and CloudStream catalog (libmpv + Slint). Single window, frameless, GPU video."
 authors = ["Ohgawa"]
@@ -118,6 +118,8 @@ windows = { version = "0.59", features = [
     "Foundation_Collections",
     "Gaming_Input",
     "Media",
+    "Networking_Connectivity",
+    "deprecated",
     "Storage_Streams",
     "Win32_System_WinRT",
     "Win32_Foundation",

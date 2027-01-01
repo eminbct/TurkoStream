@@ -66,6 +66,18 @@ export struct ShortcutRow {
 }
 
 export global PlayerState {
+    in-out property <bool> ep-switching;
+    in-out property <string> ep-switch-title;
+    in-out property <string> ep-switch-sub;
+    in-out property <[string]> party-avatars;
+    in-out property <int> party-avatar-extra;
+    in-out property <int> party-join-tick;
+    in-out property <string> party-action-msg;
+    in-out property <int> party-action-tick;
+    in-out property <bool> motion-active;
+    in-out property <string> motion-chip-text;
+    in-out property <int> motion-chip-tick;
+
     // --- Player state (pushed from Rust) ---
     in-out property <bool> playing;
     // Bumped each time the user toggles pause on a loaded file; `flash-play` is the state it landed in.

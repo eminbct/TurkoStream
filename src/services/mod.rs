@@ -12,6 +12,7 @@ pub mod mkv_cues;
 pub mod motion;
 #[cfg(test)]
 mod motion_frc_test;
+pub mod net_status;
 pub mod opensubtitles;
 pub mod playback;
 pub mod playlist;
@@ -20,6 +21,7 @@ pub mod settings;
 pub mod silero;
 pub mod smartskip;
 pub mod stream_caps;
+pub mod sub_providers;
 pub mod sub_sync;
 pub mod subtitle_extract;
 pub mod translate;

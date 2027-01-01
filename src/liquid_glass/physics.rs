@@ -22,7 +22,7 @@ impl Spring {
         Self { x, v: 0.0 }
     }
 
-    pub fn snap(&mut self, target: f32) {
+    pub const fn snap(&mut self, target: f32) {
         self.x = target;
         self.v = 0.0;
     }
@@ -66,9 +66,14 @@ pub fn step_spring(s: &mut Spring, target: f32, params: SpringParams, dt: f32) -
     !settled
 }
 
-/// Exact spring presets from `engine.ts` (`SPRINGS`) and `controls/glass/physics.ts`.
+/// UI reference springs and original lens presets from `engine.ts` (`SPRINGS`) and `controls/glass/physics.ts`.
 pub mod springs {
     use super::SpringParams;
+
+    // Unit mass. Slint's matching period is 2π/√380 ≈ 322 ms.
+    pub const UI_STIFFNESS: f32 = 380.0;
+    pub const INTERACTION: SpringParams = SpringParams { omega: 19.493_59, zeta: 0.86 };
+    pub const SCROLL: SpringParams = SpringParams { omega: INTERACTION.omega, zeta: 1.0 };
 
     pub const PRESS: SpringParams = SpringParams { omega: 16.0, zeta: 0.6 };
     pub const HOVER_X: SpringParams = SpringParams { omega: 17.0, zeta: 0.42 };
@@ -381,6 +386,48 @@ pub fn quantize_light_aim(dx: f32, dy: f32, prev_aim: i32) -> (i32, [f32; 2]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retargeting_preserves_position_and_velocity_then_settles() {
+        for params in [springs::INTERACTION, springs::SCROLL, springs::SLIDE] {
+            let mut spring = Spring::new(0.0);
+            let dt = 1.0 / 240.0;
+            for _ in 0..12 {
+                step_spring(&mut spring, 1.0, params, dt);
+            }
+            let before = spring;
+            assert!(before.v > 0.0);
+            step_spring(&mut spring, -1.0, params, 0.0);
+            assert!((spring.x - before.x).abs() < 1e-6);
+            assert!((spring.v - before.v).abs() < 1e-5);
+            step_spring(&mut spring, -1.0, params, dt);
+            assert!(spring.x > before.x, "reversal must carry momentum");
+            for _ in 0..480 {
+                if !step_spring(&mut spring, -1.0, params, dt) {
+                    break;
+                }
+            }
+            assert_eq!((spring.x, spring.v), (-1.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn scroll_accumulates_without_overshoot_at_high_refresh_rates() {
+        assert!(springs::SCROLL.omega.mul_add(springs::SCROLL.omega, -springs::UI_STIFFNESS).abs() < 0.001);
+        for hz in [60, 120, 144, 165, 240] {
+            let mut spring = Spring::new(0.0);
+            let mut target = 0.0;
+            for frame in 0..2 * hz {
+                if frame < 3 {
+                    target += 60.0;
+                }
+                let prev = spring.x;
+                step_spring(&mut spring, target, springs::SCROLL, 1.0 / hz as f32);
+                assert!((prev..=target).contains(&spring.x));
+            }
+            assert_eq!((spring.x, spring.v), (180.0, 0.0));
+        }
+    }
 
     #[test]
     fn spring_converges_underdamped_and_critical() {

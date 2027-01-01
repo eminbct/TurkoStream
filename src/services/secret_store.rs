@@ -8,6 +8,29 @@ use turkostream_sources::Secret;
 use crate::bridge::catalog::plugin_settings::seal;
 use crate::catalog::database::Database;
 
+/// A key the user typed, sealed for `settings.json`. Empty input: empty, the
+/// key is removed. `None`: no key by its form, or nothing here can encrypt it;
+/// it is then not kept at all.
+pub fn seal_key(input: &str) -> Option<Vec<u8>> {
+    let key = input.trim();
+    if key.is_empty() {
+        return Some(Vec::new());
+    }
+    if key.len() > 512 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    seal::seal(key.as_bytes()).filter(|b| !b.is_empty())
+}
+
+/// The key behind `seal_key`; empty when there is none or another Windows user
+/// sealed it.
+pub fn open_key(sealed: &[u8]) -> Secret {
+    if sealed.is_empty() {
+        return Secret::default();
+    }
+    seal::open(sealed).and_then(|b| String::from_utf8(b).ok()).map(Secret::new).unwrap_or_default()
+}
+
 pub struct SealedSecrets(pub Database);
 
 impl SecretStore for SealedSecrets {
@@ -33,6 +56,18 @@ mod tests {
     use super::*;
 
     const KEY: &str = "7f3c9a51-55aa-4b1e-9d20-c0ffee123456";
+
+    #[test]
+    fn a_settings_key_is_sealed_and_comes_back() {
+        let sealed = seal_key(&format!("  {KEY}\n")).unwrap();
+        assert!(!sealed.windows(KEY.len()).any(|w| w == KEY.as_bytes()));
+        let s = crate::services::settings::PlayerSettings { subsource_sealed: sealed.clone(), ..Default::default() };
+        assert!(!serde_json::to_string(&s).unwrap().contains(KEY));
+        assert_eq!(open_key(&sealed).expose(), KEY);
+        assert_eq!(seal_key("  "), Some(Vec::new()));
+        assert!(seal_key("iki kelime").is_none() && seal_key("anahtarı").is_none() && seal_key(&"x".repeat(600)).is_none());
+        assert!(open_key(&[]).is_empty() && open_key(KEY.as_bytes()).is_empty());
+    }
 
     #[test]
     fn secrets_come_back_and_are_never_plain_on_disk() {

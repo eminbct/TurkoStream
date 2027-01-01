@@ -13,10 +13,11 @@ import "fonts/Inter-ExtraBold.ttf";
 import "fonts/InterDisplay-SemiBold.ttf";
 import "fonts/InterDisplay-Bold.ttf";
 
-/// Native OpenGL Liquid Glass state driven by `src/liquid_glass/` (verbatim
+/// Native OpenGL Liquid Glass state driven by `src/liquid_glass/` (adapted
 /// shaders & analytic springs from `bilalgursen/liquid-glass`, commit 240f035, MIT).
 export global GlassState {
-    in-out property <bool> gl-ready;
+    in-out property <bool> gl-available;
+    out property <bool> gl-ready: gl-available && !Ts.effects-off;
     // Live BorrowedOpenGLTexture outputs from `src/liquid_glass/gl.rs`. Only the
     // interactive lenses use GL: each refracts the control's own geometry
     // (track / tab well) and only the instance being touched shows it.
@@ -36,7 +37,8 @@ export global GlassState {
     // Interactive triggers -> Rust spring & GL controller
     callback slider-input(float, bool, float);
     callback switch-input(bool, bool);
-    callback tabs-select(int, int, float);
+    in-out property <int> tabs-owner;
+    callback tabs-select(int, int, float, int, int);
     callback pointer-move(float, float);
 }
 
@@ -45,12 +47,14 @@ export global Curves {
     out property <easing> ease-enter: cubic-bezier(0.18, 0.76, 0.24, 1);
     out property <easing> ease-exit: cubic-bezier(0.32, 0, 0.66, 1);
     out property <easing> ease-standard: cubic-bezier(0.32, 0, 0.18, 1);
-    out property <easing> spring-release: spring(0.10);
+    out property <easing> spring-release: spring(0.14);
+    out property <easing> spring-critical: spring(0);
 }
 
 export global Ts {
     out property <brush> loading-shade: @linear-gradient(160deg, #090c15a3 0%, #0b1020c4 48%, #080b12f5 100%);
-    out property <brush> hero-contrast: @linear-gradient(90deg, #070b14df 0%, #070b14c9 16%, #070b148a 36%, #070b1424 62%, #070b1400 82%);
+    out property <brush> hero-contrast: @linear-gradient(90deg, #070b14e6 0%, #070b14d1 27%, #070b148f 52%, #070b1433 76%, #070b1400 100%);
+    out property <brush> hero-top-shade: @linear-gradient(180deg, #070b1457 0%, #070b1440 35%, #070b1417 70%, #070b1400 100%);
     out property <brush> light-tail: @linear-gradient(0deg, bg 0%, bg.with-alpha(0.83) 4%, bg.with-alpha(0.5) 8%, bg.with-alpha(0.16) 12%, bg.with-alpha(0) 16%);
     out property <brush> horizon-fallback: @linear-gradient(0deg, bg 0%, bg.with-alpha(0.90) 8%, bg.with-alpha(0.63) 17%, bg.with-alpha(0.32) 26%, bg.with-alpha(0.08) 35%, bg.with-alpha(0) 42%);
     // "system" | "light" | "dark" — pushed from Rust (persisted setting).
@@ -82,9 +86,12 @@ export global Ts {
     // Text
     out property <color> text: (#17181b).mix(#f2efea, 1 - k);
     out property <color> text-2: (#17181bb0).mix(#f2efeab3, 1 - k);
-    out property <color> text-3: (#17181b7a).mix(#f2efea70, 1 - k);
-    // Glass (smoked on dark, frosted pearl on light). Low-effects: opaque.
-    out property <color> glass: low-effects ? ((#fbfaf8).mix(#1a1c20, 1 - k)) : ((#fdfcfac4).mix(#17191dc2, 1 - k));
+    out property <color> text-3: dark ? #8f8d88 : #66676a;
+    out property <color> glass: dark ? #14161ad1 : #fdfcfad9;
+    out property <brush> glass-rim-145: dark
+        ? @linear-gradient(145deg, #ffffff52 0%, #ffffff1f 35%, #ffffff0d 70%, #ffffff2e 100%)
+        : @linear-gradient(145deg, #ffffffeb 0%, #17161424 35%, #17161412 70%, #ffffff99 100%);
+    out property <color> glass-inner-shadow: #00000040;
     out property <color> glass-strong: low-effects ? ((#ffffff).mix(#202227, 1 - k)) : ((#ffffffe6).mix(#1d2024e0, 1 - k));
     out property <color> glass-line: (#1716141a).mix(#ffffff1c, 1 - k);
     out property <color> glass-hi: (#ffffffd9).mix(#ffffff17, 1 - k);
@@ -100,9 +107,12 @@ export global Ts {
     out property <color> on-accent: (#fbfaf8).mix(#111214, 1 - k);
     out property <color> primary: (#17181b).mix(#f2efea, 1 - k);
     out property <color> on-primary: (#f6f4f0).mix(#111214, 1 - k);
-    out property <color> danger: (#c93c3c).mix(#ef6b6b, 1 - k);
-    out property <color> ok: (#2f8a5e).mix(#7cc59c, 1 - k);
-    out property <color> warn: (#a5701c).mix(#e0b062, 1 - k);
+    out property <color> brand: dark ? #8fdcb4 : #17694c;
+    out property <color> brand-soft: dark ? #8fdcb424 : #17694c1a;
+    out property <color> brand-deep: dark ? #0a3d2e : #dcebe3;
+    out property <color> ok: brand;
+    out property <color> warn: dark ? #e0b062 : #875a12;
+    out property <color> danger: dark ? #ef6b6b : #b83232;
     // The ambient wash from the artwork (blurred image + tint), from Rust.
     out property <float> ambient-strength: low-effects ? 0 : (dark ? 0.55 : 0.35);
 
@@ -130,32 +140,35 @@ export global Ts {
     // Motion roles shared by the shell and player.
     out property <bool> effects-off: reduce-motion || low-effects;
     out property <length> glass-blur: effects-off ? 0px : 12px;
-    out property <duration> fast: reduce-motion ? 0ms : 110ms;
-    out property <duration> base: reduce-motion ? 0ms : 180ms;
+    out property <duration> fast: effects-off ? 0ms : 110ms;
+    out property <duration> base: effects-off ? 0ms : 180ms;
     out property <duration> med: base;
     out property <duration> slow: effects-off ? 0ms : 300ms;
     out property <float> spring-soft-damping: 0.86;
     out property <float> spring-soft-stiffness: 380;
-    out property <float> hover-scale: reduce-motion ? 1 : 1.035;
-    out property <float> press-scale: reduce-motion ? 1 : 0.975;
+    out property <float> hover-scale: effects-off ? 1 : 1.035;
+    out property <float> press-scale: effects-off ? 1 : 0.975;
 
-    out property <duration> d-press: reduce-motion ? 0ms : 90ms;
-    out property <duration> d-hover: reduce-motion ? 0ms : 160ms;
-    out property <duration> d-selection: reduce-motion ? 0ms : 220ms;
-    out property <duration> d-window: reduce-motion ? 0ms : 250ms;
+    out property <duration> d-press: effects-off ? 0ms : 105ms;
+    out property <duration> d-pointer: effects-off ? 0ms : 105ms;
+    // Period = 2π / sqrt(380) at unit mass.
+    out property <duration> d-spring: effects-off ? 0ms : 322ms;
+    out property <duration> d-hover: effects-off ? 0ms : 160ms;
+    out property <duration> d-selection: effects-off ? 0ms : 220ms;
+    out property <duration> d-window: effects-off ? 0ms : 250ms;
     out property <duration> d-window-in: effects-off ? 0ms : 190ms;
     out property <duration> d-menu-select: d-hover;
-    out property <duration> d-card-hover: reduce-motion ? 0ms : 180ms;
-    out property <duration> d-heart: reduce-motion ? 0ms : 200ms;
-    out property <duration> d-page: reduce-motion ? 0ms : low-effects ? 250ms : 280ms;
-    out property <duration> d-banner: reduce-motion ? 0ms : 480ms;
-    out property <duration> d-detail: reduce-motion ? 0ms : 250ms;
+    out property <duration> d-card-hover: effects-off ? 0ms : 180ms;
+    out property <duration> d-heart: effects-off ? 0ms : 200ms;
+    out property <duration> d-page: effects-off ? 0ms : 280ms;
+    out property <duration> d-banner: effects-off ? 0ms : 480ms;
+    out property <duration> d-detail: effects-off ? 0ms : 250ms;
     out property <duration> d-player: effects-off ? 0ms : 280ms;
-    out property <duration> d-popup: reduce-motion ? 0ms : 210ms;
+    out property <duration> d-popup: effects-off ? 0ms : 210ms;
     out property <duration> d-theme: effects-off ? 0ms : 250ms;
     // Player bars: leave slowly over the end of the idle period, return fast.
-    out property <duration> d-bar-hide: reduce-motion ? 0ms : 240ms;
-    out property <duration> d-bar-show: reduce-motion ? 0ms : 150ms;
+    out property <duration> d-bar-hide: effects-off ? 0ms : 240ms;
+    out property <duration> d-bar-show: effects-off ? 0ms : 150ms;
 
     // Theme switch: `k` is 1 for dark, 0 for light. Slint's `a.mix(b, f)` weights
     // `a` by `f` (not `b`), so every pair is written (light).mix(dark, 1 - k).
@@ -285,12 +298,12 @@ export component TsIcon {
 // and a cached soft shadow. Crisp at any DPI/size, per instance, no GL pass.
 export component Glass inherits Rectangle {
     in property <length> radius: Ts.r-lg;
-    in property <brush> fill: Ts.glass;
+    in property <brush> fill: Ts.low-effects ? Ts.surface : Ts.glass;
     in property <bool> lifted: true;
     border-radius: radius;
     background: fill;
     border-width: 1px;
-    border-color: Ts.low-effects ? Ts.glass-line : @linear-gradient(180deg, Ts.glass-rim 0%, Ts.glass-line 38%, Ts.glass-line.transparentize(0.4) 100%);
+    border-color: Ts.low-effects ? Ts.glass-line : Ts.glass-rim-145;
     drop-shadow-blur: lifted && !Ts.low-effects ? 24px : 0px;
     drop-shadow-offset-y: lifted && !Ts.low-effects ? 8px : 0px;
     drop-shadow-color: lifted ? Ts.shadow : transparent;
@@ -312,12 +325,15 @@ export component Presence inherits Rectangle {
     width: 0px; height: 0px;
     in property <bool> active;
     in property <duration> timing: Ts.d-popup;
+    property <bool> instant: Ts.effects-off || root.timing == 0ms;
     property <float> travel: root.active ? 1 : 0;
-    animate travel { duration: Ts.reduce-motion ? 0ms : root.timing; easing: root.active ? Curves.ease-enter : Curves.ease-exit; }
-    out property <float> progress: Ts.reduce-motion || root.timing == 0ms ? (root.active ? 1 : 0) : root.travel;
+    animate travel { duration: root.instant ? 0ms : min(Ts.d-hover, root.timing); easing: root.active ? Curves.ease-enter : Curves.ease-exit; }
+    property <float> grow: root.active ? 1 : 0;
+    animate grow { duration: root.instant ? 0ms : Ts.d-spring; easing: Curves.spring-release; }
+    out property <float> progress: root.instant ? (root.active ? 1 : 0) : root.travel;
     out property <bool> mounted: root.progress > 0 || root.active;
-    out property <float> scale: Ts.reduce-motion ? 1 : 0.965 + 0.035 * root.progress;
-    out property <length> lift: Ts.reduce-motion ? 0px : Ts.space-2 * (1 - root.progress);
+    out property <float> scale: root.instant ? 1 : 0.965 + 0.035 * root.grow;
+    out property <length> lift: root.instant ? 0px : Ts.space-2 * (1 - root.grow);
 }
 
 // A content swap during an entrance keeps the current progress. Alternating
@@ -390,7 +406,7 @@ export component Btn {
     // Glass optics (liquid-glass `GlassButton`: swells under the pointer, compresses
     // when pressed). Only the plate scales: scaling the label made femtovg
     // re-rasterize it, which read as the text turning bold on hover.
-    property <bool> optic: (root.glass || root.kind == "primary") && !Ts.low-effects;
+    property <bool> optic: (root.glass || root.kind == "primary") && !Ts.effects-off;
     property <bool> live: root.enabled && !root.busy;
     property <float> swell: Ts.effects-off || !root.live ? 1.0 : (ta.pressed ? Ts.press-scale : (ta.has-hover ? 1.025 : 1.0));
     ta := TouchArea {
@@ -423,11 +439,12 @@ export component Btn {
             animate background { duration: Ts.fast; }
         }
         // Pointer light: a soft caustic that follows the cursor across the glass.
-        if root.optic && ta.has-hover && !Ts.reduce-motion: Rectangle {
+        if root.optic && root.live && ta.has-hover: Rectangle {
             width: parent.height * 2.4;
             height: self.width;
             x: ta.mouse-x - self.width / 2;
             y: ta.mouse-y - self.height / 2;
+            animate x, y { duration: Ts.d-pointer; easing: Curves.spring-critical; }
             background: @radial-gradient(circle, (#ffffff).with-alpha(Ts.dark ? (ta.pressed ? 0.16 : 0.10) : (ta.pressed ? 0.45 : 0.32)) 0%, #ffffff00 70%);
         }
         // Lower rim: the second edge of a thick pane, light leaking out underneath.
@@ -470,17 +487,17 @@ export component CaptionArea inherits TouchArea {
     property <length> origin-y;
     pointer-event(e) => {
         if (e.kind == PointerEventKind.down) {
-            root.armed = !root.fullscreen && e.button == PointerEventButton.left;
+            root.armed = e.button == PointerEventButton.left;
             root.origin-x = self.mouse-x;
             root.origin-y = self.mouse-y;
         } else if (e.kind == PointerEventKind.move) {
-            if (root.armed && self.pressed && !root.fullscreen && max(abs(self.mouse-x - root.origin-x), abs(self.mouse-y - root.origin-y)) >= 6px) {
+            if (root.armed && self.pressed && max(abs(self.mouse-x - root.origin-x), abs(self.mouse-y - root.origin-y)) >= 6px) {
                 root.armed = false;
                 root.drag();
             }
         } else { root.armed = false; }
     }
-    double-clicked => { if (!root.fullscreen) { root.maximize(); } }
+    double-clicked => { root.maximize(); }
     @children
 }
 
@@ -632,7 +649,8 @@ export component Segmented {
     in property <int> index;
     callback picked(int);
     property <bool> use-gl: GlassState.gl-ready && !Ts.low-effects && root.options.length > 1;
-    property <bool> active-here;
+    property <int> ticket;
+    property <bool> active-here: root.ticket > 0 && root.ticket == GlassState.tabs-owner;
     height: 36px;
     preferred-width: srow.preferred-width;
     Rectangle {
@@ -662,8 +680,13 @@ export component Segmented {
             border-color: (i == root.index && !(root.use-gl && root.active-here && GlassState.tabs-travel > 0.05)) ? Ts.glass-line : transparent;
             animate background, border-color { duration: Ts.fast; }
             function pick() {
-                root.active-here = true;
-                GlassState.tabs-select(i, root.options.length, root.width / 1px);
+                if root.use-gl {
+                    if !root.active-here {
+                        GlassState.tabs-owner += 1;
+                        root.ticket = GlassState.tabs-owner;
+                    }
+                    GlassState.tabs-select(i, root.options.length, root.width / 1px, root.ticket, root.index);
+                }
                 root.picked(i);
             }
             sta := TouchArea { mouse-cursor: pointer; clicked => { parent.pick(); } }
@@ -842,8 +865,8 @@ export component HorizontalScroll inherits TouchArea {
     property <length> target;
     property <length> position;
     property <bool> direct;
-    out property <length> offset: clamp(position, 0px, limit);
-    animate position { duration: root.direct ? 0ms : Ts.med; easing: Curves.ease-enter; }
+    out property <length> offset: clamp(Ts.effects-off ? root.target : root.position, 0px, limit);
+    animate position { duration: root.direct || Ts.effects-off ? 0ms : Ts.d-spring; easing: Curves.spring-critical; }
 
     public function go(to: length, instant: bool) {
         root.direct = instant;
@@ -863,15 +886,21 @@ export component HorizontalScroll inherits TouchArea {
             root.go(root.offset, true);
         }
     }
-    property <bool> reduced: Ts.reduce-motion;
+    property <bool> reduced: Ts.effects-off;
     changed reduced => { if root.reduced { root.go(root.target, true); } }
     public function wheel(dx: length, dy: length, shift: bool) -> bool {
         if abs(dx) <= abs(dy) && !shift && !root.vertical-wheel { return false; }
-        return root.move-by(abs(dx) > abs(dy) ? -dx : -dy);
+        // Slint 1.19 winit maps LineDelta to 60 logical px. PixelDelta has
+        // no source flag here. Keep diagonal and fractional samples direct.
+        return root.move-by(abs(dx) > abs(dy) ? -dx : -dy, dx == 0px || dy == 0px);
     }
-    function move-by(delta: length) -> bool {
+    function move-by(delta: length, single-axis: bool) -> bool {
         if clamp(root.offset + delta, 0px, root.limit) == root.offset { return false; }
-        root.go(root.offset + delta, true);
+        if single-axis && abs(delta) >= 60px && abs(delta - round(delta / 60px) * 60px) < 0.01px {
+            root.step(delta);
+        } else {
+            root.go(root.offset + delta, true);
+        }
         return true;
     }
     scroll-event(e) => {

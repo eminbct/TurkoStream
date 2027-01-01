@@ -28,7 +28,7 @@ use crate::services::motion::{
 };
 use crate::services::video::VideoService;
 use crate::state::{AppState, MpvState};
-use crate::{MainWindow, MotionState};
+use crate::{MainWindow, MotionState, PlayerState};
 
 const LABEL: &str = "@kmotion";
 /// GPU downscale to the screen's size in front of `LABEL`.
@@ -648,6 +648,45 @@ fn settings(app: &AppState) -> MotionSettings {
     s
 }
 
+// Filter cadence, never a claim about frames presented on the display.
+fn motion_chip_label(src_fps: f64) -> &'static str {
+    match src_fps {
+        23.9..=24.1 => "Akıcı · 24 → 48",
+        24.9..=25.1 => "Akıcı · 25 → 50",
+        29.9..=30.1 => "Akıcı · 30 → 60",
+        _ => "Akıcı · 2×",
+    }
+}
+
+// The governor can verify a gain before it reaches 2×. Require generated
+// frames as well as a filter rate within 4% of double the source cadence.
+fn confirmed_double(status: Option<&mo::RifeStatus>, source: f64, output: f64) -> bool {
+    status.is_some_and(|n| n.state == "working" && n.made > 0)
+        && source > 0.0 && (output / source - 2.0).abs() <= 0.08
+}
+
+fn show_motion_chip(ui: &MainWindow, label: &str) {
+    let state = ui.global::<PlayerState>();
+    if state.get_motion_active() { return; }
+    state.set_motion_chip_text(label.into());
+    state.set_motion_active(true);
+    state.set_motion_chip_tick(state.get_motion_chip_tick().wrapping_add(1));
+}
+
+fn clear_motion_chip(ui: &MainWindow) {
+    let state = ui.global::<PlayerState>();
+    state.set_motion_active(false);
+    state.set_motion_chip_text(slint::SharedString::default());
+}
+
+// Use the actual target: the fallback engine may follow the display refresh rate.
+fn rate_summary(source: f64, target: f64) -> String {
+    if !source.is_finite() || source <= 0.0 || !target.is_finite() || target <= 0.0 {
+        return String::new();
+    }
+    format!("{source:.0} → {target:.0} fps")
+}
+
 fn rate_label(rate: f64) -> String {
     if !rate.is_finite() || rate <= 0.0 { return "—".into(); }
     let value = format!("{rate:.3}");
@@ -863,6 +902,7 @@ impl Rt {
 
         let active = self.applied.is_some();
         ms.set_active(active);
+        ms.set_rate_summary(rate_summary(self.src.reported_fps, self.plan.target_fps).into());
         ms.set_source(rate_label(self.src.reported_fps).into());
         ms.set_target(if active { rate_label(self.plan.target_fps) } else { "Orijinal".into() }.into());
         ms.set_measured(rate_label(measured).into());
@@ -878,7 +918,11 @@ impl Rt {
         };
         ms.set_backend(backend.into());
         ms.set_spare(active && self.plan.is_gpu());
-        ms.set_verified(active && self.governor.as_ref().is_some_and(|g| g.verified));
+        let verified = active && self.governor.as_ref().is_some_and(|g| g.verified);
+        ms.set_verified(verified);
+        if !verified || Mode::parse(&s.mode) == Mode::Off {
+            clear_motion_chip(ui);
+        }
         ms.set_note(self.plan.note.as_str().into());
     }
 }
@@ -1361,6 +1405,18 @@ fn tick() {
             let q = g.quality;
             let automatic = g.automatic();
             let cache_now = g.worth_caching();
+            if g.verified && rt.file_loaded && rt.pending_off.is_none()
+                && matches!(v, Verdict::Verified | Verdict::Hold)
+            {
+                if let Some(ui) = rt.ctx.as_ref().and_then(|c| c.ui.upgrade()) {
+                    if gpu.is_some() {
+                        // GPU Motion follows the display clock, with no fixed ratio.
+                        show_motion_chip(&ui, "Akıcı · GPU");
+                    } else if confirmed_double(rife.as_ref(), g.source(), cur.out_fps) {
+                        show_motion_chip(&ui, motion_chip_label(rt.src.reported_fps));
+                    }
+                }
+            }
             match v {
                 Verdict::Hold => {
                     if cache_now && automatic {
@@ -1473,6 +1529,7 @@ pub(crate) fn absorb_load() -> bool {
 /// A file can change both the decoder and the surface format. Discard its old
 /// labelled chain before deciding the new feed at playback restart.
 pub(crate) fn on_file_loaded() {
+    with_ui(clear_motion_chip);
     tracing::debug!("motion: file loaded");
     let rm = RT.with_borrow_mut(|rt| {
         rt.cancel_in_flight();
@@ -1514,6 +1571,7 @@ pub(crate) fn on_file_loaded() {
 /// The file ended: the filter, its planned rate and the governor go with it,
 /// so nothing (interpolation, Vision's start tier) reads the old file's Motion.
 pub(crate) fn on_end_file() {
+    with_ui(clear_motion_chip);
     let rm = RT.with_borrow_mut(|rt| {
         rt.cancel_in_flight();
         rt.file_loaded = false;
@@ -1641,6 +1699,7 @@ pub(crate) fn on_filter_error(text: &str) {
         Some((mpv, applied, Some(note)))
     });
     if let Some((mpv, applied, note)) = handled {
+        with_ui(clear_motion_chip);
         if let (Some(mpv), Some(a)) = (mpv, applied) {
             io::exec(&mpv, move |m| a.remove(m));
         }
@@ -1734,6 +1793,7 @@ fn update(app: &Arc<AppState>, key: &str, value: &str) {
         rt.pending_off = None;
         if let Some(ui) = rt.ctx.as_ref().and_then(|c| c.ui.upgrade()) {
             ui.global::<MotionState>().set_mode(mode.id().into());
+            if mode == Mode::Off { clear_motion_chip(&ui); }
         }
         // A quick off/on should keep the live filter, decoder and learned
         // quality instead of tearing down and warming up the same chain.
@@ -1783,6 +1843,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn motion_chip_requires_generated_frames_and_double_cadence() {
+        let mut report = mo::RifeStatus { state: "working".into(), ..Default::default() };
+        assert!(!confirmed_double(None, 24.0, 48.0));
+        assert!(!confirmed_double(Some(&report), 24.0, 48.0));
+        report.made = 10;
+        assert!(!confirmed_double(Some(&report), 24.0, 38.0));
+        assert!(confirmed_double(Some(&report), 23.976, 47.95));
+    }
+
+    #[test]
+    fn motion_chip_labels_nominal_source_rates() {
+        for (fps, label) in [
+            (23.976, "Akıcı · 24 → 48"), (24.0, "Akıcı · 24 → 48"),
+            (25.0, "Akıcı · 25 → 50"), (29.97, "Akıcı · 30 → 60"),
+            (30.0, "Akıcı · 30 → 60"), (0.0, "Akıcı · 2×"),
+            (f64::NAN, "Akıcı · 2×"), (50.0, "Akıcı · 2×"),
+        ] {
+            assert_eq!(motion_chip_label(fps), label);
+        }
+    }
+
+    #[test]
     fn release_names_tell_hdr_from_sdr() {
         assert_eq!(named_hdr("Film.2026.1080p.BluRay.DV.HDR10+.x265.mkv"), Some(true));
         assert_eq!(named_hdr("Film%202026%202160p%20SDR%20HEVC"), Some(false));
@@ -1827,6 +1909,17 @@ mod tests {
         assert!(needs_memory(fit, None, true), "4K shrunk by the filter");
         assert!(needs_memory(None, None, false), "sharing is off");
         assert!(!needs_memory(fit, fit, false), "the filter downloads the shrunk frame itself");
+    }
+
+    #[test]
+    fn motion_panel_rounds_only_the_summary_and_keeps_the_actual_target() {
+        assert_eq!(rate_summary(23.976, 47.952), "24 → 48 fps");
+        assert_eq!(rate_summary(25.0, 50.0), "25 → 50 fps");
+        assert_eq!(rate_summary(29.97, 59.94), "30 → 60 fps");
+        assert_eq!(rate_summary(23.976, 59.94), "24 → 60 fps");
+        assert_eq!(rate_label(47.952), "47.952 fps");
+        assert!(rate_summary(0.0, 60.0).is_empty());
+        assert!(rate_summary(24.0, f64::NAN).is_empty());
     }
 
     #[test]

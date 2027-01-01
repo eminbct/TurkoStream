@@ -1,7 +1,7 @@
 //! The visible second subtitle ("İkincil altyazı (üst)"): mpv's
 //! `secondary-sid` when the user, or the language kept from their last pick,
 //! chose it. The hidden pins of `live` use the same mpv slot, so whoever is
-//! recorded in `tracks::user_secondary` owns it and the pins step aside.
+//! recorded in `tracks::user_secondary` regains it after a cache-only read.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -30,13 +30,11 @@ fn lang_of(t: &TrackInfo) -> Option<String> {
 }
 
 /// Tracks that can be the second line: text only (mpv draws bitmap ones at
-/// their own place, over the main subtitle), never the main track, and not the
-/// translation file, which is replaced while it grows.
+/// their own place, over the main subtitle), never the main track.
 fn selectable(t: &TrackInfo, sid: Option<i64>) -> bool {
     t.track_type == "sub"
         && Some(t.id) != sid
         && is_text_sub_codec(&t.codec)
-        && !(t.external && is_translation_output(&t.external_filename))
 }
 
 /// The track for the kept language. `None` while there is no main subtitle or
@@ -57,7 +55,7 @@ fn by_language(tracks: &[TrackInfo], sid: Option<i64>, lang: &str, prefer: [Opti
         .into_iter()
         .flatten()
         .find(|id| fits.iter().any(|t| t.id == *id))
-        .or_else(|| fits.first().map(|t| t.id))
+        .or_else(|| fits.iter().min_by_key(|t| t.external && is_translation_output(&t.external_filename)).map(|t| t.id))
 }
 
 /// Which second subtitle belongs on screen now.
@@ -76,6 +74,8 @@ fn show(m: &MpvPlayer, id: i64) -> bool {
     }
     set_user_secondary(Some(id));
     live::yield_pins();
+    // Ignore ASS positioning that would put both tracks on the bottom line.
+    let _ = m.set::<&str>("secondary-sub-ass-override", "strip");
     let _ = m.set("secondary-sub-scale", SCALE);
     let done = m.set::<&str>("secondary-sub-visibility", "yes").is_ok()
         && (m.get::<i64>("secondary-sid").ok() == Some(id) || m.set::<&str>("secondary-sid", &id.to_string()).is_ok())
@@ -96,6 +96,7 @@ fn hide(m: &MpvPlayer) {
 /// A new file: mpv keeps `secondary-sid` as a number across loads, and the
 /// same number is another track there.
 pub(crate) fn reset(m: &MpvPlayer) {
+    live::yield_pins();
     BY_HAND.store(false, Ordering::SeqCst);
     set_user_secondary(None);
     m.set::<&str>("secondary-sid", "no").log_err("reset secondary subtitle");
@@ -105,6 +106,7 @@ pub(crate) fn reset(m: &MpvPlayer) {
 /// Bring the slot in line with the tracks there are now. Changes nothing when
 /// it already is, so the track event its own change raises ends here.
 pub(crate) fn sync(m: &MpvPlayer, app: &Arc<AppState>) {
+    if live::secondary_borrowed() { return; }
     let lang = app.with(|s, _| s.secondary_sub_lang.clone()).unwrap_or_default();
     let (shown, by_hand) = (user_secondary(), BY_HAND.load(Ordering::SeqCst));
     if shown.is_none() && (by_hand || lang.is_empty()) {
@@ -153,7 +155,9 @@ pub(super) fn wire(ui: &MainWindow, ms: &Arc<MpvState>, app: &Arc<AppState>) {
             let id = i64::from(id);
             BY_HAND.store(true, Ordering::SeqCst);
             if id < 0 {
+                live::yield_pins();
                 hide(m);
+                let _ = m.set::<&str>("secondary-sub-visibility", "yes");
             } else if show(m, id) {
                 TracksService::refresh_after_pick(m, id);
             } else {
@@ -223,6 +227,18 @@ mod tests {
     }
 
     #[test]
+    fn translation_can_be_picked_as_the_secondary_across_updates() {
+        let mut translated = t(8, "tr", "ass");
+        translated.external = true;
+        translated.external_filename = r"C:\temp\smartskip-translation-2-3\current.ass".into();
+        let tracks = [t(1, "eng", "subrip"), translated, t(2, "tur", "subrip")];
+        assert_eq!(wanted(&tracks, Some(1), Some(8), true, "tr", None), Some(8));
+        assert_eq!(wanted(&tracks, Some(1), None, false, "tr", None), Some(2));
+        assert_eq!(wanted(&tracks[..2], Some(1), None, false, "tr", None), Some(8));
+        assert_eq!(wanted(&tracks, Some(8), Some(8), true, "", None), None);
+    }
+
+    #[test]
     fn the_language_keeps_the_shown_or_pinned_track_and_skips_signs() {
         let mut signs = t(2, "eng", "ass");
         signs.title = "Signs & Songs".into();
@@ -233,7 +249,9 @@ mod tests {
         assert_eq!(wanted(&tracks, Some(1), None, false, "en", None), Some(3));
         assert_eq!(wanted(&tracks, Some(1), None, false, "en", Some(4)), Some(4));
         assert_eq!(wanted(&tracks, Some(1), Some(3), false, "en", Some(4)), Some(3));
-        assert!(!selectable(&tracks[2], Some(1)));
+        assert!(selectable(&tracks[2], Some(1)));
+        assert_eq!(wanted(&tracks, Some(1), Some(5), true, "", None), Some(5));
+        assert!(!selectable(&tracks[2], Some(5)));
     }
 
     #[test]

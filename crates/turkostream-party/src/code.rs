@@ -58,7 +58,10 @@ impl LobbyCode {
     #[must_use]
     pub fn text(&self) -> String {
         let place = &self.place;
-        let known = place.relay.as_deref().map(|r| RELAYS.iter().position(|h| host_of(r) == host_of(h)));
+        let known = place.relay.as_deref().map(|r| {
+            let standard = Url::parse(r).is_ok_and(|url| url.scheme() == "https" && url.port().is_none() && url.path() == "/");
+            RELAYS.iter().position(|h| standard && host_of(r) == host_of(h))
+        });
         let mut b = vec![VERSION, match known {
             None => NO_RELAY,
             Some(None) => OWN_RELAY,
@@ -171,6 +174,12 @@ mod tests {
             assert_eq!(format!("{c:?}"), "LobbyCode(gizli)");
         }
         assert_eq!(code(Some("https://euc1-1.relay.n0.iroh.link./"), &[]).text().len(), 77);
+    }
+
+    #[test]
+    fn custom_port_on_a_known_relay_survives_the_code() {
+        let c = code(Some("https://euc1-1.relay.n0.iroh.link:8443/"), &[]);
+        assert_eq!(LobbyCode::parse(&c.text()).unwrap(), c);
     }
 
     #[test]

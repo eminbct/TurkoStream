@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IsIconic, PeekMessageW,
     PostMessageW, RegisterClassW, ShowWindow, MSG, PM_REMOVE, SW_SHOWNOACTIVATE, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WS_EX_TRANSPARENT, WS_POPUP, HTTRANSPARENT, IDC_ARROW, LoadCursorW, SetCursor, WM_NCHITTEST, WM_SETCURSOR,
 };
 
 pub(super) const MAXIMIZE: Duration = Duration::from_millis(220);
@@ -139,7 +139,19 @@ struct Surface {
 
 unsafe extern "system" fn ghost_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: the arguments are the ones Windows passed to this procedure.
-    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_SETCURSOR => {
+            // SAFETY: shared system cursor on the ghost's own input queue.
+            unsafe {
+                if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                    SetCursor(Some(arrow));
+                }
+            }
+            LRESULT(1)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
 }
 
 impl Surface {
@@ -153,6 +165,7 @@ impl Surface {
             CLASS.call_once(|| {
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(ghost_proc),
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                     hInstance: hinst,
                     lpszClassName: class,
                     ..Default::default()
@@ -187,6 +200,7 @@ impl Surface {
                 return None;
             }
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            pump();
             DwmFlush().ok()?;
             Some(surface)
         }
@@ -235,9 +249,22 @@ fn pump() {
 /// Let the compositor draw what was just uncloaked before the ghost goes.
 fn settle() {
     // SAFETY: no arguments; a failure only means there is nothing to wait for.
-    unsafe {
-        let _ = DwmFlush();
-        let _ = DwmFlush();
+    for _ in 0..2 {
+        pump();
+        unsafe { let _ = DwmFlush(); }
+    }
+    pump();
+}
+
+fn wait_pumping<T>(rx: &Receiver<T>, limit: Duration, mut dispatch: impl FnMut()) -> Result<T, RecvTimeoutError> {
+    let end = Instant::now() + limit;
+    loop {
+        dispatch();
+        let left = end.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left.min(Duration::from_millis(4))) {
+            Err(RecvTimeoutError::Timeout) if Instant::now() < end => continue,
+            result => return result,
+        }
     }
 }
 
@@ -246,7 +273,7 @@ fn animate(spec: &Spec, go: &Receiver<Go>, ready: &Sender<()>) {
     if ready.send(()).is_err() {
         return;
     }
-    let Ok(Go { to, opacity }) = go.recv_timeout(LIMIT) else { return };
+    let Ok(Go { to, opacity }) = wait_pumping(go, LIMIT, pump) else { return };
     let started = Instant::now();
     loop {
         if matches!(go.try_recv(), Err(TryRecvError::Disconnected)) {
@@ -268,7 +295,7 @@ fn animate(spec: &Spec, go: &Receiver<Go>, ready: &Sender<()>) {
     let host = HWND(spec.sources[0] as *mut core::ffi::c_void);
     // SAFETY: a message with no borrowed data, to a window of this process.
     let _ = unsafe { PostMessageW(Some(host), spec.message, WPARAM(spec.id), LPARAM(0)) };
-    if matches!(go.recv_timeout(LIMIT), Err(RecvTimeoutError::Timeout)) {
+    if matches!(wait_pumping(go, LIMIT, pump), Err(RecvTimeoutError::Timeout)) {
         // The UI thread never answered. Nothing may stay cloaked, so it is
         // undone from here before the ghost goes.
         tracing::warn!("window: transition was not finished, uncloaking");
@@ -284,6 +311,19 @@ fn animate(spec: &Spec, go: &Receiver<Go>, ready: &Sender<()>) {
 #[cfg(test)]
 mod tests {
     use super::{cover_rect, ease_out_quint, lerp_rect, minimized_rect, RECT};
+
+    #[test]
+    fn wait_dispatches_until_go_and_detects_disconnect() {
+        let (tx, rx) = super::mpsc::channel();
+        let mut calls = 0;
+        let got = super::wait_pumping(&rx, super::LIMIT, || {
+            calls += 1;
+            if calls == 2 { tx.send(7).unwrap(); }
+        });
+        assert_eq!(got, Ok(7));
+        drop(tx);
+        assert_eq!(super::wait_pumping(&rx, super::LIMIT, || {}), Err(super::RecvTimeoutError::Disconnected));
+    }
 
     const MONITOR: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
 

@@ -44,7 +44,8 @@ fn learn(l: &Value, result: Result<Option<bool>, stream_caps::LinkError>) -> boo
 /// What opening a lazy link said about it.
 pub(super) fn opened(l: &Value, result: Result<Option<bool>, ()>) {
     let failed = result.is_err();
-    observation(l, Some(Observation { failed, ..Observation::new(result.ok().flatten()) }));
+    let seek = result.ok().flatten().filter(|_| l["hlsVod"] != true);
+    observation(l, Some(Observation { failed, ..Observation::new(seek) }));
 }
 
 /// Asks the links nothing is known about, all at once: the next failover then
@@ -69,6 +70,7 @@ pub(super) async fn faster(links: &[Value], order: &[usize], now: f64) -> Option
         let Ok(answer) = asked else { continue };
         if learn(&links[i], answer) || sound(&links[i]) != Some(true) { continue; }
         let rate = tokio::time::timeout(Duration::from_secs(6), stream_caps::measured_rate(&spec.url, &spec.headers, spec.referer.as_deref())).await.ok().flatten();
+        if let Some(bytes) = rate { sources::note_capacity(bytes); }
         tracing::info!(to = i, kbps = rate.unwrap_or(0.0) as u64 / 1000, now_kbps = now as u64 / 1000, "slow source: alternative measured");
         if rate.is_some_and(|r| r > now * 1.5) { return Some(i); }
     }
@@ -142,7 +144,7 @@ pub(super) fn ranked_with_history(app: &Arc<AppState>, d: &Detail, idx: usize, l
         let all = sources::ranked(links, labels, None, pin.as_ref(), last.as_deref(), &ranged, &bad);
         include_seekable_alternatives(&mut order, all, &ranged, &bad);
     }
-    order.retain(|&i| !sources::not_cached(&links[i]));
+    order.retain(|&i| sources::automatic(&links[i]));
     (order, last)
 }
 
@@ -171,12 +173,105 @@ pub(super) async fn warm(app: &Arc<AppState>, ctx: &Arc<Ctx>, gen: u64, idx: usi
         st.detail.clone()
     };
     let ok = |l: &Value| link_ok(l) && matches_episode(&d, idx, l);
-    let Ok(answer) = flight.start_links(ok).await else { return };
+    let Ok(answer) = early(app, &d, idx, flight, ok, || {
+        let st = ctx.st();
+        st.detail_gen == gen && st.playing.is_none() && !st.resolving
+    }).await else { return };
     let links = dedupe_links(answer["links"].as_array().into_iter().flatten().filter(|l| ok(l)).cloned().collect());
     let alive = || { let st = ctx.st(); st.detail_gen == gen && st.playing.is_none() && !st.resolving };
     let start = std::time::Instant::now();
     let found = prepare(app, &d, idx, &links, true, alive).await.is_some();
     tracing::info!(links = links.len(), found, ms = start.elapsed().as_millis() as u64, "perf: starters asked on the detail page");
+}
+
+/// Race only ordinary CS3 URLs. The winning family includes the audio label,
+/// rendition height and transport. A newly published mirror cannot extend
+/// the short window once the previous winner proved seekable.
+pub(super) async fn early(app: &Arc<AppState>, d: &Detail, idx: usize, flight: &pipeline::Flight, valid: impl Fn(&Value) -> bool, alive: impl Fn() -> bool) -> pipeline::Reply {
+    use pipeline::Enough;
+    let mut jobs = tokio::task::JoinSet::new();
+    let mut asked = HashSet::new();
+    let mut seen = 0;
+    let mut quiet = std::time::Instant::now();
+    let mut winner = None;
+    loop {
+        if !alive() {
+            return Err("İstek durduruldu".into());
+        }
+        if flight.done() {
+            return flight.result().await;
+        }
+        let all = flight.videos();
+        if seen != all.len() {
+            seen = all.len();
+            quiet = std::time::Instant::now();
+        }
+        let links = dedupe_links(all.into_iter().filter(&valid).collect());
+        if links.is_empty() {
+            flight.video_after(seen).await;
+            continue;
+        }
+        let labels = link_labels(app, d, &links);
+        let (order, last) = ranked_with_history(app, d, idx, &links, &labels);
+        for &i in &order {
+            let l = &links[i];
+            if sources::is_lazy(l) {
+                continue;
+            }
+            let label = labels.get(i).and_then(Option::as_ref).map(|a| a.0.as_str());
+            if last.as_ref().is_some_and(|f| *f == sources::family(l, label)) && !sources::host_failed_recently(&sources::failed_host_of(l)) && sound(l) == Some(true) {
+                winner.get_or_insert_with(std::time::Instant::now);
+            }
+            if jobs.len() >= PRELOAD_LINK_TRIES || asked.len() >= MAX_ASKED || observation(l, None).is_some() || !asked.insert(sources::digest(l)) {
+                continue;
+            }
+            let link = l.clone();
+            let spec = spec_of(&link, String::new());
+            jobs.spawn(async move {
+                let result = stream_caps::probe_seek(&spec.url, &spec.headers, spec.referer.as_deref(), &AtomicBool::new(false)).await;
+                learn(&link, result);
+            });
+        }
+        let best = order.iter().filter(|&&i| !closed(&links[i])).map(|&i| sources::height_of(&links[i])).max();
+        let mut wait = match pipeline::start_now(best, flight.elapsed(), quiet.elapsed()) {
+            Enough::Yes => return Ok(flight.so_far()),
+            Enough::After(d) => d,
+            Enough::No => Duration::from_secs(3600),
+        };
+        if let Some(start) = winner {
+            wait = wait.min(Duration::from_millis(200).saturating_sub(start.elapsed()));
+            if wait.is_zero() {
+                return Ok(flight.so_far());
+            }
+        }
+        tokio::select! {
+            () = flight.video_after(seen) => {},
+            _ = jobs.join_next(), if !jobs.is_empty() => {},
+            () = tokio::time::sleep(wait) => {},
+        }
+    }
+}
+
+/// Stash only quota-free file metadata. A missing episode invalidates this
+/// candidate but never opens a second torrent or an addon URL speculatively.
+pub(super) async fn inspect_next(ctx: &Ctx, answer: &mut Value, selected: &Value) {
+    use turkostream_sources::torbox::TorBoxError;
+    if !sources::is_lazy(selected) {
+        return;
+    }
+    let result = ctx.remote.inspect(selected).await;
+    let Some(row) = answer["links"].as_array_mut().and_then(|a| a.iter_mut().find(|l| l["lazy"] == selected["lazy"])) else { return };
+    match result {
+        Ok(Some(file)) => {
+            chosen_file(row, &file);
+            row["singleFile"] = true.into();
+            row["cacheProof"] = "torbox".into();
+            row["cache"] = "ready".into();
+        }
+        Err(TorBoxError::NoEpisode | TorBoxError::NoVideo) => row["wrongEpisode"] = true.into(),
+        Err(TorBoxError::NotCached) => row["cache"] = "missing".into(),
+        _ => {}
+    }
 }
 
 /// Most links one race asks, and how long it may run while every answer so
@@ -272,6 +367,10 @@ pub(super) async fn prepare(app: &Arc<AppState>, d: &Detail, idx: usize, links: 
 
 pub(super) fn measured_cap(p: &mut Playing, full: bool) {
     p.seek_ok.insert(p.current, full);
+    if sources::is_lazy(&p.links[p.current]) {
+        p.links[p.current]["fullRange"] = full.into();
+        if p.links[p.current]["cacheProof"] == "torbox" { p.links[p.current]["singleFile"] = true.into(); }
+    }
     observation(&p.links[p.current], Some(Observation::new(Some(full))));
 }
 

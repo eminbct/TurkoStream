@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::VecDeque;
 use std::path::Path;
 
 fn track(id: i64, lang: &str, codec: &str, title: &str) -> TrackInfo {
@@ -58,15 +59,27 @@ struct Fake {
     /// Paths a proven subtitle of another language settles.
     known: Vec<&'static str>,
     judged: Vec<&'static str>,
+    /// What the background search answers, one a time; empty: there is none.
+    human: VecDeque<Human>,
+    /// No limited check of its files ends in time.
+    slow_check: bool,
+    /// Lines of a window; 0: twelve.
+    lines: usize,
+    /// The viewer seeks from 50 s back to 10 s during the first check.
+    seek_back: bool,
 }
 impl Fake {
     async fn drive(&mut self, s: &PlayerSettings, tracks: &[TrackInfo]) {
         run(self, Policy::read(s, false, false), tracks, &fit(), 0.).await;
     }
 }
+#[allow(clippy::unused_async_trait_impl, clippy::format_collect)]
 impl Io for Fake {
     fn current(&self) -> bool {
         !self.stale
+    }
+    fn near(&self) -> Option<f64> {
+        self.seek_back.then(|| if self.calls.iter().any(|c| c.starts_with("check")) { 10. } else { 50. })
     }
     fn note(&self, n: &'static str) {
         if !self.stale {
@@ -94,7 +107,7 @@ impl Io for Fake {
     async fn window(&mut self, t: &TrackInfo) -> Option<Window> {
         if self.busy.get() || self.fail_window || (self.fail_embedded && !t.external) { return None; }
         self.calls.push(format!("window {}", t.ff_index?));
-        let s = (0..12)
+        let s = (0..if self.lines == 0 { 12 } else { self.lines })
             .map(|i| {
                 format!(
                     "{}\n00:00:{i:02},000 --> 00:00:{:02},000\n<i>Example {i}</i>\n\n",
@@ -226,6 +239,20 @@ impl Io for Fake {
         self.calls.push("online".into());
         self.online.clone()
     }
+    fn start_human(&mut self, f: &Fit) -> bool {
+        assert_eq!((f.season, f.episode), (2, 4));
+        !self.human.is_empty()
+    }
+    async fn human_ready(&mut self, _wait: Duration) -> Human {
+        self.human.pop_front().unwrap_or(Human::Done)
+    }
+    async fn sync_human(&mut self, p: &Path, limit: Option<Duration>) -> Option<AutoSync> {
+        self.calls.push(format!("check {}{}", p.display(), if limit.is_some() { " soon" } else { "" }));
+        if limit.is_some() && self.slow_check {
+            return None;
+        }
+        Some(if self.unsynced.iter().any(|u| Path::new(u) == p) { AutoSync::Unverified(UNVERIFIED) } else { AutoSync::Synced(p.with_extension("synced.srt")) })
+    }
     fn prepare_reference(&mut self, _tracks: &[TrackInfo]) {
         self.reference_at.get_or_insert(self.calls.len());
     }
@@ -245,6 +272,100 @@ async fn sync_reference_is_cached_before_the_download_replaces_the_primary() {
     let mut off = Fake { candidates: vec!["first"], ..Default::default() };
     off.drive(&s, &[]).await;
     assert_eq!(off.reference_at, None);
+}
+
+fn files<const N: usize>(list: [Human; N]) -> VecDeque<Human> {
+    list.into()
+}
+
+#[tokio::test]
+async fn human_turkish_in_time_wins_over_a_translation() {
+    // The file has English text of its own; people's Turkish comes first.
+    let mut f = Fake { human: files([Human::Ready("people.srt".into())]), ..Default::default() };
+    f.drive(&settings(), &[en()]).await;
+    assert_eq!(f.calls, ["check people.srt soon", "show people.synced.srt"]);
+    assert_eq!(f.reference_at, Some(0), "cached before the check");
+    assert_eq!(f.resume.get(), f64::INFINITY, "no window follows");
+
+    // The first file is out of time, the second is not.
+    let mut f = Fake { human: files([Human::Ready("other.srt".into()), Human::Ready("people.srt".into())]), unsynced: vec!["other.srt"], ..Default::default() };
+    f.drive(&settings(), &[en()]).await;
+    assert_eq!(f.shown, ["people.synced.srt"]);
+
+    // Nothing races without the search, the timing check or a wish to translate.
+    for off in ["find", "sync", "translate now"] {
+        let mut s = settings();
+        s.smart_sub.auto_find_tr = off != "find";
+        s.smart_sub.auto_sync = off != "sync";
+        let policy = if off == "translate now" { Policy::translate_only(&s) } else { Policy::read(&s, false, false) };
+        let mut f = Fake { human: files([Human::Ready("people.srt".into())]), ..Default::default() };
+        run(&mut f, policy, &[en()], &fit(), 0.).await;
+        assert_eq!(f.shown, ["translation", "translation"], "{off}");
+        assert_eq!(f.human.len(), 1, "{off}");
+    }
+}
+
+#[tokio::test]
+async fn late_human_turkish_replaces_the_translation_once() {
+    // Not there in time: translated at once, replaced when it comes.
+    let mut f = Fake { human: files([Human::Pending, Human::Ready("people.srt".into()), Human::Ready("second.srt".into())]), ..Default::default() };
+    f.drive(&settings(), &[en()]).await;
+    assert_eq!(f.calls, ["window 14", "mt", "show translation", "mt", "show translation", "check people.srt", "show people.synced.srt"]);
+    assert_eq!(f.resume.get(), f64::INFINITY);
+
+    // It came in time but its check is long: the translation does not wait.
+    let mut f = Fake { human: files([Human::Ready("people.srt".into())]), slow_check: true, ..Default::default() };
+    f.drive(&settings(), &[en()]).await;
+    assert_eq!(f.calls[..2], ["check people.srt soon", "window 14"]);
+    assert_eq!(f.calls[f.calls.len() - 2..], ["check people.srt", "show people.synced.srt"]);
+
+    // A long window: one look while it is being translated.
+    let mut f = Fake { human: files([Human::Pending, Human::Ready("people.srt".into())]), lines: 50, ..Default::default() };
+    f.drive(&settings(), &[en()]).await;
+    assert_eq!(f.groups.len(), 2, "the rest is not translated");
+    assert_eq!(f.calls[f.calls.len() - 2..], ["check people.srt soon", "show people.synced.srt"]);
+
+    // The next window of a translation on screen is not held back.
+    let mut f = Fake { human: files([Human::Ready("people.srt".into())]), continuing: true, ..Default::default() };
+    f.drive(&settings(), &[en()]).await;
+    assert_eq!(f.calls[0], "window 14");
+    assert_eq!(f.shown.last().map(String::as_str), Some("people.synced.srt"));
+}
+
+#[tokio::test]
+async fn translation_goes_on_when_no_human_file_fits() {
+    let whole = ["window 14", "mt", "show translation", "mt", "show translation"];
+    // Out of time, unreadable, judged before, or none at all.
+    for (human, checked) in [
+        (files([Human::Pending, Human::Ready("other.srt".into())]), true),
+        (files([Human::Pending, Human::Ready("broken".into())]), false),
+        (files([Human::Pending, Human::Ready("old.srt".into())]), false),
+        (files([Human::Pending]), false),
+        (files([Human::Pending, Human::Pending]), false),
+    ] {
+        let mut f = Fake { human, unsynced: vec!["other.srt"], judged: vec!["old.srt"], ..Default::default() };
+        f.drive(&settings(), &[en()]).await;
+        assert_eq!(f.calls[..5], whole);
+        assert_eq!(f.calls[5..].iter().map(String::as_str).collect::<Vec<_>>(), if checked { vec!["check other.srt"] } else { vec![] });
+        assert_eq!(f.shown.last().map(String::as_str), Some("translation"));
+        assert_eq!(f.resume.get(), 90., "the next window is scheduled");
+    }
+
+    // The service fails: the file already refused is not measured again.
+    let mut f = Fake { human: files([Human::Ready("other.srt".into())]), unsynced: vec!["other.srt"], fail_mt: true, candidates: vec!["other.srt", "good"], ..Default::default() };
+    f.drive(&settings(), &[en()]).await;
+    assert_eq!(f.calls, ["check other.srt soon", "window 14", "mt", "search", "get other.srt", "get good", "sync", "show good"]);
+}
+
+/// The last file is refused while the window is translated: a seek back during
+/// that check is still followed.
+#[tokio::test]
+async fn a_seek_back_during_the_last_check_is_translated_from_there() {
+    let mut f = Fake { human: files([Human::Pending, Human::Ready("other.srt".into())]), unsynced: vec!["other.srt"], lines: 50, seek_back: true, ..Default::default() };
+    f.drive(&settings(), &[en()]).await;
+    assert!(f.calls.contains(&"check other.srt soon".to_owned()), "{:?}", f.calls);
+    assert_eq!(f.shown.last().map(String::as_str), Some("translation"));
+    assert_eq!(f.resume.get(), 10.);
 }
 
 fn online_en() -> TrackInfo {

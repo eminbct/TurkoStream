@@ -159,8 +159,16 @@ impl Raw {
 }
 
 /// One line without control characters: it ends up in a request header.
+/// Metadata is not a URL channel. Check before truncation and after removing
+/// invisibles so a copied link cannot be disguised as a title or display name.
+pub(crate) fn private_text(t: &str) -> bool {
+    let t: String = t.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect();
+    holds(&t, KEYS) || holds(&t, &["://", "http:", "https:", "sig=", "signature=", "hmac=", "key:",
+        "token:", "apikey:", "api-key:", "api_key:", "secret:", "sessionid=", "x-amz-", "x-goog-"])
+}
+
 fn plain(t: &str) -> bool {
-    !t.is_empty() && t.len() <= MAX_TEXT && !t.chars().any(char::is_control) && !holds(t, KEYS)
+    !t.trim().is_empty() && t.len() <= MAX_TEXT && !t.chars().any(char::is_control) && !private_text(t)
 }
 
 fn account(t: &str) -> bool {
@@ -171,17 +179,17 @@ fn account(t: &str) -> bool {
 /// that was done twice.
 fn holds(t: &str, words: &[&str]) -> bool {
     let mut t = t.to_ascii_lowercase();
-    for _ in 0..3 {
+    for _ in 0..5 {
         if words.iter().any(|w| t.contains(w)) {
             return true;
         }
         let next = unescape(&t).to_ascii_lowercase();
         if next == t {
-            break;
+            return false;
         }
         t = next;
     }
-    false
+    true // Too many encoding layers to classify safely.
 }
 
 fn unescape(t: &str) -> String {
@@ -220,7 +228,26 @@ fn public_url(u: &str) -> Result<(), Refused> {
         return Err(Refused::Key);
     }
     // Signed for this computer or for a short time (S3, Akamai, nginx, …).
-    if turkostream_sources::is_sensitive_url(u) {
+    // Unknown query fields and opaque path credentials are not portable.
+    // A plugin can still be named without disclosing the actual request.
+    let safe_query = url.query_pairs().all(|(key, value)| {
+        matches!(key.as_ref(), "id" | "episode" | "season" | "page" | "v")
+            && !value.is_empty() && value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit())
+    });
+    let mut path = url.path().to_owned();
+    for _ in 0..5 {
+        let next = unescape(&path);
+        if next == path { break; }
+        path = next;
+    }
+    let opaque = path.split('/').any(|part| {
+        let stem = part.rsplit_once('.').map_or(part, |(stem, _)| stem);
+        (part.starts_with("eyJ") && part.matches('.').count() >= 2)
+            || (stem.len() >= 24 && stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+            || matches!(part.to_ascii_lowercase().as_str(), "token" | "access_token" | "signature" | "apikey" | "api_key" | "auth")
+    });
+    if !safe_query || url.fragment().is_some() || opaque || path.contains(['?', '#', '=', '%'])
+        || path.chars().any(char::is_control) || turkostream_sources::is_sensitive_url(u) {
         return Err(Refused::Key);
     }
     match url.host() {
@@ -305,6 +332,21 @@ mod tests {
             let s = SharedPublicSource::provider_only(&o).unwrap();
             assert_eq!((s.provider(), s.url(), s.page(), s.headers().len()), (Some("Örnek"), None, None, 0), "page {url}");
             assert!(serde_json::from_value::<SharedPublicSource>(serde_json::json!({ "url": url })).is_err(), "arrives {url}");
+        }
+    }
+
+    #[test]
+    fn hidden_request_data_cannot_travel_as_metadata_or_opaque_parameters() {
+        for url in ["https://cdn.example/v?opaque=abc", "https://cdn.example/v#fragment",
+            "https://cdn.example/token/example/video", "https://cdn.example/v%253Fsig%253Dxx",
+            "https://cdn.example/abcdefghijklmnopqrstuvwx/video.mp4"] {
+            assert_eq!(share(url), Err(Refused::Key));
+        }
+        for value in ["https://cdn.example/v", "https%3A%2F%2Fcdn.example", "X-Api-Key: hidden"] {
+            let o = Offer { url: "https://cdn.example/v", provider: Some(value), ..Offer::default() };
+            assert!(SharedPublicSource::provider_only(&o).is_err());
+            let headers = [("User-Agent".into(), value.to_owned())];
+            assert!(SharedPublicSource::try_new(&Offer { headers: &headers, provider: None, ..o }).is_err());
         }
     }
 

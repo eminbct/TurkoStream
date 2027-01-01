@@ -208,7 +208,7 @@ pub(super) fn tick(ctx: &Arc<Ctx>, ms: &Arc<MpvState>, app: &Arc<AppState>) {
     }
     let main = PRELOAD.lock().ok().and_then(|p| {
         p.as_ref()
-            .filter(|p| p.gen == gen && p.idx == next && p.at.elapsed() < PRELOAD_TTL)
+            .filter(|p| p.gen == gen && p.idx == next && p.at.elapsed() < PRELOAD_TTL && http_url_ok(&p.main.url))
             .map(|p| p.main.clone())
     });
     if NEXT.with_borrow(|s| {
@@ -253,6 +253,7 @@ pub(super) fn requested(ctx: &Arc<Ctx>, ms: &Arc<MpvState>, d: &Detail, idx: usi
 }
 
 pub(super) fn bind(spec: &StreamSpec) {
+    if !http_url_ok(&spec.url) { return; }
     NEXT.with_borrow_mut(|s| {
         if let Some(o) = &mut s.opening {
             let main = HttpCtx::from_lines(&spec.url, &spec.headers, spec.referer.as_deref());
@@ -342,7 +343,7 @@ fn launch(
                 // The provider can resolve in parallel with B2 source selection.
                 // Warm only the actual selected rendition.
                 let main = main_rx.wait_for(Option::is_some).await.ok().and_then(|m| m.clone());
-                if let Some(main) = main {
+                if let Some(main) = main.filter(|m| http_url_ok(&m.url)) {
                     while current() && !allowed() {
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }

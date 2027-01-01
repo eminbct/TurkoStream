@@ -213,6 +213,32 @@ pub fn init_url(playlist: &str, base: &str) -> Option<String> {
 
 /// The lightest variant of a master whose audio is inside its variants (all
 /// carry the same); `None`: a media playlist, or audio of its own.
+pub(crate) fn audio_rendition(master: &str, base: &str, language: Option<&str>) -> Option<String> {
+    use crate::services::subtitle_extract::hls_attrs;
+    let text = master.trim_start_matches('\u{feff}').trim_start();
+    if !text.starts_with("#EXTM3U") { return None; }
+    let groups: Vec<_> = text.lines().filter_map(|l| l.trim().strip_prefix("#EXT-X-STREAM-INF:"))
+        .filter_map(|s| hls_attrs(s).into_iter().find(|a| a.0 == "AUDIO").map(|a| a.1)).collect();
+    let base = reqwest::Url::parse(base).ok()?;
+    let language = language.filter(|l| !l.is_empty() && *l != "und");
+    let mut options = Vec::new();
+    for line in text.lines().filter_map(|l| l.trim().strip_prefix("#EXT-X-MEDIA:")) {
+        let attrs = hls_attrs(line);
+        let get = |key: &str| attrs.iter().find(|a| a.0 == key).map_or("", |a| a.1.as_str());
+        if get("TYPE") != "AUDIO" || !groups.iter().any(|g| g == get("GROUP-ID"))
+            || get("URI").is_empty() || get("CHARACTERISTICS").contains("describes-video") { continue; }
+        let Ok(url) = base.join(get("URI")) else { continue };
+        if !matches!(url.scheme(), "http" | "https") || (base.scheme() == "https" && url.scheme() != "https")
+            || !url.username().is_empty() || url.password().is_some() { continue; }
+        options.push((get("LANGUAGE").to_owned(), get("DEFAULT") == "YES", url.to_string()));
+    }
+    let single = options.len() == 1;
+    options.into_iter().filter(|(lang, default, _)| match language {
+        Some(wanted) => (single && lang.is_empty()) || crate::util::same_language(lang, wanted),
+        None => single || *default,
+    }).min_by_key(|(_, default, _)| !*default).map(|(_, _, url)| url)
+}
+
 pub fn lightest_variant(master: &str, base: &str) -> Option<String> {
     if master.contains("TYPE=AUDIO") { return None; }
     let (mut best, mut pending) = (None::<(u64, &str)>, None);
@@ -344,6 +370,21 @@ mod tests {
             bad[at] = 0xff;
             let _ = fragment(&init, &bad);
         }
+    }
+
+    #[test]
+    fn separate_audio_follows_variant_group_and_reference_language() {
+        let master = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="unused",URI="wrong.m3u8",LANGUAGE="en"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="dub.m3u8",LANGUAGE="tr",DEFAULT=YES
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Main, stereo",LANGUAGE="en",URI="../en.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,AUDIO="a"
+video.m3u8"#;
+        let base = "https://media.example/x/master.m3u8";
+        assert_eq!(audio_rendition(master, base, Some("eng")).as_deref(), Some("https://media.example/en.m3u8"));
+        assert_eq!(audio_rendition(master, base, None).as_deref(), Some("https://media.example/x/dub.m3u8"));
+        assert!(audio_rendition(master, base, Some("ja")).is_none());
+        assert!(audio_rendition(&master.replace("../en.m3u8", "file:///local"), base, Some("en")).is_none());
     }
 
     #[test]

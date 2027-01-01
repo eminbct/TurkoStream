@@ -70,6 +70,21 @@ pub(crate) fn close_app(ui: &MainWindow) {
     }
 }
 
+#[cfg_attr(unix, allow(unused_variables))]
+fn request_close(ui: &MainWindow, app: &Arc<AppState>) -> slint::CloseRequestResponse {
+    if ui.get_has_file() {
+        ui.global::<crate::Shell>().invoke_player_back();
+        return slint::CloseRequestResponse::KeepWindowShown;
+    }
+    #[cfg(windows)]
+    save_window_placement(app);
+    close_app(ui);
+    #[cfg(windows)]
+    return slint::CloseRequestResponse::KeepWindowShown;
+    #[cfg(unix)]
+    slint::CloseRequestResponse::HideWindow
+}
+
 /// Toggle borderless fullscreen and reflect the new state in the UI.
 pub(crate) fn toggle_fullscreen(ui: &MainWindow) {
     let fs = win::toggle_fullscreen(ui.window());
@@ -195,9 +210,7 @@ pub(crate) fn wire(ui: &MainWindow, app_state: &Arc<AppState>) {
     ui.on_win_close({
         let (ui_w, app) = (ui.as_weak(), app_state.clone());
         move || {
-            #[cfg(windows)]
-            save_window_placement(&app);
-            if let Some(ui) = ui_w.upgrade() { close_app(&ui); }
+            if let Some(ui) = ui_w.upgrade() { let _ = request_close(&ui, &app); }
         }
     });
     ui.on_start_window_drag({
@@ -242,7 +255,13 @@ pub(crate) fn wire(ui: &MainWindow, app_state: &Arc<AppState>) {
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_w.upgrade() {
                     ui.set_host_maximized(max);
-                    ui.set_fullscreen(fs);
+                    // Native caption drag can leave fullscreen without the F11 callback.
+                    if ui.get_fullscreen() != fs {
+                        ui.set_fullscreen(fs);
+                        if let Some(mpv) = crate::bridge::video::mpv_state() {
+                            crate::mpv::io::exec(mpv, crate::bridge::video::sync_interpolation);
+                        }
+                    }
                 }
             });
         }
@@ -274,21 +293,9 @@ pub(crate) fn wire(ui: &MainWindow, app_state: &Arc<AppState>) {
             });
         }
     });
-    // Closing via the OS (Alt+F4, taskbar menu, etc.) must quit the loop too.
-    // With `run_event_loop_until_quit`, an unhandled close only *hides* the
-    // window — the process and mpv's audio would keep running in the background,
-    // and reopening would stack zombie instances that fight over input/audio.
     ui.window().on_close_requested({
         let (ui_w, app) = (ui.as_weak(), app_state.clone());
-        move || {
-            #[cfg(windows)]
-            save_window_placement(&app);
-            if let Some(ui) = ui_w.upgrade() { close_app(&ui); }
-            #[cfg(windows)]
-            return slint::CloseRequestResponse::KeepWindowShown;
-            #[cfg(unix)]
-            slint::CloseRequestResponse::HideWindow
-        }
+        move || ui_w.upgrade().map_or(slint::CloseRequestResponse::HideWindow, |ui| request_close(&ui, &app))
     });
 }
 

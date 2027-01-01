@@ -20,6 +20,7 @@ use super::pipeline::Found;
 use super::sources::digest;
 use super::{json, Arc, Ctx, Duration, HashMap, HashSet, Mutex, Path, PathBuf, Prov, Value, VecDeque};
 use crate::catalog::database::{Database, StremioAddon};
+use crate::services::opensubtitles::{self as os, Fit, SubResult};
 use crate::services::secret_store::SealedSecrets;
 use crate::state::AppState;
 use crate::util::same_language;
@@ -76,6 +77,7 @@ struct State {
     locked: bool,
     lazy: HashMap<String, Lazy>,
     order: VecDeque<String>,
+    runtimes: HashMap<String, i64>,
     embedded: HashMap<String, (Arc<Addon>, Streams)>,
     library: Option<(Instant, Vec<Entry>)>,
     /// Counts the user's changes of the TorBox account. What was asked for
@@ -458,6 +460,20 @@ impl Remote {
         self.st().lazy.get(key).is_some_and(|l| matches!(l.target, Target::TorBox(_)))
     }
 
+    /// Only checkcached(list_files=true) for the selected torrent. Direct
+    /// addon addresses may spend quota on a GET, so they are never touched.
+    pub(super) async fn inspect(&self, link: &Value) -> Result<Option<File>, TorBoxError> {
+        let Some(key) = link["lazy"].as_str() else { return Ok(None) };
+        let (resolver, lazy) = {
+            let st = self.st();
+            (st.resolver.clone(), st.lazy.get(key).cloned())
+        };
+        match (resolver, lazy) {
+            (Some(r), Some(Lazy { target: Target::TorBox(source), .. })) => r.inspect(&source).await,
+            _ => Ok(None),
+        }
+    }
+
     /// The address of one source. With `renew`, the last one was refused by its
     /// server (it expired) and a new one is asked for.
     pub(super) async fn open(&self, key: &str, renew: bool) -> Result<Ready, Fail> {
@@ -536,6 +552,13 @@ impl Remote {
             match client.meta(base, kind, id).await {
                 Ok(Some(mut m)) => {
                     let v = detail(base, kind, id, &m);
+                    if kind == "movie" {
+                        if let Some(min) = m.runtime.as_deref().and_then(minutes) {
+                            let mut st = self.st();
+                            if st.runtimes.len() >= EMBEDDED_KEPT { st.runtimes.clear(); }
+                            st.runtimes.insert(id.to_owned(), min * 60);
+                        }
+                    }
                     self.embed(&a, &mut m);
                     return Ok(v);
                 }
@@ -555,6 +578,11 @@ impl Remote {
     fn sub_langs(&self) -> Vec<String> {
         let own = self.app.get().and_then(|a| a.with(|s, _| [s.preferred_subtitle_lang.clone(), s.remembered_sub_lang.clone()]).ok());
         ["tr", "en"].into_iter().map(str::to_owned).chain(own.into_iter().flatten().filter(|l| !l.is_empty() && l != "off")).collect()
+    }
+
+    /// The user lets file names go along with a subtitle search.
+    fn shares_filename(&self) -> bool {
+        self.app.get().is_some_and(|a| a.with(|s, _| s.smart_sub.share_filename).unwrap_or(false))
     }
 
     /// Streams that came with the details belong to their episodes.
@@ -588,6 +616,9 @@ impl Remote {
         let identity = MediaIdentity::from_video_id(kind, id);
         let mut jobs: JoinSet<(Vec<Value>, Vec<String>)> = JoinSet::new();
         let embedded = self.st().embedded.get(id).cloned();
+        // The one file this title has, when its details named it. Which of many
+        // streams will play is not known yet, and none is waited for.
+        let file = embedded.as_ref().and_then(|(_, s)| <&[Stream; 1]>::try_from(s.streams.as_slice()).ok()).map(|[s]| s.hints.clone());
         for (rank, (a, given)) in embedded
             .map(|(a, s)| (a, Some(s)))
             .into_iter()
@@ -608,7 +639,9 @@ impl Remote {
                 };
                 let mut notices: Vec<String> = streams.notices.iter().map(|n| format!("{}: {}", a.name, one_line(&n.text))).collect();
                 let mut links = me.links_of(&a, base, streams.streams, identity.as_ref(), &found, &mut notices).await;
+                let duration = me.st().runtimes.get(&id).copied();
                 for l in &mut links {
+                    if l["duration_s"].is_null() && duration.is_some() { l["duration_s"] = json!(duration); }
                     l["rank"] = rank.into();
                     l["via"] = STREMIO.into();
                     if lead { l["lead"] = true.into(); }
@@ -622,12 +655,19 @@ impl Remote {
         }
         let mut subs: JoinSet<()> = JoinSet::new();
         let langs = Arc::new(self.sub_langs());
+        let fit = Arc::new(sub_fit(identity.as_ref(), file.as_ref().and_then(|h| h.filename.as_deref())));
+        let query = Arc::new(file.map_or_else(SubtitleQuery::default, |h| SubtitleQuery {
+            video_hash: h.video_hash,
+            video_size: h.video_size,
+            filename: h.filename.filter(|_| self.shares_filename()).map(|f| os::shareable_name(&f)).filter(|f| !f.is_empty()),
+        }));
         for a in self.active().into_iter().filter(|a| a.manifest.serves("subtitles", kind, id)) {
             let (client, found, langs, kind, id) = (client.clone(), found.clone(), langs.clone(), kind.to_owned(), id.to_owned());
+            let (fit, query) = (fit.clone(), query.clone());
             subs.spawn(async move {
                 let Some(base) = a.url.as_ref() else { return };
-                match client.subtitles(base, &kind, &id, &SubtitleQuery::default()).await {
-                    Ok(list) => add_subs(&found, &list, &langs),
+                match client.subtitles(base, &kind, &id, &query).await {
+                    Ok(list) => add_best_subs(&found, &list, &langs, &fit),
                     Err(e) => tracing::info!(addon = %a.name, "subtitles: {e}"),
                 }
             });
@@ -654,7 +694,7 @@ impl Remote {
         let resolver = self.resolver();
         // One request for the whole list. It adds nothing to the account.
         let held = match (&resolver, hashes.is_empty()) {
-            (Some(r), false) => match r.api().cached(&hashes, false).await {
+            (Some(r), false) => match r.available(&hashes).await {
                 Ok(h) => Some(h),
                 Err(e) => {
                     notices.push(e.to_string());
@@ -681,17 +721,42 @@ impl Remote {
                     let mut identity = identity.cloned().unwrap_or_default();
                     identity.release_filename.clone_from(&h.filename);
                     let want = Want::of(&identity, *file_idx);
-                    let key = digest(("torrent", info_hash, want.season, want.episode, &want.filename, want.file_idx));
-                    let cache = held.as_ref().map_or(Cache::Unknown, |m| if m.contains_key(info_hash) { Cache::Ready } else { Cache::Missing });
+                    let key = digest(("torrent", &a.id, info_hash, want.season, want.episode, &want.filename, want.file_idx));
+                    let cache = held.as_ref().map_or(Cache::Unknown, |m| if m.contains(info_hash) { Cache::Ready } else { Cache::Missing });
                     (key, Target::TorBox(Source::Torrent { hash: info_hash.clone(), want }), cache)
                 }
             };
-            add_subs(found, &s.subtitles, &self.sub_langs());
+            add_best_subs(found, &s.subtitles, &self.sub_langs(), &sub_fit(identity, h.filename.as_deref()));
             self.keep(&key, target);
             let about = format!("{} {}", s.name, s.description);
             let name = h.filename.as_deref().map(|f| base.clean(f)).filter(|f| !f.is_empty()).unwrap_or_else(|| one_line(&about));
             let mut l = link(&key, &name, &a.name, height_in(&[&name, &about]), cache, h.video_size, h.video_hash.as_deref());
             l["about"] = base.clean(&one_line(&about)).into();
+            if let Some(release) = s.description.lines().next().map(str::trim).filter(|v| v.len() >= 8 && !v.contains("://")) {
+                l["release"] = base.clean(release).into();
+            }
+            if h.drm { l["protected"] = true.into(); }
+            if h.range_hint { l["rangeHint"] = true.into(); }
+            if h.hls_vod { l["hlsVod"] = true.into(); }
+            if let Some(seconds) = h.duration_s { l["duration_s"] = seconds.into(); }
+            if let Some(filename) = &h.filename { l["filename"] = base.clean(filename).into(); }
+            let (season, episode) = torbox::episode_of(&name);
+            if let Some(id) = identity.filter(|id| id.series) {
+                if id.episode.zip(episode).is_some_and(|(a,b)| i64::from(a) != b) ||
+                    id.season.zip(season).is_some_and(|(a,b)| i64::from(a) != b) {
+                    l["wrongEpisode"] = true.into();
+                }
+            }
+            // The pack total is not evidence for an episode bitrate.
+            let pack = identity.is_some_and(|id| id.series) && (episode.is_none() || h.filename.is_none() ||
+                about.to_ascii_lowercase().split(|c: char| !c.is_alphanumeric()).any(|s| matches!(s,"complete"|"pack"|"collection")));
+            l["singleFile"] = (!pack && h.video_size.is_some()).into();
+            if let Origin::Torrent { info_hash, file_idx, .. } = &s.origin {
+                // Only for telling copies apart: the hash itself stays out of the caches.
+                l["torrent"] = digest(("same torrent", info_hash)).into();
+                l["fileIdx"] = json!(file_idx);
+                l["cacheProof"] = "torbox".into();
+            } else if h.structured_cache { l["cacheProof"] = "structured".into(); }
             // A direct link of an addon without settings: anyone gets the same.
             if matches!(s.origin, Origin::Link(_)) && base.is_open() { l["open"] = true.into(); }
             out.push(l);
@@ -751,7 +816,10 @@ impl Remote {
         let key = digest(("library", library_name(item.kind), item.id, file.id));
         self.keep(&key, Target::TorBox(Source::Library { kind: item.kind, item: item.id, file: file.clone() }));
         let name = file_name(&file.name);
-        found.add(false, link(&key, name, "TorBox", height_in(&[name, &item.name]), Cache::Ready, Some(file.size), file.video_hash.as_deref()));
+        let mut l = link(&key, name, "TorBox", height_in(&[name, &item.name]), Cache::Ready, Some(file.size), file.video_hash.as_deref());
+        l["cacheProof"] = "torbox".into();
+        l["singleFile"] = true.into();
+        found.add(false, l);
         let mut v = found.answer();
         v["completed"] = json!(true);
         Ok(v)
@@ -821,20 +889,51 @@ fn link(key: &str, name: &str, source: &str, height: i64, cache: Cache, size: Op
     json!({ "lazy": key, "url": format!("lazy:{key}"), "name": name, "source": source, "quality": height, "cache": cache, "size": size, "videoHash": hash })
 }
 
-/// OpenSubtitles answers with over a hundred files in some forty languages and
-/// the player downloads all it is given: only `langs` go on. When none of them
-/// is there, the first language is kept, for the translation.
+/// What a subtitle is ranked against: the title, and the file when it is known.
+fn sub_fit(identity: Option<&MediaIdentity>, filename: Option<&str>) -> Fit {
+    Fit {
+        season: identity.and_then(|i| i.season).unwrap_or(0),
+        episode: identity.and_then(|i| i.episode).unwrap_or(0),
+        series: identity.is_some_and(|i| i.series),
+        release: filename.unwrap_or_default().to_owned(),
+        ..Default::default()
+    }
+}
+
+/// How well a listed subtitle suits the file, on the scale of every other
+/// Turkish search. A cinema copy or half a film ends up last.
+fn sub_score(s: &Subtitle, fit: &Fit) -> i32 {
+    let name = s.label.clone().unwrap_or_else(|| s.id.clone());
+    os::fit_score(&SubResult { release: name.clone(), name, lang: os::norm_lang3(&s.lang), ..Default::default() }, fit)
+}
+
+/// [`add_best_subs`] with nothing known about the file.
+#[cfg(test)]
 fn add_subs(found: &Found, list: &[Subtitle], langs: &[String]) {
+    add_best_subs(found, list, langs, &Fit::default());
+}
+
+/// OpenSubtitles answers with over a hundred files in some forty languages and
+/// the player downloads all it is given: only `langs` go on, the best fitting
+/// ones of each. When none of them is there, the first language is kept, for
+/// the translation.
+fn add_best_subs(found: &Found, list: &[Subtitle], langs: &[String], fit: &Fit) {
     let wanted = |s: &&Subtitle| langs.iter().any(|l| same_language(&s.lang, l));
     let mut keep: Vec<&Subtitle> = list.iter().filter(wanted).collect();
     if keep.is_empty() {
         keep = list.iter().filter(|s| s.lang == list[0].lang).collect();
     }
-    let mut count: HashMap<&str, usize> = HashMap::new();
-    for s in keep {
-        let n = count.entry(s.lang.as_str()).or_default();
-        *n += 1;
-        if *n <= SUBS_PER_LANGUAGE {
+    let mut best: HashMap<&str, VecDeque<&Subtitle>> = HashMap::new();
+    let mut ranked: Vec<(i32, &Subtitle)> = keep.iter().map(|s| (sub_score(s, fit), *s)).collect();
+    // Stable: equals stay in the order of the addon.
+    ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    for (_, s) in ranked {
+        let of = best.entry(s.lang.as_str()).or_default();
+        if of.len() < SUBS_PER_LANGUAGE { of.push_back(s); }
+    }
+    // The languages keep their places; each place gets the next best of its own.
+    for slot in keep {
+        if let Some(s) = best.get_mut(slot.lang.as_str()).and_then(VecDeque::pop_front) {
             found.add(true, json!({ "url": s.url.expose(), "lang": s.lang, "name": s.label.as_deref().unwrap_or_default() }));
         }
     }

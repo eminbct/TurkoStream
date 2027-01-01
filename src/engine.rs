@@ -27,6 +27,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// ~127 s and then took the JVM down). The JVM is killed: a timeout alone leaves
 /// the stuck load running, holding memory and the other plugins' calls.
 pub const LOAD_TIMEOUT: Duration = Duration::from_secs(45);
+/// The same for a plugin whose providers are not known yet: its first load
+/// also converts the file, next to other conversions after an import.
+pub const COLD_LOAD_TIMEOUT: Duration = Duration::from_secs(90);
 /// Matches the engine's Dex2Jar `converting = Semaphore(2)`.
 const LOAD_PERMITS: usize = 2;
 /// Disjoint RPC id base for engine-side `webReply` declines (never collides with `next_id`).
@@ -125,6 +128,9 @@ pub struct Engine {
     /// Plugins whose load hung the engine, with the file's mtime then: not loaded
     /// again this session unless the file changes (update).
     hung: StdMutex<HashMap<PathBuf, Option<SystemTime>>>,
+    /// First loads (`plugin_info_cold`) in progress. While there are any, every
+    /// load gets the longer limit: one waiting behind a conversion must not end it.
+    cold: AtomicUsize,
     /// `ac-launch` started the child without the process-mitigation policy.
     pub degraded: Arc<AtomicBool>,
     events: broadcast::Sender<EngineEvent>,
@@ -298,6 +304,7 @@ impl Engine {
             last_used_ms: AtomicU64::new(0),
             conn_ids: AtomicU64::new(0),
             hung: StdMutex::default(),
+            cold: AtomicUsize::new(0),
             degraded: Arc::new(AtomicBool::new(false)),
             events: broadcast::channel(256).0,
             inflight: Arc::default(),
@@ -654,7 +661,7 @@ impl Engine {
     }
 
     /// Loads `pl` into the running engine unless it is there. A load that does
-    /// not answer within `LOAD_TIMEOUT` kills the engine and marks the plugin
+    /// not answer within `load_limit` kills the engine and marks the plugin
     /// hung; a load ended by the engine dying (often another plugin's doing) is
     /// tried once more in a fresh engine.
     async fn load_one(self: &Arc<Self>, pl: &Path) -> Result<(), String> {
@@ -707,7 +714,8 @@ impl Engine {
                 Err(String),
             }
             let mut sent_cid = None;
-            let step = gated(&self.load_sem, LOAD_TIMEOUT, async {
+            let limit = self.load_limit();
+            let step = gated(&self.load_sem, limit, async {
                 let (cid, _ticket, rx) = {
                     let mut guard = self.conn.lock().await;
                     let conn = match self.live(&mut guard) {
@@ -770,8 +778,8 @@ impl Engine {
                         last = format!("{DEAD}: başka bir eklenti motoru kilitledi");
                         continue;
                     }
-                    tracing::warn!(plugin = %pl.display(), "plugin load hung ({} s): engine killed, plugin disabled for this session", LOAD_TIMEOUT.as_secs());
-                    return Err(format!("eklenti {} sn içinde yüklenmedi; motor yeniden başlatıldı", LOAD_TIMEOUT.as_secs()));
+                    tracing::warn!(plugin = %pl.display(), "plugin load hung ({} s): engine killed, plugin disabled for this session", limit.as_secs());
+                    return Err(format!("eklenti {} sn içinde yüklenmedi; motor yeniden başlatıldı", limit.as_secs()));
                 }
             }
         }
@@ -780,6 +788,17 @@ impl Engine {
 
     fn is_hung(&self, pl: &Path) -> bool {
         self.hung.lock().unwrap().get(pl).is_some_and(|t| *t == mtime(pl))
+    }
+
+    /// Lets a plugin that once hung be loaded again: a machine busy with an
+    /// import looks the same as a plugin that never answers. Callers ask for
+    /// one more try, never in a loop.
+    pub fn forget_hung(&self, pl: &Path) {
+        self.hung.lock().unwrap().remove(pl);
+    }
+
+    fn load_limit(&self) -> Duration {
+        if self.cold.load(Ordering::SeqCst) > 0 { COLD_LOAD_TIMEOUT } else { LOAD_TIMEOUT }
     }
 
     /// Kills engine process `cid` if it is still the current one.
@@ -802,6 +821,19 @@ impl Engine {
         self.touch();
         let guard = self.conn.lock().await;
         guard.as_ref().and_then(|c| c.loaded.get(plugin).cloned()).ok_or_else(|| "eklenti yüklenemedi".to_string())
+    }
+
+    /// `plugin_info` for a plugin that may never have loaded before.
+    pub async fn plugin_info_cold(self: &Arc<Self>, plugin: &Path) -> Result<Value, String> {
+        struct Cold<'a>(&'a AtomicUsize);
+        impl Drop for Cold<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.cold.fetch_add(1, Ordering::SeqCst);
+        let _cold = Cold(&self.cold);
+        self.plugin_info(plugin).await
     }
 
     async fn send(&self, conn: &mut Conn, method: &str, params: Value) -> Result<(Ticket, Answer), String> {
@@ -1215,6 +1247,23 @@ mod tests {
         }
         assert!(web_decline(&json!({ "event": "ui", "rid": 1, "op": "solve" })).is_none());
         assert!(web_decline(&json!({ "event": "webRequest", "op": "solve" })).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_hung_plugin_gets_another_try_and_a_first_load_more_time() {
+        let dir = std::env::temp_dir().join(format!("ts-engine-hung-{}", std::process::id()));
+        let engine = Engine::new(&dir);
+        let pl = dir.join("plugins").join("a.cs3");
+        std::fs::write(&pl, b"x").unwrap();
+        engine.hung.lock().unwrap().insert(pl.clone(), mtime(&pl));
+        assert!(engine.is_hung(&pl));
+        engine.forget_hung(&pl);
+        assert!(!engine.is_hung(&pl));
+
+        assert_eq!(engine.load_limit(), LOAD_TIMEOUT);
+        engine.cold.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(engine.load_limit(), COLD_LOAD_TIMEOUT);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

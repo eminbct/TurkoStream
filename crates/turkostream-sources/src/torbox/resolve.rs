@@ -1,12 +1,12 @@
 //! From a torrent hash or a library entry to an address the player can open.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::client::TorBox;
 use super::select::{choose, Want};
-use super::types::{File, Kind, TorBoxError};
+use super::types::{Cached, File, Kind, TorBoxError};
 use crate::stremio::info_hash;
 use crate::Secret;
 
@@ -39,7 +39,13 @@ type Outcome = Result<Playable, TorBoxError>;
 /// that come meanwhile wait for the same answer.
 type Slot = Arc<tokio::sync::Mutex<Option<(Instant, Outcome)>>>;
 
+const META_TTL: Duration = Duration::from_secs(90);
+type Availability = HashMap<String, Arc<tokio::sync::Mutex<Option<(Instant, bool)>>>>;
+type Files = HashMap<String, (Instant, Cached)>;
+
 pub struct Resolver {
+    availability: Mutex<Availability>,
+    files: tokio::sync::Mutex<Files>,
     api: TorBox,
     lifetime: Duration,
     slots: Mutex<HashMap<Source, Slot>>,
@@ -54,12 +60,84 @@ impl Resolver {
     /// Links are asked for again after `lifetime`.
     #[must_use]
     pub fn with_lifetime(api: TorBox, lifetime: Duration) -> Self {
-        Self { api, lifetime, slots: Mutex::default() }
+        Self { api, lifetime, availability: Default::default(), files: Default::default(), slots: Mutex::default() }
     }
 
     #[must_use]
     pub fn api(&self) -> &TorBox {
         &self.api
+    }
+
+    /// Coalesce overlapping addon lists per account, including negative replies.
+    /// File lookups have a separate lock so a long list cannot block playback.
+    ///
+    /// # Errors
+    /// Returns the cache service error without retaining it.
+    pub async fn available(&self, hashes: &[&str]) -> Result<HashSet<String>, TorBoxError> {
+        let mut keys: Vec<_> = hashes.iter().filter_map(|h| info_hash(h)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let checks: Vec<_> = {
+            let mut cache = self.availability.lock().unwrap_or_else(PoisonError::into_inner);
+            if cache.len() + keys.len() > 8192 {
+                cache.retain(|_, slot| Arc::strong_count(slot) > 1);
+            }
+            keys.into_iter()
+                .map(|hash| {
+                    let slot = cache.entry(hash.clone()).or_default().clone();
+                    (hash, slot)
+                })
+                .collect()
+        };
+        // Acquire in hash order to avoid cycles. Disjoint lists run in
+        // parallel. Cancellation drops the guards, allowing a waiter to retry.
+        let mut ready = HashSet::new();
+        let mut pending = Vec::new();
+        for (hash, slot) in &checks {
+            let guard = slot.lock().await;
+            if let Some((_, held)) = (*guard).filter(|(at, _)| at.elapsed() < META_TTL) {
+                if held {
+                    ready.insert(hash.clone());
+                }
+            } else {
+                pending.push((hash.as_str(), guard));
+            }
+        }
+        if !pending.is_empty() {
+            let ask: Vec<_> = pending.iter().map(|(h, _)| *h).collect();
+            let held = self.api.cached(&ask, false).await?;
+            let at = Instant::now();
+            for (hash, mut guard) in pending {
+                let yes = held.contains_key(hash);
+                *guard = Some((at, yes));
+                if yes {
+                    ready.insert(hash.to_owned());
+                }
+            }
+        }
+        Ok(ready)
+    }
+
+    /// Metadata only. Never creates an item or requests an address.
+    ///
+    /// # Errors
+    /// Returns the service or episode selection error before adding anything.
+    pub async fn inspect(&self, source: &Source) -> Result<Option<File>, TorBoxError> {
+        let Source::Torrent { hash, want } = source else { return Ok(None) };
+        let hash = info_hash(hash).ok_or(TorBoxError::Refused)?;
+        let mut cache = self.files.lock().await;
+        cache.retain(|_, (at, _)| at.elapsed() < META_TTL);
+        if !cache.contains_key(&hash) {
+            let entry = self.api.cached(&[&hash], true).await?.remove(&hash).ok_or(TorBoxError::NotCached)?;
+            if entry.files.is_empty() {
+                return Ok(None);
+            }
+            if cache.len() >= 8 {
+                cache.clear();
+            }
+            cache.insert(hash.clone(), (Instant::now(), entry));
+        }
+        selected(&cache[&hash].1.files, want).cloned().map(Some)
     }
 
     /// The address of `source`. A torrent TorBox does not hold is `NotCached`
@@ -121,19 +199,44 @@ impl Resolver {
             Source::Torrent { hash, want } => (info_hash(hash).ok_or(TorBoxError::Refused)?, want),
         };
         // Asked first, so that a torrent without the episode is not added.
-        let cached = self.api.cached(&[&hash], true).await?.remove(&hash).ok_or(TorBoxError::NotCached)?;
-        if !cached.files.is_empty() {
-            choose(&cached.files, want)?;
-        }
+        let _ = self.inspect(source).await?;
         let item = self.api.add_cached(&hash).await?;
         if !item.ready {
             return Err(TorBoxError::NotCached);
         }
-        self.open(item.kind, item.id, choose(&item.files, want)?).await
+        self.open(item.kind, item.id, selected(&item.files, want)?).await
     }
 
     async fn open(&self, kind: Kind, item: u64, file: &File) -> Outcome {
         let url = self.api.link(kind, item, file.id).await?;
         Ok(Playable { url, file: file.clone(), kind, item })
+    }
+}
+
+/// A filename is only a hint. An exact but wrongly tagged name must not
+/// override the requested season and episode in a multi-file release.
+fn selected<'a>(files: &'a [File], want: &Want) -> Result<&'a File, TorBoxError> {
+    if want.episode.is_some() && want.filename.is_some() {
+        let mut by_episode = want.clone();
+        by_episode.filename = None;
+        let candidate = choose(files, want)?;
+        if choose(std::slice::from_ref(candidate), &by_episode).is_err() {
+            return Err(TorBoxError::NoEpisode);
+        }
+    }
+    choose(files, want)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{selected, File, TorBoxError, Want};
+
+    #[test]
+    fn exact_filename_cannot_bypass_episode_validation() {
+        let files = [File { name: "Show.S01E01.mkv".into(), size: 1 << 30, ..File::default() }];
+        let mut want = Want { season: Some(1), episode: Some(2), filename: Some(files[0].name.clone()), file_idx: Some(0) };
+        assert_eq!(selected(&files, &want), Err(TorBoxError::NoEpisode));
+        want.episode = Some(1);
+        assert_eq!(selected(&files, &want), Ok(&files[0]));
     }
 }

@@ -23,6 +23,11 @@ const FIND_WAIT: Duration = Duration::from_secs(60);
 thread_local! {
     /// The title (its number in the lobby) that was already looked up here.
     static LOOKED_UP: Cell<Option<u64>> = const { Cell::new(None) };
+    static LOOKUP_TURN: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+fn valid_playing(d: &Detail, p: &Playing) -> bool {
+    p.detail_ep < d.eps.len() && p.current < p.links.len() && !p.url.is_empty()
 }
 
 fn media_of(d: &Detail, i: usize) -> LoadMedia {
@@ -54,14 +59,28 @@ fn media_of(d: &Detail, i: usize) -> LoadMedia {
 /// The catalog title in the player.
 pub(in crate::bridge) fn current() -> Option<LoadMedia> {
     let st = CTX.get()?.st();
-    Some(media_of(&st.detail, st.playing.as_ref()?.detail_ep))
+    let p = st.playing.as_ref()?;
+    valid_playing(&st.detail, p).then(|| media_of(&st.detail, p.detail_ep))
+}
+
+/// Announce only after selection and the exact same safety check as at
+/// first frame. Reading history does not consume mpv's pending resume.
+pub(in crate::bridge) fn preparing() -> Option<LoadMedia> {
+    let st = CTX.get()?.st();
+    let p = st.playing.as_ref()?;
+    let d = &st.detail;
+    if !valid_playing(d, p) { return None; }
+    let l = p.links.get(p.current)?;
+    let source = shareable(d, l, &p.url, crate::services::fusion::is_private(&p.url)).ok()?;
+    let at = d.history.get(&d.ep_key(p.detail_ep)).filter(|h| !h.0 && h.1 > 15_000 && (h.2 <= 0 || (h.1 as f64) < h.2 as f64 * 0.95)).map_or(0.0, |h| h.1 as f64 / 1000.);
+    Some(LoadMedia { source: Some(source), start_pos_s: at, ..media_of(d, p.detail_ep) })
 }
 
 /// The link in the player, as far as others may have it.
 pub(in crate::bridge) fn source() -> Result<SharedPublicSource, String> {
     let none = || "Bu dosya lobiyle paylaşılamaz.".to_owned();
     let st = CTX.get().ok_or_else(none)?.st();
-    let p = st.playing.as_ref().ok_or_else(none)?;
+    let p = st.playing.as_ref().filter(|p| valid_playing(&st.detail, p)).ok_or_else(none)?;
     let l = p.links.get(p.current).ok_or_else(none)?;
     shareable(&st.detail, l, &p.url, crate::services::fusion::is_private(&p.url))
 }
@@ -78,7 +97,7 @@ fn shareable(d: &Detail, l: &Value, url: &str, private: bool) -> Result<SharedPu
         url,
         headers: &headers,
         // An addon's links are the user's own, unless it has no settings at all.
-        private: private && l["open"] != true,
+        private: (private || sources::is_lazy(l)) && l["open"] != true,
         provider,
         page: Some(d.item.url.as_str()).filter(|u| provider == Some(own) && !u.is_empty()),
     };
@@ -129,6 +148,10 @@ fn link_of(m: &LoadMedia) -> Option<Value> {
 
 /// Stops whatever is being opened, so that nothing comes in between later.
 fn quiet(ctx: &Ctx, ui: &MainWindow) -> u64 {
+    // A notice about the previous title must not follow a lobby source change.
+    ui.global::<crate::PlayerState>().set_party_action_msg(slint::SharedString::default());
+    LOOKUP_TURN.set(None);
+    OPEN_GUARD.with(slint::Timer::stop);
     let turn = PREP_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let tasks = {
         let mut st = ctx.st();
@@ -148,7 +171,12 @@ fn quiet(ctx: &Ctx, ui: &MainWindow) -> u64 {
 /// Opens the lobby's title at `at` seconds, whatever was open before.
 pub(in crate::bridge) fn open(ui: &MainWindow, mpv: &Arc<MpvState>, app: &Arc<AppState>, m: &LoadMedia, at: f64) -> Result<(), String> {
     let ctx = CTX.get().ok_or("Katalog hazır değil.")?;
+    if !crate::bridge::party::following(m) { return Err("Lobideki içerik değişti.".into()); }
     if m.source.is_none() { return Err("Lider bu içerik için paylaşılabilir bir kaynak göndermedi.".into()); }
+    let direct = link_of(m);
+    if direct.is_none() && m.source.as_ref().and_then(|s| s.provider()).is_none() {
+        return Err("Bağlantı bu bilgisayarda açılamıyor.".into());
+    }
     quiet(ctx, ui);
     super::leave_playing(ctx, mpv);
     LOOKED_UP.set(None);
@@ -156,7 +184,7 @@ pub(in crate::bridge) fn open(ui: &MainWindow, mpv: &Arc<MpvState>, app: &Arc<Ap
     d.history = history_of(ctx, &d.item.url, &d.title);
     downloads::stand_in(ctx, d.clone());
     ui.global::<Shell>().set_d_series(d.series);
-    if let Some(l) = link_of(m) {
+    if let Some(l) = direct {
         play(ctx, ui, mpv, app, d, vec![l], Vec::new(), at);
         Ok(())
     } else if look_up(ui, mpv, app, at) {
@@ -167,14 +195,20 @@ pub(in crate::bridge) fn open(ui: &MainWindow, mpv: &Arc<MpvState>, app: &Arc<Ap
         sh.set_p_prep(!ui.get_has_file());
         Ok(())
     } else {
+        downloads::restore(ctx);
         Err("Bağlantı bu bilgisayarda açılamıyor.".into())
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn play(ctx: &Arc<Ctx>, ui: &MainWindow, mpv: &Arc<MpvState>, app: &Arc<AppState>, mut d: Detail, links: Vec<Value>, subs: Vec<SubItem>, at: f64) {
+    if d.eps.is_empty() || links.is_empty() {
+        crate::bridge::party::unopened(ui, "Bu bölüm için açılabilir bir kaynak bulunamadı.");
+        return;
+    }
     let labels = link_labels(app, &d, &links);
-    let order = source_choice::ranked(app, &d, 0, &links, &labels);
+    let mut order = source_choice::ranked(app, &d, 0, &links, &labels);
+    order.retain(|&i| i < links.len());
     let current = order.first().copied().unwrap_or(0);
     let p = Playing {
         detail_ep: 0, url: link_url(&links[current]), failed: vec![false; links.len()], links, subs, current, labels, retries: 0, verified: HashMap::new(), seek_ok: HashMap::new(),
@@ -182,7 +216,7 @@ fn play(ctx: &Arc<Ctx>, ui: &MainWindow, mpv: &Arc<MpvState>, app: &Arc<AppState
     };
     // The lobby says where to go on, not this computer's own history.
     d.history.clear();
-    set_pending_resume(at.max(0.0));
+    set_pending_resume(if at.is_finite() { at.clamp(0., 1e6) } else { 0. });
     begin_playing(ctx, ui, mpv, app, &d, p, String::new(), pipeline::Times::play());
 }
 
@@ -199,6 +233,8 @@ pub(super) fn can_return(st: &super::St) -> bool {
 
 /// Back from the player: the page underneath is the user's own again.
 pub(super) fn left(ctx: &Arc<Ctx>, ui: &MainWindow) {
+    cancel_lookup(ui);
+    LOOKED_UP.set(None);
     downloads::restore(ctx);
     let sh = ui.global::<Shell>();
     if sh.get_page() != "detail" { return; }
@@ -213,23 +249,45 @@ pub(super) fn left(ctx: &Arc<Ctx>, ui: &MainWindow) {
     push_episodes(ui, &d, -1);
 }
 
-/// The host's link does not open here: the same plugin is asked for the same
-/// title, once. `false`: nothing more to try.
+/// Cancel only the lookup that still owns the current catalog generation.
+pub(in crate::bridge) fn cancel_lookup(ui: &MainWindow) {
+    let Some(turn) = LOOKUP_TURN.take() else { return };
+    let Some(ctx) = CTX.get() else { return };
+    if PREP_GEN.load(Ordering::SeqCst) != turn || !here(ctx) { return; }
+    quiet(ctx, ui);
+    LOOKED_UP.set(None);
+    ui.global::<Shell>().set_p_loading(false);
+    ui.set_controls_visible(true);
+    downloads::restore(ctx);
+}
+
+fn same_lookup(d: &Detail, expected: &LoadMedia, generation: u64, current: u64) -> bool {
+    generation == current && d.shared.as_ref().is_some_and(|m| m.gen == expected.gen && m.same(expected))
+}
+
+/// Try the same plugin once for this title when the host link cannot play.
 pub(super) fn look_up(ui: &MainWindow, mpv: &Arc<MpvState>, app: &Arc<AppState>, at: f64) -> bool {
     let Some(ctx) = CTX.get() else { return false };
     let (d, detail_gen) = { let st = ctx.st(); (st.detail.clone(), st.detail_gen) };
     let Some(m) = d.shared.clone() else { return false };
+    if !crate::bridge::party::following(&m) { return false; }
     let Some(name) = m.source.as_ref().and_then(|s| s.provider()).map(str::to_owned) else { return false };
     if LOOKED_UP.replace(Some(m.gen)) == Some(m.gen) { return false; }
     let turn = quiet(ctx, ui);
-    OPEN_GUARD.with(slint::Timer::stop);
+    LOOKUP_TURN.set(Some(turn));
     crate::bridge::playback::notify(ui, format!("Liderin bağlantısı burada açılmadı. {name} ile aranıyor…"));
     let (weak, c, mpv, app) = (ui.as_weak(), ctx.clone(), mpv.clone(), app.clone());
     let task = runtime().spawn(async move {
         let _hold = c.engine.hold();
         let found = tokio::time::timeout(FIND_WAIT, find(&c, &name, &d)).await.unwrap_or_else(|_| Err(format!("{name} zamanında yanıt vermedi.")));
         ui_do(&weak, move |ui| {
-            if PREP_GEN.load(Ordering::SeqCst) != turn || c.st().detail_gen != detail_gen { return; }
+            if PREP_GEN.load(Ordering::SeqCst) != turn || LOOKUP_TURN.get() != Some(turn) { return; }
+            LOOKUP_TURN.set(None);
+            let current = {
+                let st = c.st();
+                same_lookup(&st.detail, &m, detail_gen, st.detail_gen)
+            };
+            if !current || !crate::bridge::party::following(&m) { return; }
             ui.global::<Shell>().set_p_prep(false);
             match found {
                 Ok((links, subs)) => play(&c, ui, &mpv, &app, d, links, subs, crate::bridge::party::position().unwrap_or(at)),
@@ -265,13 +323,13 @@ async fn find(ctx: &Arc<Ctx>, name: &str, d: &Detail) -> Result<(Vec<Value>, Vec
         links = good(&answer);
     }
     if links.is_empty() { return Err(format!("{name} bu içerik için açılabilir bir bağlantı bulamadı.")); }
-    tracing::info!(provider = name, links = links.len(), "party: found with the own plugin");
+    tracing::info!(links = links.len(), "party: found with the own plugin");
     Ok((links, subfiles::parse_subs(answer.get("subtitles"))))
 }
 
 /// What the page plays for the episode (or the film) the lobby is at.
 fn episode_in(page: &Detail, want: &Detail) -> Option<String> {
-    if page.series != want.series { return None; }
+    if page.series != want.series || want.eps.is_empty() { return None; }
     let id = want.identity(0);
     let i = (0..page.eps.len()).find(|&i| !page.series || { let x = page.identity(i); (x.season, x.episode) == (id.season, id.episode) })?;
     Some(s(&json!({ "data": page.eps[i].data }), "data")).filter(|d| !d.is_empty())
@@ -308,6 +366,7 @@ mod tests {
         let gate = Refused::Private.to_string();
         let d = series(remote::STREMIO);
         assert_eq!(shareable(&d, &json!({ "url": url }), url, true).unwrap_err(), gate, "anahtarlı eklenti");
+        assert_eq!(shareable(&d, &json!({ "url": url, "lazy":"private" }), url, false).unwrap_err(), gate);
         assert!(shareable(&d, &json!({ "url": url, "open": true }), url, true).is_ok_and(|s| s.provider().is_none() && s.page().is_none()), "ayarsız eklenti");
         let tb = "https://store-1.tb-cdn.io/x/v.mkv";
         assert_eq!(shareable(&d, &json!({ "url": tb, "open": true }), tb, true).unwrap_err(), gate, "TorBox adresi");
@@ -348,6 +407,25 @@ mod tests {
 
     /// Joining from episode 30 of a series: the lobby's title has one episode,
     /// and the index of the old one must not be looked up in it.
+    #[test]
+    fn party_lookup_must_still_own_the_detail_and_episode() {
+        let d = series("Eklenti");
+        let m = LoadMedia { gen: 4, ..media_of(&d, 0) };
+        let active = detail_of(&m);
+        assert!(same_lookup(&active, &m, 8, 8));
+        assert!(!same_lookup(&active, &m, 8, 9));
+        assert!(!same_lookup(&d, &m, 8, 8));
+        assert!(!same_lookup(&active, &LoadMedia { gen: 3, ..m }, 8, 8));
+        assert!(!same_lookup(&active, &LoadMedia { gen: 4, ..media_of(&d, 1) }, 8, 8));
+        assert!(valid_playing(&active, &playing(0)));
+        assert!(!valid_playing(&active, &playing(29)));
+        let mut invalid = playing(0);
+        invalid.links.clear();
+        assert!(!valid_playing(&active, &invalid));
+        invalid.current = usize::MAX;
+        assert!(!valid_playing(&active, &invalid));
+    }
+
     #[test]
     fn party_title_never_meets_the_old_episode_index() {
         let mut long = series("Eklenti");

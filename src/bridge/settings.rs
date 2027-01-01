@@ -12,6 +12,8 @@ use crate::error::LogErr;
 use crate::keybindings;
 use crate::services;
 use crate::services::audio_fx::AudioFxService;
+use crate::services::secret_store;
+use crate::services::sub_providers::{self, Provider};
 use crate::services::video::VideoService;
 use crate::state::{AppState, MpvState};
 use crate::{MainWindow, Shell, ShortcutRow};
@@ -102,6 +104,37 @@ pub(crate) fn push_settings(ui: &MainWindow, app_state: &Arc<AppState>) {
     ui.set_shortcuts(build_shortcuts(&s.keybindings));
 }
 
+/// The optional subtitle sources: their keys go to `sub_providers`, the page
+/// only learns whether there is one.
+fn load_sub_keys(ui: &MainWindow, app: &AppState) {
+    let Ok((source, dl)) = app.with(|s, _| (s.subsource_sealed.clone(), s.subdl_sealed.clone())) else { return };
+    let (source, dl) = (secret_store::open_key(&source), secret_store::open_key(&dl));
+    sub_providers::set_key(Provider::SubSource, &source);
+    sub_providers::set_key(Provider::SubDl, &dl);
+    let sh = ui.global::<Shell>();
+    sh.set_sub_source_key(!source.is_empty());
+    sh.set_sub_dl_key(!dl.is_empty());
+}
+
+/// An empty `key` removes the saved one.
+fn save_sub_key(ui: &MainWindow, app: &Arc<AppState>, provider: &str, key: &str) {
+    let Some(p) = Provider::ALL.into_iter().find(|p| p.name() == provider) else { return };
+    let sh = ui.global::<Shell>();
+    let Some(sealed) = secret_store::seal_key(key) else {
+        sh.set_sub_key_status("Anahtar kaydedilmedi. Biçimini veya Windows güvenli deposunu kontrol edin.".into());
+        return;
+    };
+    let removed = sealed.is_empty();
+    let stored = app.with(|s, _| match p {
+        Provider::SubSource => s.subsource_sealed = sealed,
+        Provider::SubDl => s.subdl_sealed = sealed,
+    });
+    if stored.is_err() { return; }
+    persist::save_debounced(app);
+    load_sub_keys(ui, app);
+    sh.set_sub_key_status(format!("{}: {}", p.name(), if removed { "anahtar silindi, istek gönderilmez." } else { "anahtar Windows DPAPI ile kaydedildi." }).into());
+}
+
 pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>) {
     ui.on_set_ui_language({
         let app = app_state.clone();
@@ -113,7 +146,7 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
     // Both sliders emit on every pointer move, so the write is debounced.
     ui.on_set_def_volume({
         let app = app_state.clone();
-        move |v| { let _ = app.with(|s, _| s.volume = f64::from(v)); persist::save_debounced(&app); }
+        move |v| { let _ = app.with(|s, _| s.volume = super::playback::bounded_volume(f64::from(v), s.volume_boost)); persist::save_debounced(&app); }
     });
     ui.on_set_def_speed({
         let app = app_state.clone();
@@ -185,7 +218,9 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
             slint::select_bundled_translation("tr").log_err("apply UI language");
             if let Some(ui) = ui_w.upgrade() {
                 push_settings(&ui, &app);
-                ui.set_max_volume(100.0);
+                load_sub_keys(&ui, &app);
+                ui.global::<Shell>().set_sub_key_status("".into());
+                super::playback::set_volume_boost(&ui, &mpv, &app, false);
                 ui.set_brightness(0); ui.set_contrast(0); ui.set_saturation(0); ui.set_gamma(0); ui.set_display_profile("original".into()); ui.set_vid_zoom(0.0);
                 ui.set_eq_bands(ModelRc::new(VecModel::from(vec![0, 0, 0, 0, 0])));
                 if let Ok(m) = mpv.get() {
@@ -233,6 +268,11 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
     }
     ui.on_open_release_page(crate::update::open_release_page);
     sh.on_tmdb_key_page(crate::update::open_tmdb_key_page);
+    load_sub_keys(ui, app_state);
+    sh.on_sub_key_save({
+        let (ui_w, app) = (ui.as_weak(), app_state.clone());
+        move |provider, key| { if let Some(ui) = ui_w.upgrade() { save_sub_key(&ui, &app, &provider, &key); } }
+    });
 }
 
 fn on_ui(ui: &MainWindow, f: fn(&MainWindow)) -> impl Fn() + 'static {

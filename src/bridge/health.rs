@@ -147,14 +147,40 @@ fn cause(e: &str) -> Option<Health> {
     if has(&["login", "giriş", "api key", "apikey", "api_key", "unauthorized", "401", "configure", "yapılandır", "ayarla", "token gerekli", "credentials", "not configured", "no sections yet", "authentication failed"]) {
         return Some(Health::NeedsConfig);
     }
-    if has(&["zaman aşımı", "timeout", "timed out", "unknownhost", "unknown host", "connect", "connection reset", "reset by peer", "sockettimeout", "ssl", "eof", " 500", " 502", " 503", " 504", " 520", " 521", " 522", " 523", " 524", "cloudflare", "429", "too many requests"]) {
+    if has(&["zaman aşımı", "timeout", "timed out", "unknownhost", "unknown host", "unresolvedaddress", "no address associated", "dns", "connect", "connection reset", "reset by peer", "sockettimeout", "ssl", "eof", " 500", " 502", " 503", " 504", " 520", " 521", " 522", " 523", " 524", "cloudflare", "429", "too many requests"]) {
         return Some(Health::Transient);
     }
     None
 }
 
-/// Broken: the engine crashes, the manifest/providers do not load, or finding
-/// content fails for no recognisable reason. When nothing can be found but
+/// Why the plugin itself did not load, when the plugin is not to blame: the
+/// load took too long (`hung` included) or something it fetched on the way was
+/// not there.
+fn load_trouble(e: &str) -> bool {
+    let l = e.to_lowercase();
+    ["içinde yüklenmedi", "motoru kilitledi"].iter().any(|w| l.contains(w))
+        // As a status of its own, not as part of a longer number.
+        || l.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "403" || w == "404")
+        || cause(e) == Some(Health::Transient)
+}
+
+/// Whether a probe is worth repeating alone before it is kept: a crash or a
+/// timeout may be another plugin's doing, an unexplained error a passing one.
+pub fn worth_retry(steps: &[StepResult]) -> bool {
+    if steps.iter().any(|r| r.outcome == Outcome::Crash) {
+        return true;
+    }
+    match steps.iter().find(|r| r.step == Step::Manifest) {
+        Some(m) if m.outcome == Outcome::Timeout => true,
+        Some(m) if m.outcome == Outcome::Failed => !matches!(cause(&m.error), Some(Health::Incompatible)),
+        // It answered that it has no provider: asking again changes nothing.
+        Some(m) if m.outcome == Outcome::Empty => false,
+        _ => classify(steps) == Health::Broken,
+    }
+}
+
+/// Broken: the engine crashes, the manifest/providers do not load for a reason
+/// of the plugin's own, or finding content fails for no recognisable reason. When nothing can be found but
 /// the reason is known, the plugin is not called broken: it needs config
 /// (login/key), is incompatible (missing engine API), had a transient
 /// network/server error, or simply answered empty (an empty home page is a
@@ -173,6 +199,7 @@ pub fn classify(steps: &[StepResult]) -> Health {
         if m.outcome != Outcome::Ok {
             return match cause(&m.error) {
                 Some(Health::Incompatible) => Health::Incompatible,
+                _ if m.outcome == Outcome::Timeout || load_trouble(&m.error) => Health::Transient,
                 _ => Health::Broken,
             };
         }
@@ -322,7 +349,8 @@ pub fn save_store(dir: &Path, s: &Store) -> Result<(), String> {
 // ───────────────────────────── Probe ─────────────────────────────
 
 fn crashed(e: &str) -> bool {
-    e.starts_with("motor kapandı") || e.contains("motor yanıt vermedi")
+    // "motor kapandı: başka bir eklenti motoru kilitledi" is that other plugin's hang.
+    (e.starts_with("motor kapandı") && !e.contains("motoru kilitledi")) || e.contains("motor yanıt vermedi")
 }
 
 async fn timed_with<F: std::future::Future<Output = Result<Value, String>>>(limit: Duration, f: F) -> (Result<Value, String>, u64, bool) {
@@ -394,11 +422,16 @@ pub fn links_data(load: &Value, url: &str) -> Option<String> {
 
 /// Walk one plugin through every step. `provider` is the engine's name for
 /// the provider to test (the plugin's first one; with a main page if any).
-pub async fn probe(engine: &Arc<Engine>, plugin: &Path, icon_url: &str) -> Vec<StepResult> {
+/// `again` is the one repeat of a probe that failed (`worth_retry`): a plugin
+/// marked hung gets another load, with a first load's time.
+pub async fn probe(engine: &Arc<Engine>, plugin: &Path, icon_url: &str, again: bool) -> Vec<StepResult> {
     // Only a plugin the probe itself loaded is dropped again: one already in
     // use (home page, search) stays loaded instead of paying a reload.
     let was_loaded = engine.is_loaded(plugin).await;
-    let out = probe_steps(engine, plugin, icon_url).await;
+    if again {
+        engine.forget_hung(plugin);
+    }
+    let out = probe_steps(engine, plugin, icon_url, again).await;
     if was_loaded {
         return out;
     }
@@ -408,7 +441,12 @@ pub async fn probe(engine: &Arc<Engine>, plugin: &Path, icon_url: &str) -> Vec<S
     out
 }
 
-async fn probe_steps(engine: &Arc<Engine>, plugin: &Path, icon_url: &str) -> Vec<StepResult> {
+/// Backstop for a load that never settles. The engine's own limit starts once
+/// the load has its permit; waiting for that is not the plugin's time, so this
+/// one is far above it.
+const MANIFEST_BACKSTOP: Duration = Duration::from_secs(600);
+
+async fn probe_steps(engine: &Arc<Engine>, plugin: &Path, icon_url: &str, cold: bool) -> Vec<StepResult> {
     let mut out = Vec::new();
     let target = |extra: Value, prov: &str| {
         let mut t = json!({ "provider": prov, "plugin": plugin.to_string_lossy() });
@@ -419,10 +457,11 @@ async fn probe_steps(engine: &Arc<Engine>, plugin: &Path, icon_url: &str) -> Vec
     };
 
     // Manifest: the plugin loads and registers at least one usable provider.
-    // Leave room for the engine's own load watchdog to handle a hung JVM,
-    // including one retry for a load that only waited behind another's hang.
-    let limit = crate::engine::LOAD_TIMEOUT * 2 + Duration::from_secs(5);
-    let (r, ms, to) = timed_with(limit, engine.plugin_info(plugin)).await;
+    // The engine's own load watchdog handles a hung JVM, including one retry
+    // for a load that only waited behind another's hang.
+    let (r, ms, to) = timed_with(MANIFEST_BACKSTOP, async {
+        if cold { engine.plugin_info_cold(plugin).await } else { engine.plugin_info(plugin).await }
+    }).await;
     let providers: Vec<Value> = r
         .as_ref()
         .ok()
@@ -624,7 +663,7 @@ mod tests {
             let engine = engine.clone();
             tasks.spawn(async move {
                 let start = Instant::now();
-                let steps = probe(&engine, &path, "").await;
+                let steps = probe(&engine, &path, "", false).await;
                 println!("{file} wall_ms={} steps={:?}", start.elapsed().as_millis(),
                     steps.iter().map(|s| (s.step, s.outcome, s.ms)).collect::<Vec<_>>());
                 assert_eq!(steps[0].outcome, Outcome::Ok);
@@ -663,6 +702,60 @@ mod tests {
         let mut v = all_ok(1000);
         v[5].outcome = Outcome::Crash;
         assert_eq!(classify(&v), Health::Broken);
+    }
+
+    fn manifest(outcome: Outcome, error: &str) -> Vec<StepResult> {
+        let mut v = vec![StepResult { step: Step::Manifest, outcome, ms: 5, error: error.into() }];
+        v.extend([Step::Icon, Step::MainPage, Step::Search, Step::Load, Step::LoadLinks].map(skipped));
+        v
+    }
+
+    #[test]
+    fn a_plugin_that_could_not_load_in_time_is_not_broken() {
+        assert_eq!(classify(&manifest(Outcome::Timeout, "")), Health::Transient);
+        for e in [
+            "eklenti 45 sn içinde yüklenmedi; motor yeniden başlatıldı",
+            "eklenti önceki yüklemede motoru kilitledi; bu oturumda devre dışı",
+            "motor zaman aşımı",
+            "java.net.UnknownHostException: example.com",
+            "HTTP 403 Forbidden",
+            "HTTP error: 404",
+        ] {
+            let v = manifest(Outcome::Failed, e);
+            assert_eq!(classify(&v), Health::Transient, "{e}");
+            assert!(worth_retry(&v), "{e}");
+        }
+        // Its own fault stays its own fault.
+        for e in ["IllegalStateException: boom", "invalid dex 14032", ""] {
+            assert_eq!(classify(&manifest(Outcome::Failed, e)), Health::Broken, "{e}");
+        }
+        assert_eq!(classify(&manifest(Outcome::Crash, "motor kapandı: OutOfMemoryError")), Health::Broken);
+        assert_eq!(classify(&manifest(Outcome::Failed, "NoSuchMethodError: x")), Health::Incompatible);
+    }
+
+    #[test]
+    fn another_plugins_hang_is_not_this_ones_crash() {
+        let r = Err("motor kapandı: başka bir eklenti motoru kilitledi".to_owned());
+        let step = result(Step::Manifest, &r, 5, false, |_| false);
+        assert_eq!(step.outcome, Outcome::Failed);
+        assert_eq!(classify(&[step]), Health::Transient);
+        assert!(crashed("motor kapandı: OutOfMemoryError") && crashed("motor yanıt vermedi"));
+    }
+
+    #[test]
+    fn only_doubtful_failures_are_probed_again() {
+        assert!(worth_retry(&manifest(Outcome::Timeout, "")));
+        assert!(worth_retry(&manifest(Outcome::Crash, "motor kapandı")));
+        assert!(worth_retry(&manifest(Outcome::Failed, "IllegalStateException")));
+        assert!(!worth_retry(&manifest(Outcome::Failed, "NoClassDefFoundError: x/Y")));
+        assert!(!worth_retry(&manifest(Outcome::Empty, "kullanılabilir sağlayıcı yok")));
+        assert!(!worth_retry(&all_ok(1000)));
+        let mut v = all_ok(1000);
+        v[2] = StepResult { step: Step::MainPage, outcome: Outcome::Failed, ms: 5, error: "IllegalStateException".into() };
+        v[3].outcome = Outcome::Empty;
+        assert!(worth_retry(&v), "unexplained: classified broken");
+        v[2].error = "HTTP 503 Service".into();
+        assert!(!worth_retry(&v), "a known passing error is recorded as such");
     }
 
     #[test]

@@ -52,6 +52,8 @@ fn op109_rail_input_and_motion_preferences() {
         time.set(time.get() + Duration::from_millis(ms));
         slint::platform::update_timers_and_animations();
     };
+    // The rail's critical spring has a 322 ms period and needs longer to rest.
+    let settle = 1000;
     let rail = RailTest::new().unwrap();
     rail.window().dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
     rail.invoke_select_poster();
@@ -65,30 +67,32 @@ fn op109_rail_input_and_motion_preferences() {
         for reduced in [false, true] {
             rail.invoke_settings(low, reduced);
             advance(1);
-            assert_eq!(rail.get_animated(), !reduced);
-            assert_eq!(rail.get_blur(), !low && !reduced);
+            // Either switch stops all motion (docs/DESIGN.md).
+            let still = low || reduced;
+            assert_eq!(rail.get_animated(), !still);
+            assert_eq!(rail.get_blur(), !still);
             assert!(!rail.invoke_wheel(0., -40., false));
             assert!(rail.invoke_wheel(0., -20., true));
             for _ in 0..80 { assert!(rail.invoke_wheel(-0.25, 0., false)); }
             assert_eq!(rail.get_offset(), 40.);
             rail.invoke_step(200.);
             rail.invoke_step(200.);
-            if reduced { assert_eq!(rail.get_offset(), 440.); }
-            advance(250);
+            if still { assert_eq!(rail.get_offset(), 440.); }
+            advance(settle);
             assert_eq!(rail.get_offset(), 440.);
             rail.invoke_step(200.);
             advance(35);
             let moving = rail.get_offset();
-            if !reduced { assert!(moving > 440. && moving < 640.); }
+            if !still { assert!(moving > 440. && moving < 640.); }
             assert!(rail.invoke_wheel(1.5, 0., false));
-            advance(250);
+            advance(settle);
             assert_eq!(rail.get_offset(), moving - 1.5);
             rail.set_limit(150.);
             advance(1);
             assert_eq!(rail.get_offset(), 150.);
             assert!(!rail.invoke_wheel(-2., 0., false));
             rail.set_limit(1000.);
-            advance(250);
+            advance(settle);
             assert_eq!(rail.get_offset(), 150.);
             assert!(rail.invoke_wheel(200., 0., false));
             assert!(!rail.invoke_wheel(1., 0., false));

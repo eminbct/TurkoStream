@@ -40,7 +40,7 @@ impl Seat {
     }
 
     async fn state(&mut self, playing: bool) -> Reference {
-        self.until("state", |e| if let Event::State(r) = e { (r.playing == playing).then_some(r) } else { None }).await
+        self.until("state", |e| if let Event::State { reference: r, .. } = e { (r.playing == playing).then_some(r) } else { None }).await
     }
 
     async fn closed(&mut self) -> Why {
@@ -169,7 +169,7 @@ async fn a_member_with_control_takes_over_from_the_host() {
 fn only_a_secure_relay_is_taken() {
     assert_eq!(check_relay(" https://relay.example.org ").as_deref(), Ok("https://relay.example.org/"));
     assert!(check_relay("http://127.0.0.1:3340").is_ok());
-    for bad in ["", "relay.example.org", "http://relay.example.org", "https://u:p@relay.example.org", "https://relay.example.org/?a=1", "ftp://relay.example.org"] {
+    for bad in ["", "relay.example.org", "http://relay.example.org", "https://u:p@relay.example.org", "https://relay.example.org/?a=1", "https://relay.example.org/credential", "ftp://relay.example.org"] {
         assert_eq!(check_relay(bad), Err(PartyError::BadRelay), "{bad}");
     }
 }
@@ -196,4 +196,101 @@ async fn two_members_meet_through_the_public_relay() {
     assert!((0.0..1.0).contains(&drift));
     ana.party.send(Command::Leave);
     lead.room(1).await;
+}
+
+
+#[tokio::test]
+async fn heartbeat_expires_only_the_current_link_and_removes_its_member() {
+    use super::{Actor, Link, Net};
+    use std::time::Instant;
+    let (mut actor, _party, mut events) = Actor::start(&config("Host")).await.unwrap();
+    actor.hold(crate::Room::new("room".into(), actor.me, "Host"));
+    let other = PeerId([7; 32]);
+    actor.room.as_mut().unwrap().join(other, "Guest".into(), 1).unwrap();
+    let (out, _rx) = tokio::sync::mpsc::channel(2);
+    actor.links.insert(other, Link {
+        id: 2, out, heartbeat: Instant::now(),
+        writer: tokio::spawn(async {}), reader: tokio::spawn(async {}),
+    });
+    actor.on_net(Net::Gone(other, 1));
+    assert!(actor.links.contains_key(&other));
+    actor.on_net(Net::Msg(other, 2, crate::proto::Msg::Ping { t0_ms: 0 }, Instant::now()));
+    assert!(actor.due().unwrap() > Instant::now());
+    actor.links.get_mut(&other).unwrap().heartbeat = Instant::now();
+    actor.on_time();
+    assert!(actor.links.is_empty() && actor.due().is_none());
+    assert!(matches!(events.try_recv(), Ok(Event::Code(_))));
+    assert!(matches!(events.try_recv(), Ok(Event::Room(_))));
+    assert!(matches!(events.try_recv(), Ok(Event::Room(v)) if v.members.len() == 1 && v.members[0].id == actor.me));
+    actor.ep.close().await;
+}
+
+#[tokio::test]
+async fn invalid_transfer_closes_instead_of_waiting_for_a_missing_host() {
+    let (mut actor, _party, mut events) = super::Actor::start(&config("Guest")).await.unwrap();
+    actor.heard(crate::proto::Msg::TransferHost {
+        peer_id: PeerId([9; 32]),
+        place: crate::proto::Place { id: PeerId([8; 32]), relay: None, direct: Vec::new() },
+    }, 0);
+    assert_eq!(events.try_recv().unwrap(), Event::Closed(Why::HostLeft));
+    assert!(actor.over);
+    actor.ep.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_action_from_a_previous_episode_is_ignored() {
+    let (mut lead, code) = open("Lider").await;
+    let mut ana = enter("Ana", &code).await;
+    lead.room(2).await;
+    for e in [1, 2] {
+        lead.party.send(Command::Load(episode(e, "https://cdn.example.com/v.m3u8")));
+        lead.load().await;
+        ana.load().await;
+    }
+    lead.party.send(Command::ActFor { gen: 1, playing: true, pos_s: 900., rate: 1. });
+    lead.party.send(Command::ActFor { gen: 2, playing: true, pos_s: 10., rate: 1.25 });
+    let got = ana.state(true).await;
+    assert_eq!((got.pos_s, got.rate), (10., 1.25));
+    lead.party.send(Command::Leave);
+    assert_eq!(ana.closed().await, Why::HostLeft);
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_loss_redials_with_the_same_identity_and_no_ghost_seat() {
+    use super::Actor;
+    let (mut lead, code) = open("Lider").await;
+    let (mut a, _party, mut events) = Actor::start(&config("Ana")).await.unwrap();
+    a.secret = code.secret;
+    a.host_place = Some(code.place.clone());
+    let line = a.door(&code.place).unwrap().dial().await.unwrap();
+    a.seated(line);
+    let before = lead.room(2).await;
+    assert_eq!(id_of(&before, "Ana"), a.me);
+    a.links.get_mut(&code.place.id).unwrap().heartbeat = std::time::Instant::now();
+    a.on_time();
+    assert!(a.redial.is_some() && a.due().is_none());
+    let mut offline = false;
+    let mut online = false;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !online {
+            tokio::select! {
+                Some(n) = a.net.1.recv() => a.on_net(n),
+                Some(e) = events.recv() => match e {
+                    Event::Online(false) => offline = true,
+                    Event::Online(true) => online = true,
+                    Event::Closed(why) => panic!("unexpected closure {why:?}"),
+                    _ => {}
+                }
+            }
+        }
+    }).await.unwrap();
+    assert!(offline && a.redial.is_none());
+    let after = lead.room(2).await;
+    assert_eq!(id_of(&after, "Ana"), a.me);
+    assert_eq!(a.seat.view.members.len(), 2);
+    a.command(Command::Leave);
+    a.run().await;
+    lead.room(1).await;
+    lead.party.send(Command::Leave);
 }

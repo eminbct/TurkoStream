@@ -176,6 +176,19 @@ pub fn not_cached(l: &Value) -> bool {
     l.get("cache").and_then(Value::as_str) == Some("missing")
 }
 
+/// Keep these rows available in the expanded list. Automatic choices, including
+/// failover, must not open a different episode or a protected rendition.
+pub(super) fn automatic(l: &Value) -> bool {
+    let clear = match &l["drm"] {
+        Value::Null | Value::Bool(false) => true,
+        Value::String(v) => v.trim().is_empty(),
+        Value::Object(v) => v.is_empty(),
+        Value::Array(v) => v.is_empty(),
+        _ => false,
+    };
+    clear && !not_cached(l) && l["wrongEpisode"] != true && l["protected"] != true
+}
+
 /// How sure it is that the link plays at once: 0 it does (or it is an ordinary
 /// link), 1 the addon does not say, 2 it does not.
 fn cache_rank(l: &Value) -> u8 {
@@ -199,37 +212,197 @@ fn release_words(l: &Value) -> Vec<String> {
 /// Filmed in a cinema, a screener or a 3D picture: plays only when nothing
 /// else is there.
 fn unwanted(l: &Value) -> bool {
+    is_lazy(l) && unwanted_words(&release_words(l))
+}
+
+fn unwanted_words(words: &[String]) -> bool {
     const WORDS: [&str; 22] = [
         "cam", "camrip", "hdcam", "hqcam", "ts", "hdts", "tsrip", "telesync", "tc", "hdtc", "telecine",
         "scr", "screener", "dvdscr", "bdscr", "webscr", "predvd", "3d", "hsbs", "htab", "sbs", "hou",
     ];
-    is_lazy(l) && release_words(l).iter().any(|w| WORDS.contains(&w.as_str()))
+    words.iter().any(|w| WORDS.contains(&w.as_str()))
 }
 
 pub fn is_remux(l: &Value) -> bool {
     release_words(l).iter().any(|w| w == "remux" || w == "bdremux")
 }
 
-/// How far a link of an addon is from one that simply plays: 0 is a WEB-DL or
-/// BluRay encode (in 4K with HDR) of a moderate size. A Remux is not worse to
-/// look at, but it needs a much faster line. Ordinary links are all 0.
-fn effort(l: &Value) -> u8 {
-    const GB: u64 = 1 << 30;
-    if !is_lazy(l) { return 0; }
+/// One extraction per candidate per ranking pass. Network evidence is supplied
+/// by the caller. Building a list must never open a lazy address.
+#[derive(Default)]
+struct SourceFacts {
+    score: i32,
+    eligible: bool,
+    dv5: bool,
+    unwanted: bool,
+    keys: Vec<String>,
+}
+
+fn technical(l: &Value, audio: Option<&str>, ranged: Option<bool>, failed: bool) -> SourceFacts {
+    if !is_lazy(l) {
+        return SourceFacts::default();
+    }
     let words = release_words(l);
     let has = |w: &[&str]| words.iter().any(|x| w.contains(&x.as_str()));
     let pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
-    let size = l.get("size").and_then(Value::as_u64).unwrap_or(0);
-    let uhd = res_class(height(l)) == 5;
-    let mut out = 0;
-    if has(&["remux", "bdremux"]) { out += 5; } else if size > 40 * GB { out += 4; }
-    if has(&["upscaled", "upscale", "aiupscale"]) || pair("ai", "enhanced") { out += 8; }
-    if has(&["av1"]) { out += 2; }
-    let good = has(&["webdl", "bluray", "bdrip", "brrip", "remux", "bdremux"]) || pair("web", "dl") || pair("blu", "ray");
-    if !good { out += 1; }
-    if uhd && !has(&["hdr", "hdr10", "hdr10+", "hdr10plus"]) { out += 1; }
-    if uhd && (1..2 * GB).contains(&size) { out += 2; }
-    out
+    let dv = has(&["dv", "dovi", "dvhe", "dvh1", "dv8", "dvp8", "dovi8"]) || pair("dolby", "vision");
+    let dv5 = has(&["dv5", "dvp5", "dovi5", "dv05", "dovip5"])
+        || dv && (has(&["p5", "profile5"]) || ["dv", "dvhe", "dvh1", "dovi", "profile"].iter().any(|a| pair(a, "05") || pair(a, "5")));
+    let compatible =
+        has(&["hdr", "hdr10", "hdr10+", "hdr10plus", "dv8", "dvp8", "dovi8"]) || dv && (has(&["p8", "profile8"]) || pair("dv", "8") || pair("dvhe", "08") || pair("profile", "8"));
+    let vision = if dv5 {
+        -35
+    } else if compatible {
+        8
+    } else if dv {
+        -6
+    } else if has(&["sdr"]) {
+        6
+    } else {
+        0
+    };
+    let codec = if has(&["hevc", "x265", "h265"]) || pair("h", "265") {
+        6
+    } else if has(&["av1"]) {
+        5
+    } else if has(&["avc", "x264", "h264"]) || pair("h", "264") {
+        4
+    } else {
+        0
+    };
+    let release = if has(&["remux", "bdremux"]) {
+        -6
+    } else if has(&["webdl", "bluray", "bdrip", "brrip"]) || pair("web", "dl") || pair("blu", "ray") {
+        12
+    } else if has(&["webrip"]) || pair("web", "rip") {
+        4
+    } else {
+        0
+    };
+    let upscale = has(&["upscale", "upscaled", "aiupscale"]) || pair("ai", "enhanced");
+    let tr = has(&["tr", "tur", "türkçe", "turkish", "turkce"]) || audio == Some(DUB);
+    let surround = pair("5", "1") || pair("7", "1") || has(&["ddp5", "dd5", "dd+5"]);
+    let dd = words.iter().any(|w| w.starts_with("ddp") || w.starts_with("dd+") || w == "eac3");
+    let atmos = has(&["atmos"]);
+    let multi = has(&["dual", "multi"]);
+    let sound = (6 * i32::from(tr) + 2 * i32::from(surround) + 2 * i32::from(dd) + 3 * i32::from(atmos) + 2 * i32::from(multi)).min(12);
+    let cache = match l["cacheProof"].as_str() {
+        _ if !is_cached(l) => 0,
+        Some("torbox") => 30,
+        Some("structured") => 26,
+        _ => 20,
+    };
+    let seek = match ranged.or_else(|| l["seekable"].as_bool()) {
+        Some(false) => -45,
+        Some(true) if l["fullRange"] == true => 32,
+        Some(true) => 26,
+        None if l["hlsVod"] == true => 17,
+        None if l["rangeHint"] == true => 8,
+        None => 0,
+    };
+    let h = height(l);
+    let size = l["size"].as_u64().filter(|&n| n > 0);
+    let single = l["singleFile"].as_bool().unwrap_or_else(|| !has(&["pack", "complete", "season", "collection"]) && l["pack"] != true);
+    let mut rate = 0;
+    if let (Some(bytes), Some(seconds)) = (size.filter(|_| single), l["duration_s"].as_f64().filter(|s| (60.0..=86400.0).contains(s))) {
+        let mbps = bytes as f64 * 8e-6 / seconds;
+        let (min, max) = match h {
+            2160.. => (15., 45.),
+            1440.. => (9., 25.),
+            _ => (5., 15.),
+        };
+        rate = if (min..=max).contains(&mbps) {
+            14
+        } else if mbps > max * 1.5 {
+            -18
+        } else {
+            -5
+        };
+        if let Some(cap) = l["network_mbps"].as_f64().filter(|&n| n > 0.).or_else(measured_capacity) {
+            rate += if cap < mbps {
+                -40
+            } else if cap < mbps * 1.3 {
+                -12
+            } else {
+                6
+            };
+        }
+    } else if single && size.is_some_and(|n| n > 40 << 30) {
+        rate = -10;
+    }
+    let score = cache + seek + release + vision + codec + sound + rate - 25 * i32::from(upscale)
+        + match h {
+            2160.. => 16,
+            1440.. => 12,
+            1080.. => 8,
+            _ => 0,
+        };
+    let mut keys = Vec::with_capacity(3);
+    if let (Some(hash), Some(bytes)) = (l["videoHash"].as_str().filter(|h| !h.is_empty()), size.filter(|_| single)) {
+        keys.push(format!("v:{}:{bytes}", hash.to_ascii_lowercase()));
+    }
+    if let Some(hash) = l["torrent"].as_str() {
+        if let Some(file) = l["fileIdx"].as_u64() {
+            keys.push(format!("t:{hash}:{file}"));
+        } else if let Some(file) = l["filename"].as_str() {
+            keys.push(format!("f:{hash}:{}", file.to_lowercase()));
+        }
+    }
+    let name = l["filename"].as_str().or_else(|| l["release"].as_str()).or_else(|| l["name"].as_str()).unwrap_or_default().to_lowercase();
+    let source = s(l, "source").to_lowercase();
+    let name = name.strip_prefix(&source).filter(|rest| rest.starts_with(|c: char| !c.is_alphanumeric())).unwrap_or(&name);
+    let norm = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    if norm.len() >= 8 && !matches!(norm.as_str(), "1080p mkv" | "2160p mkv" | "1440p mkv") {
+        let mut variants: Vec<_> = words
+            .iter()
+            .filter(|w| {
+                matches!(
+                    w.as_str(),
+                    "extended"
+                        | "uncut"
+                        | "directors"
+                        | "theatrical"
+                        | "imax"
+                        | "unrated"
+                        | "dub"
+                        | "dubbed"
+                        | "eng"
+                        | "en"
+                        | "fr"
+                        | "de"
+                        | "es"
+                        | "ita"
+                        | "rus"
+                        | "jpn"
+                        | "hindi"
+                        | "aac"
+                        | "dts"
+                        | "truehd"
+                )
+            })
+            .collect();
+        variants.sort_unstable();
+        variants.dedup();
+        keys.push(digest((norm, h, codec, (dv, vision), (audio, tr, surround, dd, atmos, multi), variants, size, release, upscale)));
+    }
+    if keys.is_empty() {
+        keys.push(link_id(l));
+    }
+    let unwanted = unwanted_words(&words);
+    let eligible = !failed && !unwanted && automatic(l) && l["failed"] != true;
+    SourceFacts { score, eligible, dv5, unwanted, keys }
+}
+
+static CAPACITY: std::sync::Mutex<Option<(std::time::Instant, f64)>> = std::sync::Mutex::new(None);
+
+pub(super) fn note_capacity(bytes_per_second: f64) {
+    if bytes_per_second.is_finite() && bytes_per_second > 0.0 {
+        *CAPACITY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((std::time::Instant::now(), bytes_per_second * 8e-6));
+    }
+}
+
+fn measured_capacity() -> Option<f64> {
+    CAPACITY.lock().ok()?.as_ref().filter(|(at, _)| at.elapsed().as_secs() < 120).map(|(_, n)| *n)
 }
 
 /// The place of the link's addon in the user's list.
@@ -302,9 +475,14 @@ pub(super) fn ranked(links: &[Value], labels: &[Option<(String, bool)>], pref: O
             && (p.host == host_of(l) || p.host == family(l, audio(i))));
         let success = last.is_some_and(|v| v == family(l, audio(i)));
         let seek = seek_score(ranged, i);
-        // For proven seekable sources, prefer resolution over passive history.
-        let ease = std::cmp::Reverse((effort(l), addon_rank(l)));
-        std::cmp::Reverse((!not_cached(l), !unwanted(l), std::cmp::Reverse(cache_rank(l)), !bad.get(i).copied().unwrap_or(false), seek, pin, std::cmp::Reverse(lead_rank(l)), seek != 2 && success, height(l), ease, success))
+        let failed = bad.get(i).copied().unwrap_or(false);
+        let f = technical(l, audio(i), ranged.get(i).copied().flatten(), failed);
+        let lazy = is_lazy(l);
+        let quality = if lazy { i64::from(f.score) } else { height(l) };
+        use std::cmp::Reverse;
+        Reverse((!not_cached(l), if lazy { f.eligible } else { !failed }, if lazy { 1 } else { seek },
+            pin, Reverse(lead_rank(l)), !lazy && seek != 2 && success, quality, success,
+            Reverse(addon_rank(l)), Reverse(lazy.then(|| link_id(l)))))
     });
     indices
 }
@@ -773,24 +951,58 @@ pub struct Row {
 /// A list of online sources longer than this is shown as its suggestions.
 const SHORT_LIST: usize = 6;
 
-/// The few links of `sorted` worth offering first: the one that plays by
-/// itself, the Remux beside it, a second one like the first, and a lighter one.
-fn suggestions(links: &[Value], sorted: &[usize], ok: impl Fn(usize) -> bool) -> Vec<(usize, &'static str)> {
-    let mut names = std::collections::HashSet::new();
-    let mut fit: Vec<usize> = sorted.iter().copied()
-        .filter(|&i| is_lazy(&links[i]) && ok(i) && !not_cached(&links[i]) && !unwanted(&links[i]))
-        .filter(|&i| mirror_key(&links[i], None).is_none_or(|k| names.insert(k)))
-        .collect();
-    if fit.iter().any(|&i| is_cached(&links[i])) { fit.retain(|&i| is_cached(&links[i])); }
-    let Some(&first) = fit.first() else { return Vec::new() };
-    let class = |i: usize| res_class(height(&links[i]));
-    let mut out = vec![(first, "En uyumlu")];
-    if !is_remux(&links[first]) {
-        out.extend(fit.iter().find(|&&i| class(i) == class(first) && is_remux(&links[i])).map(|&i| (i, "En yüksek kalite")));
+/// Ready beats unknown within a resolution. Deduplicate before counting
+/// compatible 4K releases, so two addons cannot fill both slots with one file.
+fn suggestions(links: &[Value], sorted: &[usize], facts: &[SourceFacts]) -> Vec<(usize, &'static str)> {
+    use std::collections::HashSet;
+    let mut seen = HashSet::new();
+    let mut pool: Vec<_> = sorted.iter().copied().filter(|&i| facts[i].eligible).collect();
+    pool.sort_by_key(|&i| !is_cached(&links[i]));
+    pool.retain(|&i| {
+        let keys = &facts[i].keys;
+        let fresh = keys.iter().all(|k| !seen.contains(k));
+        seen.extend(keys.iter().cloned());
+        fresh
+    });
+    let h = |i: usize| height(&links[i]);
+    let compatible = pool.iter().filter(|&&i| h(i) == 2160 && !facts[i].dv5).count();
+    let mut dv_slots = 2usize.saturating_sub(compatible);
+    pool.retain(|&i| {
+        if h(i) != 2160 || !facts[i].dv5 {
+            return true;
+        }
+        if dv_slots == 0 {
+            return compatible == 0;
+        }
+        dv_slots -= 1;
+        true
+    });
+    let mut picks = Vec::with_capacity(5);
+    for target in [2160, 1080, 2160, 1080, 1440] {
+        if let Some(at) = pool.iter().position(|&i| h(i) == target) {
+            picks.push(pool.remove(at));
+        }
     }
-    out.extend(fit.iter().find(|&&i| i != first && class(i) == class(first) && !is_remux(&links[i])).map(|&i| (i, "Yedek")));
-    out.extend(fit.iter().find(|&&i| class(i) < class(first) && !is_remux(&links[i])).map(|&i| (i, "Daha az veri")));
-    out
+    while picks.len() < 5 && !pool.is_empty() {
+        let at = pool.iter().enumerate().min_by_key(|&(_, &i)| (h(i) < 1080, picks.iter().filter(|&&p| h(p) == h(i)).count(), std::cmp::Reverse(h(i)))).map_or(0, |(at, _)| at);
+        picks.push(pool.remove(at));
+    }
+    picks
+        .into_iter()
+        .enumerate()
+        .map(|(n, i)| {
+            (
+                i,
+                match (n, h(i)) {
+                    (0, _) => "En uyumlu",
+                    (_, 2160) => "4K",
+                    (_, 1440) => "2K",
+                    (_, 1080) => "1080p",
+                    _ => "Yedek",
+                },
+            )
+        })
+        .collect()
 }
 
 fn res_name(h: i64) -> String {
@@ -809,13 +1021,18 @@ const SUGGESTED: i64 = -3;
 pub fn order(links: &[Value], labels: &[Option<(String, bool)>], failed: &[bool], ranged: &[Option<bool>]) -> Vec<Row> {
     let mut idx: Vec<usize> = (0..links.len()).collect();
     let ok = |i: usize| !failed.get(i).copied().unwrap_or(false);
-    // Having been opened once does not move an online source up its list.
-    let seek = |i: usize| if is_lazy(&links[i]) { 1 } else { seek_score(ranged, i) };
+    let facts: Vec<_> = links.iter().enumerate().map(|(i,l)| {
+        let audio = labels.get(i).and_then(Option::as_ref).map(|v| v.0.as_str());
+        technical(l, audio, ranged.get(i).copied().flatten(), !ok(i))
+    }).collect();
     idx.sort_by_cached_key(|&i| {
         let l = &links[i];
-        (not_cached(l), unwanted(l), std::cmp::Reverse(ok(i)), std::cmp::Reverse(seek(i)), lead_rank(l), std::cmp::Reverse(height(l)), cache_rank(l), effort(l), addon_rank(l), i)
+        let lazy = is_lazy(l);
+        let seek = if lazy { 1 } else { seek_score(ranged,i) };
+        (not_cached(l), facts[i].unwanted, !ok(i), std::cmp::Reverse(seek), lead_rank(l), std::cmp::Reverse(height(l)),
+            std::cmp::Reverse(facts[i].score), addon_rank(l), lazy.then(|| link_id(l)))
     });
-    let picks = suggestions(links, &idx, ok);
+    let picks = suggestions(links, &idx, &facts);
     let pick_of = |i: usize| picks.iter().find(|p| p.0 == i).map_or("", |p| p.1);
     if !picks.is_empty() {
         idx.retain(|&i| pick_of(i).is_empty());
@@ -832,7 +1049,7 @@ pub fn order(links: &[Value], labels: &[Option<(String, bool)>], failed: &[bool]
         let h = match &links[i] {
             _ if !pick.is_empty() => SUGGESTED,
             l if not_cached(l) => NOT_CACHED,
-            l if unwanted(l) => UNWANTED,
+            _ if facts[i].unwanted => UNWANTED,
             l => height(l),
         };
         let header = match h {
@@ -879,12 +1096,12 @@ pub(super) fn fallback_ranked(links: &[Value], labels: &[Option<(String, bool)>]
     let (h, lab) = (height(cur), label(current));
     let key = mirror_key(cur, lab);
     (0..links.len())
-        .filter(|i| *i != current && !failed.get(*i).copied().unwrap_or(false) && !not_cached(&links[*i]))
+        .filter(|i| *i != current && !failed.get(*i).copied().unwrap_or(false) && automatic(&links[*i]))
         .filter(|i| label(*i) == lab)
         .filter(|i| pos <= 30.0 || ranged.get(*i).copied().flatten() != Some(false))
         .min_by_key(|i| {
             let same = key.is_some() && mirror_key(&links[*i], label(*i)) == key;
-            (unwanted(&links[*i]), bad.get(*i).copied().unwrap_or(false), cache_rank(&links[*i]), std::cmp::Reverse(seek_score(ranged, *i)), order.iter().position(|v| v == i).unwrap_or(usize::MAX), !same, lead_rank(&links[*i]), height(&links[*i]) != h, std::cmp::Reverse(height(&links[*i])), effort(&links[*i]), addon_rank(&links[*i]), *i)
+            (unwanted(&links[*i]), bad.get(*i).copied().unwrap_or(false), cache_rank(&links[*i]), std::cmp::Reverse(seek_score(ranged, *i)), order.iter().position(|v| v == i).unwrap_or(usize::MAX), !same, lead_rank(&links[*i]), height(&links[*i]) != h, std::cmp::Reverse(height(&links[*i])), std::cmp::Reverse(technical(&links[*i], label(*i), ranged.get(*i).copied().flatten(), false).score), addon_rank(&links[*i]), *i)
         })
 }
 
@@ -1214,14 +1431,14 @@ mod tests {
         ];
         let none = vec![None; l.len()];
         let play = ranked(&l, &none, None, None, None, &[], &[]);
-        assert_eq!(play[..4], [5, 3, 1, 2], "the user's first addon, then the next; the Remux after them");
+        assert_eq!(play[..4], [5, 3, 2, 7], "the user's first addon, then the next; the Remux after them");
         assert_eq!(play[7], 4, "not cached is never before the others: {play:?}");
 
         let rows = order(&l, &none, &[false; 8], &[]);
         let top: Vec<_> = rows.iter().take_while(|r| !r.pick.is_empty()).map(|r| (r.idx, r.pick)).collect();
-        assert_eq!(top, [(5, "En uyumlu"), (1, "En yüksek kalite"), (3, "Yedek"), (2, "Daha az veri")]);
+        assert_eq!(top, [(5, "En uyumlu"), (2, "1080p"), (3, "4K"), (1, "4K"), (7, "Yedek")]);
         assert_eq!(rows[0].header, "Önerilen");
-        assert!(rows[..4].iter().all(|r| !r.folded) && rows[4..].iter().all(|r| r.folded));
+        assert!(rows[..5].iter().all(|r| !r.folded) && rows[5..].iter().all(|r| r.folded));
         assert_eq!(rows.iter().map(|r| r.idx).collect::<std::collections::HashSet<_>>().len(), 8, "nothing is lost");
         // What failed is not suggested, and the next one takes its place.
         let mut failed = [false; 8];
@@ -1231,6 +1448,104 @@ mod tests {
         // No 4K: the 1080p. Only a recording: still something to play.
         assert_eq!(ranked(&[l[7].clone(), l[2].clone(), l[0].clone()], &none[..3], None, None, None, &[], &[]), [1, 0, 2]);
         assert_eq!(ranked(&l[..1], &none[..1], None, None, None, &[], &[]), [0]);
+    }
+
+    fn picks(links: &[Value]) -> Vec<usize> {
+        order(links, &[], &[], &[]).into_iter().filter(|r| !r.pick.is_empty()).map(|r| r.idx).collect()
+    }
+
+    #[test]
+    fn balanced_releases_are_independent_of_arrival_order() {
+        let mut v: Vec<_> =
+            (0..140).map(|n| online(&format!("Show.WEB-DL.x265.group{n}"), [2160, 1080, 1440, 720][n % 4], 6, if n % 4 == 0 { "ready" } else { "unknown" }, 0)).collect();
+        let ids = |v: &[Value]| picks(v).iter().map(|&i| link_id(&v[i])).collect::<Vec<_>>();
+        let resolutions = |v: &[Value]| picks(v).iter().map(|&i| height(&v[i])).collect::<Vec<_>>();
+        assert_eq!(resolutions(&v), [2160, 1080, 2160, 1080, 1440]);
+        let first = ids(&v);
+        v.reverse();
+        v.rotate_left(37);
+        assert_eq!(ids(&v), first);
+        v.retain(|l| height(l) != 1440);
+        assert_eq!(resolutions(&v), [2160, 1080, 2160, 1080, 2160]);
+        v.retain(|l| height(l) == 1080);
+        assert_eq!(resolutions(&v), [1080; 5]);
+    }
+
+    #[test]
+    fn deduplicates_releases_but_keeps_dubs_and_edits() {
+        let mut v = vec![online("Film.2024.WEB-DL", 1080, 5, "ready", 0); 6];
+        for (i, l) in v.iter_mut().enumerate() {
+            l["lazy"] = format!("addon{i}").into();
+        }
+        v[1]["name"] = "Film 2024 WEB DL".into();
+        v[2]["about"] = "TR DUB".into();
+        v[3]["about"] = "extended".into();
+        v[4]["name"] = "Another release".into();
+        v[5]["name"] = "Third release".into();
+        for i in [0, 4] {
+            v[i]["videoHash"] = "0123456789abcdef".into();
+        }
+        for i in [0, 5] {
+            v[i]["torrent"] = "abc".into();
+            v[i]["fileIdx"] = 2.into();
+        }
+        assert_eq!(picks(&v).len(), 3);
+        assert_eq!(order(&v, &[], &[], &[]).len(), 6);
+    }
+
+    #[test]
+    fn dolby_vision_compatibility_and_invalid_sources() {
+        let mut v: Vec<_> = ["Movie DV5 A", "Movie DV Profile 5 B", "Movie HDR10 C", "Movie DV8.1 D"].iter().map(|s| online(s, 2160, 9, "ready", 0)).collect();
+        assert_eq!(picks(&v[..2]).len(), 2);
+        assert!(picks(&v[..3]).contains(&2));
+        assert_eq!(picks(&v).len(), 2);
+        assert!(picks(&v).iter().all(|&i| i >= 2));
+        for (l, key) in v.iter_mut().zip(["wrongEpisode", "drm", "failed", "protected"]) {
+            l[key] = true.into();
+        }
+        assert!(picks(&v).is_empty());
+    }
+
+    #[test]
+    fn seekable_encode_beats_broken_range_and_oversize_remux() {
+        let mut v =
+            vec![online("Film WEB-DL HDR10", 2160, 20, "ready", 0), online("Film Remux HDR10 HEVC", 2160, 80, "ready", 0), online("Film BluRay HDR10 HEVC", 2160, 18, "ready", 0)];
+        for l in &mut v {
+            l["duration_s"] = 7200.into();
+        }
+        let ranges = [Some(false), Some(true), Some(true)];
+        assert_eq!(order(&v, &[], &[], &ranges)[0].idx, 2);
+        assert_eq!(ranked(&v, &[], None, None, None, &ranges, &[])[0], 2);
+        v[1]["singleFile"] = false.into();
+        let pack = technical(&v[1], None, None, false).score;
+        v[1]["size"] = json!(1u64 << 30);
+        assert_eq!(technical(&v[1], None, None, false).score, pack);
+    }
+
+    #[test]
+    fn ready_is_local_to_the_quota_and_proof_strength_is_scored() {
+        let mut l = vec![
+            online("Movie One DV5", 2160, 9, "ready", 0),
+            online("Movie Two WEB-DL", 2160, 9, "unknown", 0),
+            online("Movie Three WEB-DL", 1080, 5, "unknown", 0),
+            online("Movie Four WEB-DL", 1440, 5, "missing", 0),
+        ];
+        assert_eq!(picks(&l), [0, 2, 1]);
+        let score = |l: &Value| technical(l, None, None, false).score;
+        let tag = score(&l[0]);
+        l[0]["cacheProof"] = "structured".into();
+        assert_eq!(score(&l[0]), tag + 6);
+        l[0]["cacheProof"] = "torbox".into();
+        assert_eq!(score(&l[0]), tag + 10);
+        let baseline = score(&l[1]);
+        l[1]["rangeHint"] = true.into();
+        assert_eq!(score(&l[1]), baseline + 8);
+        l[1]["hlsVod"] = true.into();
+        assert_eq!(score(&l[1]), baseline + 17);
+        assert_eq!(technical(&l[1], None, Some(true), false).score, baseline + 26);
+        l[1]["fullRange"] = true.into();
+        assert_eq!(technical(&l[1], None, Some(true), false).score, baseline + 32);
+        assert_eq!(technical(&l[1], None, Some(false), false).score, baseline - 45);
     }
 
     #[test]
@@ -1245,7 +1560,7 @@ mod tests {
         assert_eq!(facts(&pack), ("Remux".into(), String::new(), "4.0 GB".into()));
         // The ordinary sources of a plugin are left as they were.
         assert!(!unwanted(&m("Film CAM", "X", 1080)));
-        assert_eq!(effort(&m("Film REMUX", "X", 2160)), 0);
+        assert_eq!(technical(&m("Film REMUX", "X", 2160), None, None, false).score, 0);
     }
 
     #[test]

@@ -17,16 +17,18 @@ pub(super) struct Found {
     links: Mutex<Vec<Value>>,
     subs: Mutex<Vec<Value>>,
     count: watch::Sender<usize>,
+    video: watch::Sender<usize>,
 }
 
 impl Default for Found {
-    fn default() -> Self { Self { links: Mutex::default(), subs: Mutex::default(), count: watch::channel(0).0 } }
+    fn default() -> Self { Self { links: Mutex::default(), subs: Mutex::default(), count: watch::channel(0).0, video: watch::channel(0).0 } }
 }
 
 impl Found {
     pub(super) fn add(&self, sub: bool, item: Value) {
         let list = if sub { &self.subs } else { &self.links };
         list.lock().unwrap_or_else(|e| e.into_inner()).push(item);
+        if !sub { self.video.send_modify(|n| *n += 1); }
         self.count.send_modify(|n| *n += 1);
     }
     pub(super) fn links(&self) -> Vec<Value> { self.links.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() }
@@ -48,7 +50,7 @@ impl Flight {
             .as_deref().expect("ready reply").clone()
     }
 
-    pub(super) fn done(&self) -> bool { self.answer.borrow().is_some() }
+    pub(super) fn done(&self) -> bool { self.answer.borrow().is_some() || self.answer.has_changed().is_err() }
 
     /// Waits for more than `seen` items or the final answer; the count then.
     pub(super) async fn more(&self, seen: usize) -> usize {
@@ -60,15 +62,28 @@ impl Flight {
         }
     }
 
+    pub(super) async fn video_after(&self, seen: usize) {
+        let mut video = self.found.video.subscribe();
+        let mut answer = self.answer.clone();
+        tokio::select! {
+            _ = video.wait_for(|n| *n > seen) => {},
+            _ = answer.wait_for(Option::is_some) => {},
+        }
+    }
+
+    pub(super) fn videos(&self) -> Vec<Value> { self.found.links() }
+
+    pub(super) fn elapsed(&self) -> Duration { self.started.elapsed() }
+
     /// The final answer, or what was found by the moment `ready` accepts it
     /// (`completed: false`). `ready` sees the links, the time since the start
-    /// and since the last new item; it is asked again on each new item and
+    /// and since the last video. It is asked again on each new video and
     /// when the time it named has passed.
     pub(super) async fn enough(&self, ready: impl Fn(&[Value], Duration, Duration) -> Enough) -> Reply {
         let (mut seen, mut last) = (0, Instant::now());
         loop {
             if self.done() { return self.result().await; }
-            let now = *self.found.count.borrow();
+            let now = *self.found.video.borrow();
             if now > seen { (seen, last) = (now, Instant::now()); }
             let links = self.found.links();
             let wait = match ready(&links, self.started.elapsed(), last.elapsed()) {
@@ -76,7 +91,7 @@ impl Flight {
                 Enough::After(d) => d,
                 Enough::No => Duration::from_secs(3600),
             };
-            let _ = tokio::time::timeout(wait.max(Duration::from_millis(5)), self.more(seen)).await;
+            let _ = tokio::time::timeout(wait.max(Duration::from_millis(5)), self.video_after(seen)).await;
         }
     }
 
@@ -197,6 +212,8 @@ pub(super) struct Warm {
     gen: u64,
     idx: usize,
     provider: PathBuf,
+    ttl: Duration,
+    prepared: Option<Value>,
     flight: Arc<Flight>,
 }
 
@@ -208,12 +225,13 @@ pub(super) fn warm(ctx: &Arc<Ctx>, p: &Prov, gen: u64, idx: usize, full: bool) -
     let mut st = ctx.st();
     if st.detail_gen != gen || st.resolving || st.playing.is_some() != full { return None; }
     let flight = links(ctx, p, &st.detail.eps.get(idx)?.data);
-    st.warm = Some(Warm { gen, idx, provider: p.path.clone(), flight: flight.clone() });
+    let ttl = if full { PRELOAD_TTL } else { WARM_TTL };
+    st.warm = Some(Warm { gen, idx, ttl, prepared: None, provider: p.path.clone(), flight: flight.clone() });
     // Never retain an unclaimed response for the life of a detail page.
     let owner = Arc::downgrade(ctx);
     let weak = Arc::downgrade(&flight);
     tokio::spawn(async move {
-        tokio::time::sleep(WARM_TTL).await;
+        tokio::time::sleep(ttl).await;
         if let (Some(ctx), Some(f)) = (owner.upgrade(), weak.upgrade()) {
             let mut st = ctx.st();
             if st.warm.as_ref().is_some_and(|w| Arc::ptr_eq(&w.flight, &f)) {
@@ -224,16 +242,173 @@ pub(super) fn warm(ctx: &Arc<Ctx>, p: &Prov, gen: u64, idx: usize, full: bool) -
     Some(flight)
 }
 
-/// The episode's links to start with (`start_now`), and the flight that may
-/// still be finding more. `ok` says which links count.
-pub(super) async fn open(ctx: &Arc<Ctx>, p: &Prov, gen: u64, idx: usize, data: &str, ok: impl Fn(&Value) -> bool) -> (Arc<Flight>, Reply) {
+/// The outgoing episode is saved once. Offline files already have their
+/// own progress writer in downloads::play_file.
+pub(super) fn save_switch(ctx: &Ctx, ms: &Arc<MpvState>, target: usize) {
+    let (next, completed) = {
+        let st = ctx.st();
+        let Some(p) = st.playing.as_ref() else { return };
+        (st.detail.next_ep(p.detail_ep) == Some(target), st.detail.history.get(&st.detail.ep_key(p.detail_ep)).is_some_and(|h| h.0))
+    };
+    let Ok(m) = ms.get() else { return };
+    // Natural EOF has already written a completed row and refreshed history.
+    if completed && m.get::<bool>("eof-reached").unwrap_or(false) {
+        return;
+    }
+    let raw = m.get::<f64>("time-pos").unwrap_or_default();
+    let dur = m.get::<f64>("duration").unwrap_or_default();
+    let finished = next && dur > 0. && crate::bridge::playback::watched_pos(raw, dur) / dur > 0.85;
+    save_progress_with(ctx, raw, dur, finished);
+    refresh_history(ctx);
+}
+
+/// Keep the producer alive when a click cancels the preload consumer.
+/// A partial snapshot always hands the same producer to late_links,
+/// even when the final response arrived while the UI was switching.
+pub(super) fn take_more(ctx: &Ctx, gen: u64, idx: usize, answer: &Value) -> Option<Arc<Flight>> {
+    let w = ctx.st().warm.take()?;
+    (w.gen == gen && w.idx == idx && answer["completed"] == false).then_some(w.flight)
+}
+
+pub(super) async fn early(ctx: &Arc<Ctx>, p: &Prov, app: &Arc<AppState>, d: &Detail, idx: usize, flight: &Flight, preload: bool) -> Reply {
+    let valid = |l: &Value| link_ok(l) && sources::automatic(l) && source_choice::matches_episode(d, idx, l);
+    let race = async {
+        if remote::handles(p) || discover::handles(p) {
+            flight.start_links(valid).await
+        } else {
+            source_choice::early(app, d, idx, flight, valid, || {
+                let st = ctx.st();
+                !preload || (st.playing.is_some() && !st.resolving)
+            })
+            .await
+        }
+    };
+    tokio::time::timeout(links_wait(p), race).await.unwrap_or_else(|_| Err("zaman aşımı".into()))
+}
+
+/// Stage one publishes the first usable snapshot. The original Flight stays
+/// in Warm for the click, including while TorBox is inspecting a file list.
+/// Only an answered, ordinary HTTP link is handed to Fusion.
+pub(super) async fn preload_episode(ctx: &Arc<Ctx>, p: &Prov, app: &Arc<AppState>, ms: &Arc<MpvState>, gen: u64, idx: usize, flight: &Arc<Flight>) -> bool {
+    let d = ctx.st().detail.clone();
+    let allowed = || {
+        let owned = {
+            let st = ctx.st();
+            st.detail_gen == gen
+                && !st.resolving
+                && st.playing.as_ref().is_some_and(|v| st.detail.next_ep(v.detail_ep) == Some(idx))
+                && st.warm.as_ref().is_some_and(|w| Arc::ptr_eq(&w.flight, flight))
+        };
+        owned && ms.get().is_ok_and(|m| crate::bridge::playback::may_read(m, crate::bridge::playback::Helper::Preload))
+    };
+    if idx >= d.eps.len() || !allowed() {
+        return false;
+    }
+    let Ok(mut answer) = early(ctx, p, app, &d, idx, flight, true).await else { return false };
+    let links = dedupe_links(answer["links"].as_array().into_iter().flatten().filter(|l| link_ok(l) && source_choice::matches_episode(&d, idx, l)).cloned().collect());
+    let Some(i) = source_choice::prepare(app, &d, idx, &links, true, allowed).await else {
+        if !allowed() {
+            *PRELOAD_TRIED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        return false;
+    };
+    if !allowed() {
+        return false;
+    }
+    let link = &links[i];
+    if sources::is_lazy(link) {
+        source_choice::inspect_next(ctx, &mut answer, link).await;
+        if !allowed() {
+            return false;
+        }
+    }
+    let subs = crate::bridge::subfiles::parse_subs(answer.get("subtitles"));
+    // `inspect_next` names the file of a lazy link in the answer's own row.
+    let row = answer["links"].as_array().into_iter().flatten().find(|l| sources::is_lazy(link) && l["lazy"] == link["lazy"]).unwrap_or(link);
+    crate::bridge::subtitle::preload_next_subtitle(sub_hint(&d, idx, spec_of(row, String::new()).sub), subs, app.clone(), ms.clone());
+    let partial = answer["completed"] == false;
+    {
+        let mut st = ctx.st();
+        if st.resolving || st.detail_gen != gen {
+            return false;
+        }
+        let Some(warm) = st.warm.as_mut().filter(|w| Arc::ptr_eq(&w.flight, flight)) else { return false };
+        if sources::is_lazy(link) {
+            warm.prepared = Some(answer);
+        } else {
+            let spec = spec_of(link, String::new());
+            if !http_url_ok(&spec.url) {
+                return false;
+            }
+            let main = crate::services::fusion::HttpCtx::from_lines(&spec.url, &spec.headers, spec.referer.as_deref());
+            *PRELOAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Preload { main, gen, idx, at: flight.started, answer });
+            let (c, m, a) = (ctx.clone(), ms.clone(), app.clone());
+            let _ = slint::invoke_from_event_loop(move || dub_next::tick(&c, &m, &a));
+        }
+    }
+    if partial {
+        // Stage two is owned by the preload consumer. If the click wins,
+        // aborting this wait leaves Warm's producer available to late_links.
+        let remaining = links_wait(p).saturating_sub(flight.elapsed());
+        if let Ok(Ok(final_answer)) = tokio::time::timeout(remaining, flight.result()).await {
+            let mut st = ctx.st();
+            if st.resolving || st.detail_gen != gen {
+                return true;
+            }
+            let Some(w) = st.warm.as_mut().filter(|w| Arc::ptr_eq(&w.flight, flight)) else { return true };
+            if let Some(early) = w.prepared.as_mut() {
+                merge_final(early, final_answer);
+            } else if let Some(pre) = PRELOAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut().filter(|v| v.gen == gen && v.idx == idx && v.at == flight.started) {
+                merge_final(&mut pre.answer, final_answer);
+            }
+        }
+    }
+    true
+}
+
+/// Late answers may contain only the last batch. Preserve validated rows
+/// (especially the file size from inspect_next) and merge duplicate subtitle rows.
+fn merge_final(early: &mut Value, mut complete: Value) {
+    if !complete.is_object() {
+        return;
+    }
+    let take = |v: &mut Value| if let Value::Array(rows) = v.take() { rows } else { Vec::new() };
+    let mut links = take(&mut early["links"]);
+    links.extend(take(&mut complete["links"]));
+    let links = dedupe_links(links);
+    let mut subs = take(&mut early["subtitles"]);
+    let mut seen: HashSet<_> = subs.iter().map(sources::digest).collect();
+    subs.extend(take(&mut complete["subtitles"]).into_iter().filter(|l| seen.insert(sources::digest(l))));
+    complete["links"] = Value::Array(links);
+    complete["subtitles"] = Value::Array(subs);
+    complete["completed"] = true.into();
+    *early = complete;
+}
+
+pub(super) async fn open_episode(ctx: &Arc<Ctx>, p: &Prov, app: &Arc<AppState>, d: &Detail, gen: u64, idx: usize) -> (Arc<Flight>, Reply) {
+    let ok = |l: &Value| link_ok(l) && sources::automatic(l) && source_choice::matches_episode(d, idx, l);
+    let prepared = {
+        let mut st = ctx.st();
+        if st.warm.as_ref().is_some_and(|w| w.gen == gen && w.idx == idx && w.provider == p.path && w.flight.started.elapsed() < w.ttl && w.prepared.is_some()) {
+            st.warm.take().and_then(|w| w.prepared.map(|v| (w.flight, v)))
+        } else {
+            None
+        }
+    };
+    if let Some((flight, answer)) = prepared {
+        return (flight, Ok(answer));
+    }
+    let flight = claim(ctx, p, gen, idx, &d.eps[idx].data, ok);
+    let reply = early(ctx, p, app, d, idx, &flight, false).await;
+    (flight, reply)
+}
+
+fn claim(ctx: &Arc<Ctx>, p: &Prov, gen: u64, idx: usize, data: &str, ok: impl Fn(&Value) -> bool) -> Arc<Flight> {
     let warm = ctx.st().warm.take().filter(|w| w.gen == gen && w.idx == idx && w.provider == p.path
-        && w.flight.started.elapsed() < WARM_TTL
+        && w.flight.started.elapsed() < w.ttl
         && w.flight.answer.borrow().as_deref().is_none_or(|r|
             r.as_ref().is_ok_and(|v| v["links"].as_array().is_some_and(|a| a.iter().any(&ok)))));
-    let flight = warm.map_or_else(|| links(ctx, p, data), |w| w.flight);
-    let reply = tokio::time::timeout(links_wait(p), flight.start_links(ok)).await.unwrap_or_else(|_| Err("zaman aşımı".into()));
-    (flight, reply)
+    warm.map_or_else(|| links(ctx, p, data), |w| w.flight)
 }
 
 #[derive(Clone, Copy)]
@@ -301,6 +476,36 @@ mod tests {
         assert_eq!(start_now(Some(2160), ms(800), ms(350)), Enough::Yes);
         // A slow plugin's first link after 3 s.
         assert_eq!(start_now(Some(720), ms(7000), ms(0)), Enough::After(ms(350)));
+    }
+
+    #[test]
+    fn final_batch_keeps_checked_metadata_and_late_tracks() {
+        let mut first = json!({"links":[{"lazy":"one","size":100}],"subtitles":[{"url":"a"}],"completed":false});
+        let last = json!({"links":[{"lazy":"one","size":999},{"lazy":"two"}],"subtitles":[{"url":"a"},{"url":"b"}]});
+        merge_final(&mut first, last);
+        assert_eq!(first["links"][0]["size"], 100);
+        assert_eq!(first["links"].as_array().unwrap().len(), 2);
+        assert_eq!(first["subtitles"].as_array().unwrap().len(), 2);
+        assert_eq!(first["completed"], true);
+    }
+
+    #[tokio::test]
+    async fn late_subtitles_notify_merging_but_never_restart_video_quiet_time() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let f = shared_with("late-subs-test".into(), |found| async move {
+            found.add(false, json!({"quality":2160}));
+            for n in 0..25 {
+                found.add(true, json!({"id":n}));
+            }
+            let _ = rx.await;
+            Ok(found.answer())
+        });
+        assert_eq!(f.more(25).await, 26);
+        assert_eq!(*f.found.video.borrow(), 1);
+        assert!(tokio::time::timeout(Duration::from_millis(10), f.video_after(1)).await.is_err());
+        tx.send(()).unwrap();
+        f.video_after(1).await;
+        assert!(f.done());
     }
 
     #[tokio::test]

@@ -56,6 +56,7 @@ pub(super) struct Part {
 
 #[derive(Clone, Debug)]
 pub(super) struct Steps {
+    pub rate: f64,
     pub parts: Vec<Part>,
     /// What the cuts gained over the best single line at any frame rate.
     pub gain: f32,
@@ -73,8 +74,9 @@ impl Steps {
     /// The one shift of the whole film, when no cut and no other frame rate
     /// explains the windows better. It has to be heard from the first window
     /// to the last: a cut leaves one of the ends without a match.
+    #[allow(clippy::float_cmp)]
     pub fn single(&self) -> Option<f64> {
-        (self.parts.len() == 1 && self.gain >= 0.0 && self.ends >= MIN_END && self.sure()).then(|| self.parts[0].shift_s)
+        (self.rate == 1.0 && self.parts.len() == 1 && self.gain >= 0.0 && self.ends >= MIN_END && self.sure()).then(|| self.parts[0].shift_s)
     }
 
     fn sure(&self) -> bool {
@@ -256,6 +258,7 @@ pub(super) fn promising(windows: &[Measured]) -> bool {
     solve_with(windows, true).is_some_and(|s| s.odds >= HOPE_ODDS)
 }
 
+#[allow(clippy::suboptimal_flops)]
 fn solve_with(windows: &[Measured], always: bool) -> Option<Steps> {
     let mut windows: Vec<&Measured> = windows.iter().filter(|w| w.curves.iter().all(|c| c.len() > 1000)).collect();
     if windows.len() < MIN_WINDOWS {
@@ -263,25 +266,51 @@ fn solve_with(windows: &[Measured], always: bool) -> Option<Steps> {
     }
     windows.sort_by(|a, b| a.at.total_cmp(&b.at));
     let count = windows.len();
-    let z: Vec<Vec<f32>> = windows.iter().map(|w| coarse(&w.curves[0])).collect();
+    if windows.windows(2).any(|w| w[1].at < w[0].at + w[0].frames as f64 * FRAME) {
+        return None;
+    }
+    // measure() already rasterized the subtitle on each FPS clock. Only
+    // admit another clock when independent strong hits repeat on BOTH sides.
+    // This keeps the chance test from becoming seven free guesses.
+    let mut rate_index = 0;
+    let mut z: Vec<Vec<f32>> = windows.iter().map(|w| coarse(&w.curves[0])).collect();
     let n = z.iter().map(Vec::len).min()?;
     let centre = (windows[0].curves[0].len() - 1) as f64 / 2.0;
     let shift = |l: usize| (centre - (l * STEP) as f64) * FRAME;
-    let (total, lags) = path(&z, n);
+    let (mut total, mut lags) = path(&z, n);
 
     // The same windows on one line, at every frame rate: a drift looks like
     // a staircase, and must not be taken for one.
     let mut line = f32::NEG_INFINITY;
-    for r in 0..FPS_RATES.len() {
+    for (r, &rate) in FPS_RATES.iter().enumerate() {
+        let other;
+        let curves = if r == 0 { &z } else {
+            other = windows.iter().map(|w| coarse(&w.curves[r])).collect::<Vec<_>>();
+            &other
+        };
         let mut sum = vec![0.0f32; n];
-        for (w, own) in windows.iter().zip(&z) {
-            let other;
-            let c = if r == 0 { own } else { other = coarse(&w.curves[r]); &other };
+        for c in curves {
             sum.iter_mut().zip(c).for_each(|(s, v)| *s += v);
         }
         line = line.max(argmax(&sum).1);
+        if r == 0 || count < 6 || (rate - 1.0).abs() * (windows[count - 1].at - windows[0].at) < 1.0 {
+            continue;
+        }
+        let strong: Vec<_> = windows.iter().filter_map(|w| w.hits[r])
+            .filter(|m| m.peak >= super::STRONG_PEAK && m.margin >= super::STRONG_MARGIN)
+            .map(|m| m.shift_s).collect();
+        let repeated = |s: f64| strong.iter().filter(|&&d| (s - d).abs() <= super::AFFINE_TOLERANCE_S).count() >= 3;
+        if !strong.iter().any(|&a| repeated(a) && strong.iter().any(|&b| (b - a).abs() > SAME_S && repeated(b))) {
+            continue;
+        }
+        let (score, candidate) = path(curves, n);
+        if score > total + if rate_index == 0 { 1.0 } else { 0.0 } {
+            rate_index = r;
+            total = score;
+            lags = candidate;
+            z = curves.clone();
+        }
     }
-
     let mut parts: Vec<Part> = Vec::new();
     let mut i = 0;
     while i < count {
@@ -298,7 +327,7 @@ fn solve_with(windows: &[Measured], always: bool) -> Option<Steps> {
         let other = sum.iter().enumerate().filter(|(l, _)| lags[i..j].iter().all(|a| a.abs_diff(*l) > same)).map(|(_, v)| *v).fold(f32::NEG_INFINITY, f32::max);
         let root = (k as f32).sqrt();
         parts.push(Part {
-            shift_s: fine_shift(&windows[i..j], shift(lags[i + k / 2])),
+            shift_s: fine_shift(&windows[i..j], shift(lags[i + k / 2]), rate_index),
             from: windows[i].at,
             to: windows[j - 1].at + windows[j - 1].frames as f64 * FRAME,
             z: own / root,
@@ -306,27 +335,37 @@ fn solve_with(windows: &[Measured], always: bool) -> Option<Steps> {
         });
         i = j;
     }
-    let mut steps = Steps { parts, gain: total - line, ends: z[0][lags[0]].min(z[count - 1][lags[count - 1]]), odds: 0.0 };
+    let mut steps = Steps { rate: FPS_RATES[rate_index], parts, gain: total - line, ends: z[0][lags[0]].min(z[count - 1][lags[count - 1]]), odds: 0.0 };
     if always || (steps.gain >= 0.0 && steps.plausible()) {
         steps.odds = above_chance(&z, n, total);
+        if rate_index != 0 {
+            // Extra margin for slope selection. Each cut must have support
+            // on the chosen clock, including intermediate cuts.
+            if steps.parts.iter().any(|p| windows.iter().filter(|w| w.at >= p.from && w.at < p.to
+                && w.hits[rate_index].is_some_and(|m| m.peak >= super::STRONG_PEAK && m.margin >= super::STRONG_MARGIN
+                    && (m.shift_s - p.shift_s).abs() <= super::AFFINE_TOLERANCE_S)).count() < 2) {
+                return None;
+            }
+            steps.odds -= 1.0;
+        }
     }
     Some(steps)
 }
 
 /// The part's shift to the frame: the middle of its windows' own best lags
 /// (placed on speech onsets) that lie here, else the top of their sum.
-fn fine_shift(windows: &[&Measured], near: f64) -> f64 {
-    let mut own: Vec<f64> = windows.iter().filter_map(|w| w.hits[0]).map(|m| m.shift_s).filter(|s| (s - near).abs() <= 0.6).collect();
+fn fine_shift(windows: &[&Measured], near: f64, r: usize) -> f64 {
+    let mut own: Vec<f64> = windows.iter().filter_map(|w| w.hits[r]).map(|m| m.shift_s).filter(|s| (s - near).abs() <= 0.6).collect();
     if own.len() >= 2 {
         own.sort_by(f64::total_cmp);
         let m = own.len() / 2;
         return if own.len() % 2 == 1 { own[m] } else { (own[m - 1] + own[m]) * 0.5 };
     }
-    let centre = (windows[0].curves[0].len() - 1) as f64 / 2.0;
+    let centre = (windows[0].curves[r].len() - 1) as f64 / 2.0;
     let at = (centre - near / FRAME).round().max(0.0) as usize;
-    let last = windows.iter().map(|w| w.curves[0].len()).min().unwrap_or(1) - 1;
+    let last = windows.iter().map(|w| w.curves[r].len()).min().unwrap_or(1) - 1;
     let best = (at.saturating_sub(30)..=(at + 30).min(last))
-        .map(|l| (l, windows.iter().map(|w| w.curves[0][l]).sum::<f32>()))
+        .map(|l| (l, windows.iter().map(|w| w.curves[r][l]).sum::<f32>()))
         .fold((at, f32::NEG_INFINITY), |m, x| if x.1 > m.1 { x } else { m });
     (centre - best.0 as f64) * FRAME
 }

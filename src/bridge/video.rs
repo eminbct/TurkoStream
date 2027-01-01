@@ -7,7 +7,6 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::error::LogErr;
 use crate::services::audio_fx::AudioFxService;
-use crate::services::playback::PlaybackService;
 use crate::services::video::{profile_ok_in_hdr, profile_values, VideoService, PROFILES};
 use crate::state::{AppState, MpvState};
 use crate::util;
@@ -296,14 +295,7 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
         let (ui_w, mpv, app) = (ui.as_weak(), mpv_state.clone(), app_state.clone());
         move || {
             let Some(ui) = ui_w.upgrade() else { return };
-            let boost = ui.get_volume_boost();
-            let _ = app.with(|s, _| { s.volume_boost = boost; s.save().log_err("save volume boost"); });
-            ui.set_max_volume(if boost { 200.0 } else { 100.0 });
-            if let Ok(m) = mpv.get() {
-                m.set::<&str>("volume-max", if boost { "200" } else { "100" }).log_err("set volume-max");
-                if boost && ui.get_volume() <= 100.0 { ui.set_volume(130.0); PlaybackService::set_volume(m, 130.0).log_err("set volume"); }
-                else if !boost && ui.get_volume() > 100.0 { ui.set_volume(100.0); PlaybackService::set_volume(m, 100.0).log_err("set volume"); }
-            }
+            super::playback::set_volume_boost(&ui, &mpv, &app, !ui.get_volume_boost());
         }
     });
     ui.on_toggle_normalization({

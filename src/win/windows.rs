@@ -52,7 +52,7 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetFocus, VK_F11, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_F11, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CallWindowProcW, CreateWindowExW, DefWindowProcW, DeferWindowPos,
     EndDeferWindowPos, GetClientRect, GetCursorPos,
@@ -119,6 +119,41 @@ pub enum OverlayWake {
     DoubleClick,
     RightClick(i32, i32),
     Wheel(i16),
+}
+
+fn caption_edge(y: i32, dpi: u32) -> bool {
+    y >= 0 && i64::from(y) * 96 < 8 * i64::from(dpi.max(96))
+}
+
+// The first press over a cloaked overlay belongs to mpv's child. Replay it on
+// the persistent Slint caption so the same drag threshold and double-click
+// tracking apply across the wake. Never turn this press into a pause.
+fn wake_caption(host: HWND, mut pt: POINT, double: bool) -> bool {
+    // SAFETY: the host is processing WM_SETCURSOR on the UI thread.
+    unsafe {
+        if !ScreenToClient(host, &raw mut pt).as_bool() || !caption_edge(pt.y, GetDpiForWindow(host)) {
+            return false;
+        }
+        if exit_overlay_bypass() {
+            emit_wake(OverlayWake::Move);
+            if double {
+                toggle_host_maximize(host);
+            } else {
+                let raw = OVERLAY.load(Ordering::Relaxed);
+                if raw != 0 {
+                    let ui = HWND(raw as _);
+                    // Fullscreen overlay overhangs the client by one physical pixel.
+                    let lp = LPARAM((((pt.y + 1) << 16) | ((pt.x + 1) & 0xffff)) as isize);
+                    let _ = PostMessageW(Some(ui), WM_MOUSEMOVE, WPARAM(0), lp);
+                    if PostMessageW(Some(ui), WM_LBUTTONDOWN, WPARAM(1), lp).is_ok() {
+                        // Keep the real move/up on this HWND even on a quick release.
+                        let _ = SetCapture(ui);
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 fn should_wake_move(bx: i32, by: i32, x: i32, y: i32) -> bool {
@@ -518,7 +553,13 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             let mut pt = POINT::default();
             // SAFETY: `pt` is a live stack local.
             let got_pt = unsafe { GetCursorPos(&raw mut pt) }.is_ok();
+            if got_pt && matches!(trigger, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+                && wake_caption(hwnd, pt, trigger == WM_LBUTTONDBLCLK)
+            {
+                return LRESULT(1);
+            }
             let wake = match trigger {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !got_pt => Some(OverlayWake::Move),
                 WM_LBUTTONDOWN => Some(OverlayWake::LeftClick),
                 WM_LBUTTONDBLCLK => Some(OverlayWake::DoubleClick),
                 WM_RBUTTONDOWN => {
@@ -548,6 +589,10 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 clear_player_cursor();
                 return LRESULT(1);
             }
+        }
+        WM_SETCURSOR if hide_client_cursor(l) => {
+            clear_player_cursor();
+            return LRESULT(1);
         }
         WM_MOUSEWHEEL if OVERLAY_BYPASS.load(Ordering::Relaxed) => {
             let delta = ((w.0 as u32) >> 16) as i16;
@@ -683,6 +728,7 @@ pub fn create_host() -> isize {
         let hinst = HINSTANCE(hmod.0);
         let wc = WNDCLASSW {
             lpfnWndProc: Some(host_proc),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hInstance: hinst,
             lpszClassName: PCWSTR(class.as_ptr()),
             // Black, and not `None`.
@@ -2141,10 +2187,11 @@ pub fn toggle_fullscreen(_win: &slint::Window) -> bool {
         }
     };
     set_window_state(host, state, target, transition::FULLSCREEN);
+    restore_transition_cursor();
     entering
 }
 
-/// Toggle maximize to the monitor work area. Exits fullscreen to maximized if fullscreen.
+/// Caption double-click always restores fullscreen to the saved normal rect.
 pub fn toggle_maximize(_win: &slint::Window) {
     if let Some(host) = host() {
         toggle_host_maximize(host);
@@ -2156,12 +2203,32 @@ fn toggle_host_maximize(host: HWND) {
     match WIN_STATE.load(Ordering::Relaxed) {
         FULLSCREEN => {
             let _ = exit_overlay_bypass();
-            set_window_state(host, MAXIMIZED, monitor_rect(host, true), transition::FULLSCREEN);
+            set_window_state(host, NORMAL, restore_target_rect(host), transition::FULLSCREEN);
         }
         MAXIMIZED => set_window_state(host, NORMAL, restore_target_rect(host), transition::MAXIMIZE),
         _ => {
             remember_rect(host);
             set_window_state(host, MAXIMIZED, monitor_rect(host, true), transition::MAXIMIZE);
+        }
+    }
+    restore_transition_cursor();
+}
+
+fn restore_transition_cursor() {
+    if CURSOR_HIDDEN.get() { return; }
+    let Some((host, ui)) = foreground_player() else { return };
+    // SAFETY: restore only a stale busy cursor over this player's windows.
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{IDC_APPSTARTING, IDC_WAIT};
+        let mut pt = POINT::default();
+        if GetCursorPos(&raw mut pt).is_err() { return; }
+        let hit = WindowFromPoint(pt);
+        if hit != host && hit != ui && !IsChild(host, hit).as_bool() { return; }
+        let current = GetCursor();
+        if current.is_invalid() || [IDC_WAIT, IDC_APPSTARTING].iter().any(|&id| LoadCursorW(None, id).ok() == Some(current)) {
+            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(Some(arrow));
+            }
         }
     }
 }
@@ -2204,15 +2271,12 @@ pub fn start_drag(_win: &slint::Window) {
 fn begin_caption_drag(host: HWND) {
     finish_transition(false);
     let cur = WIN_STATE.load(Ordering::Relaxed);
-    if cur == FULLSCREEN {
-        return;
-    }
-    // Native restore-on-drag when pulling a maximized window's title bar.
-    if cur == MAXIMIZED {
+    if matches!(cur, MAXIMIZED | FULLSCREEN) {
+        let _ = exit_overlay_bypass();
         let mut pt = POINT::default();
         let has_pt = unsafe { GetCursorPos(&raw mut pt).is_ok() };
         let max_rect = current_rect(host);
-        let saved = SAVED_RECT.lock().ok().and_then(|s| *s);
+        let saved = restore_target_rect(host);
         WIN_STATE.store(NORMAL, Ordering::Relaxed);
         apply_corner_style();
         if let (true, Some(mr), Some(sr)) = (has_pt, max_rect, saved) {
@@ -2221,8 +2285,10 @@ fn begin_caption_drag(host: HWND) {
             let rw = sr.right - sr.left;
             let rh = sr.bottom - sr.top;
             let nx = pt.x - (rw as f64 * frac) as i32;
-            let ny = (pt.y - 18).max(mr.top);
-            set_rect(
+            // SAFETY: the drag is queued to this live host.
+            let inset = (18 * unsafe { GetDpiForWindow(host) }.max(96) / 96) as i32;
+            let ny = (pt.y - inset).max(mr.top);
+            set_rect_with_overlay(
                 host,
                 RECT { left: nx, top: ny, right: nx + rw, bottom: ny + rh },
                 ALWAYS_ON_TOP.load(Ordering::Relaxed),
@@ -2368,6 +2434,16 @@ mod tests {
         // Coming back from the taskbar stays with the system.
         assert_eq!(system_size_command(restore, MAXIMIZED, true), SizeCommand::Default);
         assert_eq!(system_size_command(max, MAXIMIZED, true), SizeCommand::Restore);
+    }
+
+    #[test]
+    fn caption_hit_test_scales_to_eight_logical_pixels() {
+        for (dpi, end) in [(96, 8), (120, 10), (144, 12), (192, 16)] {
+            assert!(!super::caption_edge(-1, dpi));
+            assert!(super::caption_edge(0, dpi));
+            assert!(super::caption_edge(end - 1, dpi));
+            assert!(!super::caption_edge(end, dpi));
+        }
     }
 
     #[test]

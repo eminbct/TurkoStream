@@ -68,6 +68,11 @@ pub struct Hints {
     /// `OpenSubtitles` hash.
     pub video_hash: Option<String>,
     pub not_web_ready: bool,
+    pub structured_cache: bool,
+    pub drm: bool,
+    pub duration_s: Option<u64>,
+    pub hls_vod: bool,
+    pub range_hint: bool,
     /// Headers this link needs. They belong to this link's host only.
     pub request_headers: Vec<(String, Secret)>,
     /// What the link should be taken to answer with (`Content-Type`).
@@ -182,9 +187,25 @@ fn cache(row: &Value, name: &str, origin: &Origin) -> Cache {
 }
 
 fn hints(row: &Value) -> Hints {
-    let Some(h) = row.get("behaviorHints") else { return Hints::default() };
+    let h = &row["behaviorHints"];
+    let data = &row["streamData"];
+    let protected = |v: &Value| match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !matches!(s.trim(), "" | "none" | "false"),
+        Value::Object(map) => !map.is_empty(),
+        Value::Array(list) => !list.is_empty(),
+        _ => true,
+    };
     let proxy = h.get("proxyHeaders").unwrap_or(&Value::Null);
     Hints {
+        structured_cache: data["service"]["cached"].is_boolean(),
+        drm: [row, h, data].iter().any(|v| protected(&v["drm"]) || protected(&v["drmScheme"]) || protected(&v["licenseUrl"])),
+        duration_s: whole(h, "durationSeconds").or_else(|| whole(data, "durationSeconds")).filter(|n| (60..=86_400).contains(n)),
+        hls_vod: flag(h, "hlsVod") || flag(data, "hlsVod"),
+        range_hint: flag(h, "seekable")
+            || proxy["response"]
+                .as_object()
+                .is_some_and(|headers| headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept-ranges") && v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("bytes")))),
         binge_group: text(h, "bingeGroup"),
         // A name, never a path.
         filename: text(h, "filename").and_then(|f| f.rsplit(['/', '\\']).next().map(str::to_owned)).filter(|f| !f.is_empty()),
@@ -208,4 +229,20 @@ fn headers(v: Option<&Value>) -> Vec<(String, Secret)> {
             (!framing && !value.is_empty()).then(|| (k.trim().to_owned(), Secret::new(value)))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hints;
+    use serde_json::json;
+
+    #[test]
+    fn technical_evidence_preserves_its_origin() {
+        let h = hints(&json!({"streamData":{"service":{"cached":true},"durationSeconds":2700},
+            "behaviorHints":{"proxyHeaders":{"response":{"Accept-Ranges":"bytes"}}}}));
+        assert!(h.structured_cache && h.range_hint && !h.drm);
+        assert_eq!(h.duration_s, Some(2700));
+        assert!(hints(&json!({"drm":{"type":"widevine"}})).drm);
+        assert!(!hints(&json!({"drm":{}})).drm);
+    }
 }

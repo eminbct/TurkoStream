@@ -12,23 +12,24 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle as _, ModelRc, VecModel, Weak};
-use turkostream_party::{self as net, Command, Config, Correction, Event, Follower, LoadMedia, LobbyCode, Party, PeerId, Reference, View, Why};
+use turkostream_party::{self as net, Command, Config, Correction, Event, Follower, LoadMedia, LobbyCode, Party, PeerId, ReadyStatus, Reference, View, Why};
 
 use super::playback::{self, notify};
 use super::{catalog, runtime};
 use crate::error::LogErr as _;
 use crate::services::playback::PlaybackService;
 use crate::state::{AppState, MpvState};
-use crate::{MainWindow, PartyMember, Shell};
+use crate::{MainWindow, PartyMember, PlayerState, Shell};
 
 /// The host tells where it is this often while playing.
-const BEAT: Duration = Duration::from_secs(5);
+const BEAT: Duration = Duration::from_secs(2);
+const TRANSITION: Duration = Duration::from_millis(400);
 /// The host's player may be this far from what the lobby believes.
 const LOOSE_S: f64 = 0.5;
 /// How long the host's player has to do what was asked of it.
 const SETTLE: Duration = Duration::from_secs(5);
 /// The player is looked at this often at most.
-const LOOK: Duration = Duration::from_secs(1);
+const LOOK: Duration = Duration::from_millis(250);
 /// A held key becomes one message.
 const ACT_GAP: Duration = Duration::from_millis(150);
 
@@ -63,11 +64,17 @@ struct Track {
     beat_at: Option<Instant>,
     follower: Follower,
     factor: Option<f64>,
+    changing: Option<Instant>,
+    first: bool,
+    jump: Option<(Instant, f64)>,
+    landing: Option<(f64, f64)>,
+    latency: f64,
 }
 
 impl Track {
     /// Somebody's decision: the players go there.
     const fn put(&mut self, r: Reference) {
+        self.changing = Some(r.at);
         self.want = r.playing;
         self.reference = Some(r);
         self.settle = Some(r.at);
@@ -83,7 +90,10 @@ impl Track {
             if (now.playing != r.playing || off >= 1.0) && here.at.saturating_duration_since(since) < SETTLE { return None; }
             self.settle = None;
         }
-        let due = self.beat_at.is_none_or(|t| now.playing && here.at.saturating_duration_since(t) >= BEAT);
+        if now.playing != r.playing || off > LOOSE_S { self.changing = Some(here.at); }
+        let transition = self.changing.is_some_and(|t| here.at.saturating_duration_since(t) < BEAT);
+        let period = if transition { TRANSITION } else { BEAT };
+        let due = self.beat_at.is_none_or(|t| (transition || now.playing) && here.at.saturating_duration_since(t) >= period);
         if !due && now.playing == r.playing && off <= LOOSE_S { return None; }
         self.beat_at = Some(here.at);
         self.reference = Some(now);
@@ -92,28 +102,58 @@ impl Track {
 
     /// Member: what to do with the player.
     fn member(&mut self, here: &Here, ms: u64) -> Fix {
-        let Some(r) = self.reference.filter(|_| !(here.seeking || here.stalled || here.eof)) else { return Fix::default() };
+        let Some(r) = self.reference else { return Fix::default() };
+        if here.seeking || here.stalled || here.eof {
+            return Fix { speed: self.restore_rate(), ..Fix::default() };
+        }
+        if let Some(since) = self.settle {
+            // An optimistic local pause/seek has not reached the player yet.
+            if here.at < since || (here.at.duration_since(since) < TRANSITION &&
+                (here.paused == r.playing || (here.pos - r.pos_at(here.at)).abs() > LOOSE_S)) {
+                return Fix { speed: self.restore_rate(), ..Fix::default() };
+            }
+            self.settle = None;
+        }
         let goal = r.pos_at(here.at);
         let end = if here.dur > 1.0 { here.dur - 0.5 } else { f64::MAX };
         let mut fix = Fix { pause: (here.paused == r.playing).then_some(!r.playing), ..Fix::default() };
-        let drift = here.pos - goal.clamp(0.0, end);
+        let drift = if goal > end && here.pos >= end { 0.0 } else { here.pos - goal.clamp(0.0, end) };
         // Paused there is no speed to make it up with.
-        let drift = if r.playing { drift } else if drift.abs() > 0.4 { f64::INFINITY } else { 0.0 };
-        if r.playing && here.paused { return fix; }
+        let align = std::mem::take(&mut self.first) && drift.abs() > 0.300;
+        let drift = if align || (!r.playing && drift.abs() > 0.120) { f64::INFINITY }
+            else if !r.playing { 0.0 } else { drift };
+        if r.playing && here.paused && !align {
+            fix.speed = self.restore_rate();
+            return fix;
+        }
         let factor = match self.follower.step(drift, ms) {
             Correction::Speed(k) => k,
-            Correction::Seek => { fix.seek = Some(goal.clamp(0.0, end)); 1.0 }
+            Correction::Seek => {
+                let lead = if r.playing { self.latency * r.rate } else { 0.0 };
+                fix.seek = Some((goal + lead).clamp(0.0, end));
+                1.0
+            }
         };
         if self.factor.replace(factor).unwrap_or(1.0).to_bits() != factor.to_bits() { fix.speed = Some(r.rate * factor); }
         fix
     }
 
     /// The player is on its own: the speed to give it back, if it was changed.
+    #[allow(clippy::float_cmp)]
+    fn restore_rate(&mut self) -> Option<f64> {
+        self.follower.stop_correction();
+        let factor = self.factor.take()?;
+        (factor != 1.).then(|| self.reference.map_or(1., |r| r.rate))
+    }
+
     fn free(&mut self) -> Option<f64> {
         self.settle = None;
         self.follower = Follower::default();
-        let rate = self.reference.map_or(1.0, |r| r.rate);
-        self.factor.take().filter(|f| f.to_bits() != 1f64.to_bits()).map(|_| rate)
+        self.jump = None;
+        self.landing = None;
+        self.latency = 0.0;
+        self.first = false;
+        self.restore_rate()
     }
 }
 
@@ -126,6 +166,9 @@ struct Lobby {
     media: Option<LoadMedia>,
     /// This computer could not open the lobby's title.
     unopened: bool,
+    preparing: bool,
+    buffered_ms: u64,
+    buffering: bool,
     /// Host: why the others cannot have what plays here.
     refused: Option<String>,
     track: Track,
@@ -138,6 +181,8 @@ struct Lobby {
     later: bool,
     act_at: Option<Instant>,
     act_due: bool,
+    last_notice: Option<(Action, Instant)>,
+    awaiting_start: bool,
 }
 
 impl Lobby {
@@ -147,7 +192,9 @@ impl Lobby {
         let Some(r) = self.track.reference else { return };
         self.act_due = false;
         self.act_at = Some(Instant::now());
-        self.party.send(Command::Act { playing: r.playing, pos_s: r.pos_at(Instant::now()), rate: r.rate });
+        if let Some(gen) = self.media.as_ref().map(|m| m.gen).filter(|g| *g > 0) {
+            self.party.send(Command::ActFor { gen, playing: r.playing, pos_s: r.pos_at(Instant::now()), rate: r.rate });
+        }
     }
 }
 
@@ -172,6 +219,17 @@ fn lobby<R>(f: impl FnOnce(&mut Lobby) -> R) -> Option<R> {
     HUB.with_borrow_mut(|h| h.as_mut()?.lobby.as_mut().map(f))
 }
 
+fn session() -> Option<(u64, u64)> {
+    HUB.with_borrow(|h| {
+        let h = h.as_ref()?;
+        Some((h.run, h.lobby.as_ref()?.media.as_ref().map_or(0, |m| m.gen)))
+    })
+}
+
+pub(super) fn following(media: &LoadMedia) -> bool {
+    lobby(|l| !l.hosting() && l.media.as_ref().is_some_and(|m| m.gen == media.gen && m.same(media))).unwrap_or(false)
+}
+
 fn mpv() -> Option<Arc<MpvState>> {
     HUB.with_borrow(|h| h.as_ref().map(|h| h.mpv.clone()))
 }
@@ -192,20 +250,27 @@ fn refused(ui: &MainWindow) -> bool {
 
 /// Changes the lobby's position and tells it. `None`: nothing to change.
 fn decide(change: impl FnOnce(&mut Reference, bool)) -> Option<Reference> {
-    let r = lobby(|l| {
+    let token = session();
+    let (r, restore) = lobby(|l| {
         let now = Instant::now();
         let old = l.track.reference?;
         let mut r = Reference { pos_s: old.pos_at(now), at: now, playing: l.track.want, ..old };
         change(&mut r, l.track.want);
         l.track.put(r);
+        let restore = l.track.restore_rate();
+        l.waiting = 0;
+        l.awaiting_start = false;
         l.unopened = false;
         if l.act_at.is_none_or(|t| t.elapsed() >= ACT_GAP) {
             l.act_now();
         } else if !std::mem::replace(&mut l.act_due, true) {
-            slint::Timer::single_shot(ACT_GAP, || { lobby(|l| if l.act_due { l.act_now(); }); });
+            slint::Timer::single_shot(ACT_GAP, move || {
+                if session() == token { lobby(|l| if l.live && l.online && l.act_due { l.act_now(); }); }
+            });
         }
-        Some(r)
+        Some((r, restore))
     })??;
+    if let Some(rate) = restore { at_speed(rate); }
     look_later();
     Some(r)
 }
@@ -286,11 +351,19 @@ pub(super) fn sleep(ui: &MainWindow) -> bool {
 
 /// The player is not (or no longer) at the lobby's title.
 fn away(ui: &MainWindow) {
+    ui.global::<PlayerState>().set_party_action_msg(slint::SharedString::default());
     if lobby(|l| l.refused.take()).flatten().is_some() { push(ui); }
     let Some((speed, act)) = lobby(|l| {
+        l.act_due = false;
+        l.act_at = None;
+        l.waiting = 0;
+        l.awaiting_start = false;
+        l.last_notice = None;
+        l.looked = None;
+        l.looking = false;
+        l.later = false;
         if !std::mem::take(&mut l.live) { return None; }
         let hosting = l.hosting();
-        l.looking = false;
         if hosting {
             l.was = l.track.want;
             let now = Instant::now();
@@ -306,10 +379,31 @@ fn away(ui: &MainWindow) {
 }
 
 /// The catalog hands the player a link.
-pub(super) fn opening(ui: &MainWindow) { away(ui); }
+pub(super) fn opening(ui: &MainWindow) {
+    away(ui);
+    if lobby(|l| l.hosting()) != Some(true) { return; }
+    let Some(media) = catalog::party::preparing() else { return };
+    lobby(|l| {
+        if l.media.as_ref().is_some_and(|m| m.same(&media)) { return; }
+        l.preparing = true;
+        l.buffering = false;
+        l.act_due = false;
+        l.track.reference = None;
+        l.media = Some(media.clone());
+        l.party.send(Command::Load(media));
+    });
+}
 
 /// The player closed.
-pub(super) fn closed(ui: &MainWindow) { away(ui); push(ui); }
+pub(super) fn closed(ui: &MainWindow) {
+    lobby(|l| {
+        if std::mem::take(&mut l.preparing) || (!l.live && l.waiting > 0) {
+            report(l, ReadyStatus::Failed, None);
+        }
+    });
+    away(ui);
+    push(ui);
+}
 
 /// Whether a file that was just loaded starts paused, for the others.
 pub(super) fn hold(ui: &MainWindow) -> bool {
@@ -328,11 +422,54 @@ pub(super) fn hold(ui: &MainWindow) -> bool {
 
 /// The catalog's title has its first picture.
 pub(super) fn first_frame(ui: &MainWindow) {
-    if lobby(|_| ()).is_none() { return; }
+    check_first_frame(ui, Instant::now());
+}
+
+fn check_first_frame(ui: &MainWindow, since: Instant) {
+    if lobby(|_| ()).is_none() {
+        return;
+    }
     let (Some(mpv), weak) = (mpv(), ui.as_weak()) else { return };
-    crate::mpv::io::call(&mpv, |m| m.get::<f64>("time-pos").unwrap_or(0.0), move |pos| {
-        if let Some(ui) = weak.upgrade() { started(&ui, pos); }
-    });
+    let entry = crate::mpv::events::current_entry();
+    let token = session();
+    crate::mpv::io::call(
+        &mpv,
+        |m| {
+            let buffering = m.get::<bool>("paused-for-cache").unwrap_or(false) || m.get::<bool>("seeking").unwrap_or(false);
+            let buffered = m.get::<f64>("demuxer-cache-duration").unwrap_or(0.);
+            (m.get::<f64>("time-pos").ok(), buffering, (buffered * 1000.) as u64)
+        },
+        move |(pos, buffering, buffered_ms)| {
+            let Some(ui) = weak.upgrade() else { return };
+            if crate::mpv::events::stale(entry) || session() != token {
+                return;
+            }
+            lobby(|l| l.buffered_ms = buffered_ms);
+            if let Some(pos) = pos.filter(|p| p.is_finite() && !buffering) {
+                started(&ui, pos);
+            } else if ui.get_has_file() && !ui.global::<Shell>().get_p_loading() {
+                if since.elapsed() >= Duration::from_secs(30) {
+                    unopened(&ui, "İlk kareden sonra oynatma konumu doğrulanamadı.");
+                    return;
+                }
+                lobby(|l| report(l, ReadyStatus::Buffering, pos));
+                let w = ui.as_weak();
+                slint::Timer::single_shot(TRANSITION, move || {
+                    if !crate::mpv::events::stale(entry) && session() == token {
+                        if let Some(ui) = w.upgrade() {
+                            check_first_frame(&ui, since);
+                        }
+                    }
+                });
+            }
+        },
+    );
+}
+
+fn report(l: &Lobby, status: ReadyStatus, landed_pos: Option<f64>) {
+    if let Some(m) = l.media.as_ref().filter(|m| m.gen > 0) {
+        l.party.send(Command::Report { gen: m.gen, status, buffered_ms: l.buffered_ms, landed_pos });
+    }
 }
 
 fn started(ui: &MainWindow, pos: f64) {
@@ -347,7 +484,10 @@ fn started(ui: &MainWindow, pos: f64) {
         Ok(s) => s,
         Err(e) => {
             notify(ui, e.as_str());
-            lobby(|l| l.refused = Some(e));
+            lobby(|l| {
+                if std::mem::take(&mut l.preparing) { report(l, ReadyStatus::Failed, None); }
+                l.refused = Some(e);
+            });
             push(ui);
             return;
         }
@@ -356,15 +496,18 @@ fn started(ui: &MainWindow, pos: f64) {
     let play = lobby(|l| {
         // A lobby that was handed over plays on; one whose host changed the
         // source goes on from there.
-        let play = same && if l.live { l.track.want } else { l.was };
-        let rate = l.track.reference.filter(|_| same).map_or(1.0, |r| r.rate);
+        let prepared = std::mem::take(&mut l.preparing) && same;
+        l.awaiting_start = prepared;
+        l.last_notice = None;
+        let play = same && !prepared && if l.live { l.track.want } else { l.was };
+        let rate = l.track.reference.filter(|_| same).map_or_else(|| f64::from(ui.get_speed()), |r| r.rate);
         l.live = true;
         l.unopened = false;
-        let media = LoadMedia { source: Some(source), start_pos_s: pos, gen: media.map_or(0, |m| m.gen), ..here };
+        let media = LoadMedia { source: Some(source), start_pos_s: pos, gen: media.filter(|_| same).map_or(0, |m| m.gen), ..here };
         l.media = Some(media.clone());
-        l.party.send(Command::Load(media));
+        if !prepared { l.party.send(Command::Load(media)); }
         l.track.put(Reference { playing: play, pos_s: pos, rate, at: now });
-        if same { l.act_now(); }
+        if prepared { report(l, ReadyStatus::Ready, Some(pos)); } else if same { l.act_now(); }
         (play, rate)
     });
     tracing::info!(same, "party: title goes to the lobby");
@@ -378,16 +521,21 @@ fn started(ui: &MainWindow, pos: f64) {
 
 /// Member: the lobby's title is on the screen, at `pos`.
 fn arrived(ui: &MainWindow, pos: f64) {
-    let Some(r) = lobby(|l| {
+    let Some((r, restore)) = lobby(|l| {
         let r = l.track.reference;
+        l.awaiting_start = r.is_some_and(|r| !r.playing);
+        l.last_notice = None;
         l.live = true;
         l.unopened = false;
-        l.track.free();
+        let restore = l.track.free();
         l.track.reference = Some(Reference { playing: false, pos_s: pos, rate: f64::from(ui.get_speed()), at: Instant::now() });
-        if let Some(m) = &l.media { l.party.send(Command::Ready { gen: m.gen, ok: true }); }
-        r
+        l.track.first = true;
+        l.buffering = false;
+        report(l, ReadyStatus::Ready, Some(pos));
+        (r, restore)
     }) else { return };
     tracing::info!("party: with the lobby");
+    if let Some(rate) = restore { at_speed(rate); }
     if let Some(r) = r { apply(ui, r); }
     push(ui);
 }
@@ -396,7 +544,7 @@ fn arrived(ui: &MainWindow, pos: f64) {
 pub(super) fn unopened(ui: &MainWindow, why: &str) {
     lobby(|l| {
         l.unopened = true;
-        if let Some(m) = l.media.as_ref() { l.party.send(Command::Ready { gen: m.gen, ok: false }); }
+        report(l, ReadyStatus::Failed, None);
     });
     tracing::warn!("party: the lobby's title does not open here");
     notify(ui, why);
@@ -420,18 +568,20 @@ pub(super) fn changed() {
 
 fn look_later() {
     if lobby(|l| l.live && !std::mem::replace(&mut l.later, true)) != Some(true) { return; }
-    slint::Timer::single_shot(LOOK, || {
-        if lobby(|l| { l.later = false; l.live }) == Some(true) { look(); }
+    let token = session();
+    slint::Timer::single_shot(LOOK, move || {
+        if session() == token && lobby(|l| { l.later = false; l.live }) == Some(true) { look(); }
     });
 }
 
 fn look() {
-    let Some((mpv, w)) = HUB.with_borrow_mut(|h| {
+    let entry = crate::mpv::events::current_entry();
+    let Some((mpv, w, gen, run, sample)) = HUB.with_borrow_mut(|h| {
         let h = h.as_mut()?;
         let l = h.lobby.as_mut().filter(|l| l.live && !l.looking)?;
         l.looking = true;
         l.looked = Some(Instant::now());
-        Some((h.mpv.clone(), h.w.clone()))
+        Some((h.mpv.clone(), h.w.clone(), l.media.as_ref().map(|m| m.gen),h.run,l.looked))
     }) else { return };
     crate::mpv::io::call(&mpv, |m| {
         let on = |p: &str| m.get::<bool>(p).unwrap_or(false);
@@ -439,7 +589,9 @@ fn look() {
         let dur = m.get::<f64>("duration").unwrap_or(0.0);
         m.get::<f64>("time-pos").ok().map(|pos| Here { pos, dur, paused, stalled, seeking, eof, at: Instant::now() })
     }, move |here| {
-        let looking = lobby(|l| std::mem::take(&mut l.looking));
+        if HUB.with_borrow(|h| h.as_ref().is_none_or(|h| h.run != run)) { return; }
+        let looking = lobby(|l| l.looked == sample && std::mem::take(&mut l.looking)
+            && l.media.as_ref().map(|m| m.gen) == gen && !crate::mpv::events::stale(entry));
         if let (Some(here), Some(ui), Some(true)) = (here, w.upgrade(), looking) { seen(&ui, &here); }
     });
 }
@@ -448,24 +600,66 @@ fn seen(ui: &MainWindow, here: &Here) {
     let ms = HUB.with_borrow(|h| h.as_ref().map_or(0, |h| u64::try_from(h.epoch.elapsed().as_millis()).unwrap_or(0)));
     let Some((fix, again)) = lobby(|l| {
         // Without a line to the host a member's player is their own.
-        if !l.live || !l.online { return None; }
+        if !l.live || !l.online || l.act_due { return None; }
+        if l.waiting != 0 && !here.seeking && l.buffering != here.stalled {
+            l.buffering = here.stalled;
+            report(l, if here.stalled { ReadyStatus::Buffering } else { ReadyStatus::Ready }, Some(here.pos));
+        }
         if l.hosting() {
             tracing::debug!(pos = here.pos, stalled = here.stalled, "party: the host's place");
-            if let Some(r) = l.track.host(here) { l.party.send(Command::Beat { playing: r.playing, pos_s: r.pos_s, rate: r.rate }); }
+            if let (Some(r),Some(m)) = (l.track.host(here),l.media.as_ref()) {
+                l.party.send(Command::BeatAt { gen:m.gen, playing:r.playing, pos_s:r.pos_s, rate:r.rate, sampled:r.at });
+            }
             return Some((Fix::default(), l.track.settle.is_some()));
         }
         let fix = l.track.member(here, ms);
         if let Some(r) = l.track.reference { tracing::debug!(off_ms = ((here.pos - r.pos_at(here.at)) * 1000.0).round(), pos = here.pos, told = r.pos_s, speed = l.track.factor, playing = r.playing, "party: beside the lobby"); }
-        let again = fix.pause.is_some();
+        let again = fix.pause.is_some() || l.track.settle.is_some_and(|at| at.elapsed() < TRANSITION);
         Some((fix, again))
     }).flatten() else { return };
     if let Some(p) = fix.pause { set_pause(p); }
     if let Some(s) = fix.speed { at_speed(s); }
     if let Some(t) = fix.seek {
         tracing::info!(off = here.pos - t, "party: jumps to the lobby");
-        jump(ui, t);
+        align_to(ui, t);
     }
     if again { look_later(); }
+}
+
+/// RIFE seeks to a keyframe. Do not ask for the same landing over and over
+/// when the lobby is paused or still inside the same GOP.
+fn align_to(ui: &MainWindow, target: f64) {
+    let rife = crate::bridge::motion::rife_active();
+    if lobby(|l| {
+        let t = &mut l.track;
+        if rife && t.landing.is_some_and(|(asked, landed)| (asked - target).abs() < 0.120 || (landed..=asked).contains(&target)) {
+            return false;
+        }
+        if t.jump.is_some_and(|(at, asked)| at.elapsed() < SETTLE && (asked - target).abs() < 0.120) {
+            return false;
+        }
+        t.jump = Some((Instant::now(), target));
+        true
+    }) == Some(true)
+    {
+        jump(ui, target);
+    }
+}
+
+/// Called on the UI thread after mpv reports playback-restart for this entry.
+pub(crate) fn landed(entry: i64, pos: f64) {
+    if crate::mpv::events::stale(entry) || !pos.is_finite() {
+        return;
+    }
+    let measured = lobby(|l| {
+        let Some((at, asked)) = l.track.jump.take() else { return false };
+        l.track.landing = Some((asked, pos));
+        l.track.latency = at.elapsed().as_secs_f64().min(0.6);
+        true
+    });
+    if measured == Some(true) {
+        look();
+    }
 }
 
 /// The follower's speed, which the speed menu does not show.
@@ -473,35 +667,45 @@ fn at_speed(s: f64) {
     if let Some(m) = mpv() { crate::mpv::io::exec(&m, move |m| PlaybackService::set_speed(m, s).log_err("party speed")); }
 }
 
+#[allow(clippy::float_cmp)]
 fn to_rate(ui: &MainWindow, rate: f64) {
-    if (f64::from(ui.get_speed()) - rate).abs() < 0.005 { return; }
+    if ui.get_speed() == rate as f32 { return; }
     if let Some(m) = mpv() { playback::apply_speed(ui, &m, rate as f32); }
 }
 
 /// Goes where the lobby says.
+#[allow(clippy::float_cmp)]
 fn apply(ui: &MainWindow, r: Reference) {
     let ms = HUB.with_borrow(|h| h.as_ref().map_or(0, |h| u64::try_from(h.epoch.elapsed().as_millis()).unwrap_or(0)));
-    let Some((live, far)) = lobby(|l| {
+    let Some((live, far, restore, pause)) = lobby(|l| {
         let now = Instant::now();
         // Small differences are the follower's; paused it has no speed for that.
-        let near = if r.playing { 2.0 } else { 0.4 };
+        let near = if !r.playing { 0.120 } else if l.track.first { 0.300 } else { 0.750 };
         let far = l.track.reference.is_none_or(|o| (o.pos_at(now) - r.pos_at(now)).abs() > near);
         let hosting = l.hosting();
+        let old = l.track.reference;
+        let pause = old.is_none_or(|o| o.playing != r.playing) || l.track.first;
+        let reset = far || !r.playing || old.is_some_and(|old| old.rate != r.rate);
+        l.track.settle = None;
         l.track.want = r.playing;
         l.track.reference = Some(r);
         if hosting && l.live {
+            l.track.changing = Some(now);
             l.track.settle = Some(now);
             l.track.beat_at = None;
         }
-        if far && l.live { l.track.follower.sought(ms); }
-        (l.live, far)
+        if far && l.live { l.track.first = false; l.track.follower.sought(ms); }
+        let restore = if reset { l.track.restore_rate() } else { None };
+        (l.live, far, restore, pause)
     }) else { return };
     if !live { return; }
     to_rate(ui, r.rate);
-    set_pause(!r.playing);
+    if let Some(rate) = restore { at_speed(rate); }
+    if pause { set_pause(!r.playing); }
     if far {
-        let (to, end) = (r.pos_at(Instant::now()), f64::from(ui.get_duration()));
-        jump(ui, if end > 1.0 { to.clamp(0.0, end - 0.5) } else { to.max(0.0) });
+        let lead = if r.playing { lobby(|l| l.track.latency).unwrap_or_default() * r.rate } else { 0.0 };
+        let (to, end) = (r.pos_at(Instant::now()) + lead, f64::from(ui.get_duration()));
+        align_to(ui, if end > 1.0 { to.clamp(0.0, end - 0.5) } else { to.max(0.0) });
     }
     look_later();
 }
@@ -513,29 +717,75 @@ fn on_event(ui: &MainWindow, run: u64, e: Event) {
     match e {
         Event::Code(c) => { lobby(|l| l.code = c); }
         Event::Room(v) => {
-            let (before, now) = (lobby(|l| l.view.replace(v).map(|v| v.hosting())).flatten(), lobby(|l| l.hosting()));
-            if (before, now) == (Some(false), Some(true)) { inherited(ui); }
+            let Some(promoted) = lobby(|l| {
+                let old = l.view.as_ref();
+                let promoted = v.hosting() && old.is_some_and(|old| !old.hosting());
+                if old != Some(&v) {
+                    let joined = old.is_some_and(|old| v.members.iter().any(|m| {
+                        m.id != v.me && !old.members.iter().any(|peer| peer.id == m.id)
+                    }));
+                    push_avatars(ui, &v.members, joined);
+                    l.view = Some(v);
+                    if !l.may() { l.act_due = false; }
+                }
+                promoted
+            }) else { return };
+            if promoted { inherited(ui); }
         }
         Event::Load(m, r) => to_title(ui, &m, r),
         // The start is held back until this one comes.
-        Event::State(r) => { lobby(|l| l.waiting = 0); apply(ui, r); }
+        Event::State { reference: r, actor, automatic } => {
+            if lobby(|l| l.act_due && l.live && l.online && l.may()) == Some(true) { return; }
+            let notice = lobby(|l| {
+                let message = action_notice(l, r, actor.as_deref(), automatic, Instant::now());
+                if r.playing || !automatic { l.waiting = 0; }
+                message
+            }).flatten();
+            apply(ui, r);
+            if let Some((message, restart)) = notice {
+                let state = ui.global::<PlayerState>();
+                state.set_party_action_msg(message.into());
+                if restart {
+                    state.set_party_action_tick(state.get_party_action_tick().wrapping_add(1));
+                }
+            }
+        }
         Event::Denied(r) => {
+            lobby(|l| l.act_due = false);
             notify(ui, "Oynatma kontrolü lobinin liderinde");
             apply(ui, r);
         }
         Event::Waiting(n) => { lobby(|l| l.waiting = n); }
-        Event::Online(on) => { lobby(|l| l.online = on); }
+        Event::Online(on) => {
+            let restore = lobby(|l| {
+                l.online = on;
+                if on {
+                    if let Some(view) = &l.view { push_avatars(ui, &view.members, false); }
+                    if l.live && !l.buffering { report(l, ReadyStatus::Ready, None); }
+                    return None;
+                }
+                l.waiting = 0;
+                l.act_due = false;
+                l.act_at = None;
+                l.last_notice = None;
+                l.track.free()
+            }).flatten();
+            if let Some(rate) = restore { at_speed(rate); }
+            if on { look_later(); }
+            notify(ui, if on { "Lobiye yeniden bağlanıldı" } else { "Liderle bağlantı koptu, yeniden deneniyor…" });
+        }
         Event::Chat { .. } => return,
         Event::Closed(why) => {
             away(ui);
-            HUB.with_borrow_mut(|h| if let Some(h) = h.as_mut() { h.lobby = None; });
+            catalog::party::cancel_lookup(ui);
+            HUB.with_borrow_mut(|h| if let Some(h) = h.as_mut() { h.lobby = None; h.run += 1; });
             let text = match why {
                 Why::Left => "",
                 Why::HostLeft => "Lider lobiyi kapattı",
                 Why::Kicked => "Lobiden çıkarıldınız",
                 Why::Full => "Lobi dolu",
                 Why::WrongCode => "Lobi bu kodu kabul etmedi",
-                Why::Lost => "Lobiyle bağlantı kurulamıyor",
+                Why::Lost => "Liderle bağlantı yeniden kurulamadı. Lobi kapatıldı.",
             };
             ui.global::<Shell>().set_party_text(text.into());
             if !text.is_empty() { notify(ui, text); }
@@ -547,23 +797,40 @@ fn on_event(ui: &MainWindow, run: u64, e: Event) {
 /// The host left and this member took over.
 fn inherited(ui: &MainWindow) {
     notify(ui, "Lobinin yeni lideri sizsiniz");
-    lobby(|l| {
+    let restore = lobby(|l| {
         l.was = l.track.want;
+        let restore = l.track.free();
         if l.live { l.track.settle = Some(Instant::now()); }
-    });
+        restore
+    }).flatten();
+    if let Some(rate) = restore { at_speed(rate); }
     changed();
 }
 
 /// The lobby goes to `m`.
 fn to_title(ui: &MainWindow, m: &LoadMedia, r: Reference) {
+    let hosting = lobby(|l| l.hosting()).unwrap_or(false);
+    if !hosting { catalog::party::cancel_lookup(ui); away(ui); }
     let Some((hosting, live)) = lobby(|l| {
+        if l.hosting() && l.preparing && l.media.as_ref().is_some_and(|old| !old.same(m)) { return None; }
         l.media = Some(m.clone());
+        if l.hosting() && !l.live { l.track.put(r); }
+        l.later = false;
+        l.looking = false;
+        l.looked = None;
         l.unopened = false;
         l.waiting = 0;
-        (l.hosting(), l.live)
-    }) else { return };
+        Some((l.hosting(), l.live))
+    }).flatten() else { return };
     if hosting {
-        if live { lobby(|l| l.party.send(Command::Ready { gen: m.gen, ok: true })); }
+        if live { lobby(|l| report(l, ReadyStatus::Ready, l.track.reference.map(|r| r.pos_s))); }
+        else {
+            let preparing = lobby(|l| {
+                report(l, if l.preparing { ReadyStatus::Buffering } else { ReadyStatus::Failed }, None);
+                l.preparing
+            });
+            if preparing == Some(true) && ui.get_has_file() && !ui.global::<Shell>().get_p_loading() { first_frame(ui); }
+        }
         return;
     }
     lobby(|l| { l.track.want = r.playing; l.track.reference = Some(r); });
@@ -584,7 +851,7 @@ fn open(ui: &MainWindow, m: &LoadMedia, at: f64) {
 
 /// A member who left the player goes back to the lobby's title.
 fn rejoin(ui: &MainWindow) {
-    if let Some(Some(m)) = lobby(|l| l.media.clone().filter(|_| !l.live && !l.hosting())) { open(ui, &m, position().unwrap_or(m.start_pos_s)); }
+    if let Some(Some(m)) = lobby(|l| l.media.clone().filter(|_| l.online && !l.live && !l.hosting())) { open(ui, &m, position().unwrap_or(m.start_pos_s)); }
 }
 
 /// Makes a lobby, or goes into the one `code` leads to.
@@ -638,8 +905,9 @@ fn entered(ui: &MainWindow, run: u64, made: Result<Party, String>) {
         Some(match made {
             Ok(party) => {
                 h.lobby = Some(Lobby {
-                    party, code: String::new(), view: None, online: true, waiting: 0, media: None, unopened: false, refused: None, track: Track::default(), live: false, was: true,
+                    party, code: String::new(), view: None, online: true, waiting: 0, media: None, unopened: false, preparing:false, buffered_ms:0, buffering:false, refused: None, track: Track::default(), live: false, was: true,
                     looked: None, looking: false, later: false, act_at: None, act_due: false,
+                    last_notice: None, awaiting_start: false,
                 });
                 None
             }
@@ -660,6 +928,7 @@ pub(super) fn on_profile(ui: &MainWindow) {
 
 /// Leaves, or gives up on a lobby not reached yet.
 fn leave(ui: &MainWindow) {
+    catalog::party::cancel_lookup(ui);
     let speed = HUB.with_borrow_mut(|h| {
         let h = h.as_mut()?;
         if let Some(t) = h.busy.take() { t.abort(); }
@@ -675,6 +944,96 @@ fn leave(ui: &MainWindow) {
 }
 
 // ───────────────────────────── what the user sees ─────────────────────────────
+
+fn avatars<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> (Vec<String>, i32) {
+    let extra = i32::try_from(names.len().saturating_sub(3)).unwrap_or(i32::MAX);
+    let initials = names.take(3).map(|name| match name.trim().chars().next() {
+        None => "?".into(),
+        Some('i') => "İ".into(),
+        Some(c) => c.to_uppercase().take(1).collect(),
+    }).collect();
+    (initials, extra)
+}
+
+fn push_avatars(ui: &MainWindow, members: &[net::Member], joined: bool) {
+    let state = ui.global::<PlayerState>();
+    let (names, extra) = avatars(members.iter().map(|m| m.name.as_str()));
+    let initials: Vec<slint::SharedString> = names.into_iter().map(Into::into).collect();
+    state.set_party_avatars(ModelRc::new(VecModel::from(initials)));
+    state.set_party_avatar_extra(extra);
+    if joined {
+        state.set_party_join_tick(state.get_party_join_tick().wrapping_add(1));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action { Seek(u64), Pause, Play }
+
+fn remote_action(old: Reference, new: Reference, now: Instant) -> Option<Action> {
+    if old.playing != new.playing {
+        return Some(if new.playing { Action::Play } else { Action::Pause });
+    }
+    // Compare at the same instant so normal playback and periodic beats
+    // don't look like seeks. Ignore drift corrections and speed changes.
+    if (old.rate - new.rate).abs() < 0.001 && (old.pos_at(now) - new.pos_at(now)).abs() >= 1.5 {
+        return Some(Action::Seek(new.pos_s as u64));
+    }
+    None
+}
+
+fn action_message(name: Option<&str>, action: Action) -> String {
+    match action {
+        Action::Play => name.map_or_else(|| "Oynatıldı".into(), |n| format!("{n} oynattı")),
+        Action::Pause => name.map_or_else(|| "Duraklatıldı".into(), |n| format!("{n} duraklattı")),
+        Action::Seek(s) => {
+            let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+            let time = if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m:02}:{s:02}") };
+            let suffix = match s % 10 {
+                0 if matches!(s, 20 | 50) => "ye",
+                0 | 9 => "a",
+                2 | 7 => "ye",
+                6 => "ya",
+                _ => "e",
+            };
+            match name {
+                Some(n) => format!("{n} {time}'{suffix} sardı"),
+                None => format!("{time}'{suffix} sarıldı"),
+            }
+        }
+    }
+}
+
+fn remote_message(v: &View, actor: Option<&str>, action: Action) -> Option<String> {
+    // Seat filters own echoes by peer id, even if two members share a name.
+    if let Some(name) = actor.map(str::trim).filter(|n| !n.is_empty()) {
+        return Some(action_message(Some(name), action));
+    }
+    // Older hosts omit the name. Only infer it for a single remote controller.
+    let mut controllers = v.members.iter().filter(|m| m.id != v.me && (m.id == v.host || m.can_control));
+    let first = controllers.next()?;
+    let name = controllers.next().is_none().then_some(first.name.trim()).filter(|n| !n.is_empty());
+    Some(action_message(name, action))
+}
+
+fn action_notice(l: &mut Lobby, new: Reference, actor: Option<&str>, automatic: bool, now: Instant) -> Option<(String, bool)> {
+    if !l.live || !l.online { return None; }
+    // The first scheduled play is room setup, not a manual play command.
+    if new.playing && std::mem::take(&mut l.awaiting_start) && actor.is_none() { return None; }
+    if automatic || l.waiting > 0 { return None; }
+    let action = remote_action(l.track.reference?, new, now)?;
+    l.awaiting_start = false;
+    let message = remote_message(l.view.as_ref()?, actor, action)?;
+    // Keep the last seek target current without restarting the animation
+    // for every key repeat.
+    let restart = !l.last_notice.is_some_and(|(last, at)| {
+        (last == action || matches!((last, action), (Action::Seek(_), Action::Seek(_))))
+            && now.saturating_duration_since(at) < TRANSITION
+    });
+    if restart {
+        l.last_notice = Some((action, now));
+    }
+    Some((message, restart))
+}
 
 fn status(l: &Lobby) -> String {
     let title = l.media.as_ref().map(|m| m.title.as_str()).unwrap_or_default();
@@ -700,11 +1059,27 @@ fn push(ui: &MainWindow) {
         let Some(h) = h.as_ref() else { return };
         sh.set_party_busy(h.busy.is_some());
         let Some(l) = h.lobby.as_ref() else {
+            let state = ui.global::<PlayerState>();
+            state.set_party_avatars(ModelRc::default());
+            state.set_party_avatar_extra(0);
+            state.set_party_action_msg(slint::SharedString::default());
             sh.set_party_on(false);
+            sh.set_party_code(slint::SharedString::default());
+            sh.set_party_count(0);
+            sh.set_party_host(false);
+            sh.set_party_warn(false);
+            sh.set_party_return(false);
+            sh.set_party_status(slint::SharedString::default());
             sh.set_party_rows(ModelRc::default());
             return;
         };
-        let rows: Vec<_> = l.view.iter().flat_map(|v| v.members.iter().map(move |m| PartyMember {
+        if !l.online {
+            let state = ui.global::<PlayerState>();
+            state.set_party_avatars(ModelRc::default());
+            state.set_party_avatar_extra(0);
+            state.set_party_action_msg(slint::SharedString::default());
+        }
+        let rows: Vec<_> = l.view.iter().filter(|_| l.online).flat_map(|v| v.members.iter().map(move |m| PartyMember {
             id: m.id.to_string().into(),
             name: m.name.as_str().into(),
             me: m.id == v.me,
@@ -713,11 +1088,11 @@ fn push(ui: &MainWindow) {
         })).collect();
         sh.set_party_on(true);
         sh.set_party_code(l.code.as_str().into());
-        sh.set_party_count(i32::try_from(rows.len()).unwrap_or(0).max(1));
+        sh.set_party_count(if l.online { i32::try_from(rows.len()).unwrap_or(0).max(1) } else { 0 });
         sh.set_party_host(l.hosting());
         sh.set_party_warn(!l.online || l.unopened || l.refused.is_some());
         sh.set_party_status(status(l).into());
-        sh.set_party_return(!l.hosting() && !l.live && l.media.is_some());
+        sh.set_party_return(l.online && !l.hosting() && !l.live && l.media.is_some());
         sh.set_party_rows(ModelRc::new(VecModel::from(rows)));
     });
 }
@@ -761,6 +1136,52 @@ pub(crate) fn wire(ui: &MainWindow, mpv: &Arc<MpvState>, app: &Arc<AppState>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn party_avatars_cap_at_three_and_count_the_rest() {
+        assert_eq!(avatars([" Ece"].into_iter()), (vec!["E".into()], 0));
+        assert_eq!(avatars(["Ece", "Mert", "Ali"].into_iter()), (vec!["E".into(), "M".into(), "A".into()], 0));
+        assert_eq!(avatars(["ipek", " ", "şule", "Mert", "Ali"].into_iter()), (vec!["İ".into(), "?".into(), "Ş".into()], 2));
+    }
+
+    #[test]
+    fn party_actions_use_turkish_time_suffixes() {
+        let ece = Some("Ece");
+        assert_eq!(action_message(ece, Action::Seek(2530)), "Ece 42:10'a sardı");
+        assert_eq!(action_message(ece, Action::Seek(3912)), "Ece 1:05:12'ye sardı");
+        assert_eq!(action_message(ece, Action::Pause), "Ece duraklattı");
+        assert_eq!(action_message(ece, Action::Play), "Ece oynattı");
+        assert_eq!(action_message(None, Action::Pause), "Duraklatıldı");
+    }
+
+    #[test]
+    fn party_actions_prefer_host_attribution_and_keep_legacy_fallback() {
+        let peer = |byte: &str| byte.repeat(32).parse::<net::PeerId>().unwrap();
+        let mut view = View {
+            me: peer("01"), host: peer("02"),
+            members: vec![
+                net::Member { id: peer("01"), name: "Ece".into(), can_control: true },
+                net::Member { id: peer("02"), name: "Mert".into(), can_control: true },
+                net::Member { id: peer("03"), name: "Ece".into(), can_control: true },
+            ],
+        };
+        assert_eq!(remote_message(&view, Some("Ece"), Action::Seek(2530)).as_deref(), Some("Ece 42:10'a sardı"));
+        assert_eq!(remote_message(&view, Some("Mert"), Action::Pause).as_deref(), Some("Mert duraklattı"));
+        assert_eq!(remote_message(&view, Some("Ece"), Action::Play).as_deref(), Some("Ece oynattı"));
+        assert_eq!(remote_message(&view, None, Action::Pause).as_deref(), Some("Duraklatıldı"));
+        assert_eq!(remote_message(&view, Some(" "), Action::Pause).as_deref(), Some("Duraklatıldı"));
+        view.members[2].can_control = false;
+        assert_eq!(remote_message(&view, None, Action::Pause).as_deref(), Some("Mert duraklattı"));
+    }
+
+    #[test]
+    fn party_actions_ignore_clock_progress_and_minor_corrections() {
+        let start = Instant::now();
+        let now = start + BEAT;
+        let old = playing(10.0, start);
+        assert!(remote_action(old, playing(12.2, now), now).is_none());
+        assert!(matches!(remote_action(old, playing(2530.0, now), now), Some(Action::Seek(2530))));
+    }
+
     fn at(t0: Instant, s: f64) -> Instant { t0 + Duration::from_secs_f64(s) }
     fn here(pos: f64, at: Instant) -> Here { Here { pos, dur: 3000.0, paused: false, stalled: false, seeking: false, eof: false, at } }
     fn playing(pos_s: f64, at: Instant) -> Reference { Reference { playing: true, pos_s, rate: 1.0, at } }
@@ -778,8 +1199,9 @@ mod tests {
         let r = t.host(&Here { stalled: true, ..here(102.0, at(t0, 2.5)) }).expect("veri bekliyor");
         assert!(!r.playing && t.want, "duraklatan yok");
         assert!(t.host(&here(102.0, at(t0, 4.0))).is_some_and(|r| r.playing));
-        assert!(t.host(&here(106.9, at(t0, 8.9))).is_none());
-        assert!(t.host(&here(107.0, at(t0, 9.0))).is_some(), "beş saniyede bir");
+        assert!(t.host(&here(102.4, at(t0, 4.4))).is_some(), "geçiş darbesi");
+        assert!(t.host(&here(104.3, at(t0, 6.3))).is_none());
+        assert!(t.host(&here(104.4, at(t0, 6.4))).is_some(), "iki saniyede bir");
         // A place the server cannot serve: the truth after a while.
         t.put(playing(2000.0, at(t0, 10.0)));
         assert!(t.host(&here(110.0, at(t0, 13.0))).is_none());
@@ -801,8 +1223,8 @@ mod tests {
         let t0 = Instant::now();
         let mut t = Track { reference: Some(playing(100.0, t0)), ..Track::default() };
         assert_eq!(t.member(&here(101.0, at(t0, 1.0)), 1_000), Fix::default());
-        assert_eq!(t.member(&here(101.5, at(t0, 2.0)), 2_000), Fix { speed: Some(1.03), ..Fix::default() });
-        assert_eq!(t.member(&here(102.6, at(t0, 3.0)), 3_000), Fix::default(), "hız zaten değişti");
+        assert_eq!(t.member(&here(101.5, at(t0, 2.0)), 2_000), Fix { speed: Some(1.075), ..Fix::default() });
+        assert!((t.member(&here(102.6, at(t0, 3.0)), 3_000).speed.unwrap()-1.06).abs() < 1e-9);
         assert_eq!(t.member(&here(103.95, at(t0, 4.0)), 4_000), Fix { speed: Some(1.0), ..Fix::default() });
         assert_eq!(t.member(&here(90.0, at(t0, 5.0)), 5_000), Fix { seek: Some(105.0), ..Fix::default() });
         assert_eq!(t.member(&here(90.0, at(t0, 6.0)), 6_000), Fix::default(), "atlamanın inmesi beklenir");
@@ -814,16 +1236,53 @@ mod tests {
     }
 
     #[test]
+    fn correction_is_released_on_every_interruption_at_the_room_rate() {
+        let now = Instant::now();
+        for sample in [
+            Here { seeking: true, ..here(42., now) },
+            Here { stalled: true, ..here(42., now) },
+            Here { eof: true, ..here(42., now) },
+            Here { paused: true, ..here(42., now) },
+        ] {
+            let mut t = Track { factor: Some(1.08), reference: Some(Reference { rate: 1.25, ..playing(42., now) }), ..Track::default() };
+            assert_eq!(t.member(&sample, 0).speed, Some(1.25));
+            assert_eq!(t.free(), None);
+        }
+    }
+
+    #[test]
+    fn local_seek_and_pause_ignore_pre_command_samples() {
+        let now = Instant::now();
+        let mut t = Track::default();
+        t.put(Reference { playing: false, ..playing(500., now) });
+        assert_eq!(t.member(&here(42., now), 0), Fix::default());
+        assert_eq!(t.member(&here(42., at(now, 0.2)), 200), Fix::default());
+        assert_eq!(t.member(&Here { paused: true, ..here(500., at(now, 0.3)) }, 300), Fix::default());
+        assert!(t.settle.is_none());
+        assert_eq!(t.member(&here(42., at(now, 1.)), 1000).seek, Some(500.));
+    }
+
+    #[test]
     fn party_member_stands_where_the_lobby_paused() {
         let t0 = Instant::now();
         let mut t = Track { reference: Some(Reference { playing: false, ..playing(60.0, t0) }), factor: Some(0.97), ..Track::default() };
-        let f = t.member(&here(60.2, at(t0, 1.0)), 1_000);
+        let f = t.member(&here(60.1, at(t0, 1.0)), 1_000);
         assert_eq!(f, Fix { pause: Some(true), speed: Some(1.0), seek: None });
         let f = t.member(&Here { paused: true, ..here(61.0, at(t0, 2.0)) }, 2_000);
         assert_eq!(f, Fix { seek: Some(60.0), ..Fix::default() });
         t.factor = Some(1.03);
         t.reference = Some(Reference { rate: 1.5, ..playing(60.0, t0) });
         assert_eq!((t.free(), t.free()), (Some(1.5), None), "kendi hızına döner");
+    }
+
+    #[test]
+    fn first_alignment_and_predictive_seek_follow_the_host_rate() {
+        let t0 = Instant::now();
+        let mut t = Track { reference: Some(Reference { rate: 1.5, ..playing(60.0, t0) }), first: true, latency: 0.2, ..Track::default() };
+        let f = t.member(&here(59.65, t0), 0);
+        assert!((f.seek.unwrap() - 60.3).abs() < 1e-9);
+        let mut paused = Track { reference: Some(Reference { playing: false, ..playing(60., t0) }), ..Track::default() };
+        assert_eq!(paused.member(&here(59.87, t0), 0).seek, Some(60.));
     }
 
     #[test]

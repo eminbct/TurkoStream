@@ -62,6 +62,16 @@ pub(super) enum Target {
     Replace(PathBuf, PathBuf),
 }
 
+/// What the background search for a human Turkish subtitle has now.
+pub(super) enum Human {
+    /// A downloaded file; its timing is not checked yet.
+    Ready(PathBuf),
+    /// Still searching.
+    Pending,
+    /// Nothing more will come.
+    Done,
+}
+
 pub(super) trait Io {
     fn current(&self) -> bool;
     fn note(&self, note: &'static str);
@@ -111,6 +121,21 @@ pub(super) trait Io {
     async fn online_source(&mut self, _fit: &Fit) -> Option<TrackInfo> {
         None
     }
+    /// Starts looking for human Turkish subtitles behind the translation.
+    /// `false`: this adapter has no such search, and nothing races.
+    fn start_human(&mut self, _fit: &Fit) -> bool {
+        false
+    }
+    /// The next file of that search, waited for at most `wait`.
+    async fn human_ready(&mut self, _wait: Duration) -> Human {
+        Human::Done
+    }
+    /// `sync` for a file of that search. With a `limit`, `None` means it did
+    /// not end in time and is asked again later; an adapter that cannot stop
+    /// its check cleanly leaves every limited one for later, as here.
+    async fn sync_human(&mut self, path: &std::path::Path, limit: Option<Duration>) -> Option<AutoSync> {
+        if limit.is_some() { None } else { self.sync(path).await }
+    }
     /// Before a downloaded track replaces the primary subtitle: keep the
     /// file's best embedded text track cached as the sync reference.
     fn prepare_reference(&mut self, _tracks: &[TrackInfo]) {}
@@ -157,12 +182,196 @@ pub(super) fn translate_wait_limit(find: bool) -> Duration {
     }
 }
 
+/// How long people's words may hold back the first machine translated line.
+const HUMAN_WINDOW: Duration = Duration::from_millis(800);
+/// One look at a file that came while lines are still being translated.
+const HUMAN_GLANCE: Duration = Duration::from_secs(3);
+/// Translated lines on screen and ahead before that look.
+const HUMAN_GLANCE_AFTER: usize = 24;
+/// How long a finished translation still waits for the search to end.
+const HUMAN_LATE: Duration = Duration::from_secs(60);
+
+/// People's Turkish against the machine's. Only a file proven in time wins,
+/// and it is shown once; until then the translation goes on undisturbed. The
+/// default is a race that never started.
+#[derive(Default)]
+struct Race {
+    tracks: Vec<TrackInfo>,
+    /// The search may still give a file.
+    open: bool,
+    /// Downloaded, its check did not end yet.
+    waiting: Option<PathBuf>,
+    seen: os::SeenContent,
+    /// Their timing was not proven.
+    rejected: Vec<PathBuf>,
+    /// The sync reference is being cached.
+    referenced: bool,
+    glanced: bool,
+}
+
+impl Race {
+    fn start(io: &mut impl Io, tracks: &[TrackInfo], fit: &Fit) -> Self {
+        if no_episode(fit) || !io.start_human(fit) {
+            return Self::default();
+        }
+        let mut race = Self { tracks: tracks.to_vec(), open: true, waiting: io.preloaded(), ..Self::default() };
+        if let Some(path) = &race.waiting {
+            race.seen.is_new(path);
+        }
+        race
+    }
+
+    const fn over(&self) -> bool {
+        !self.open && self.waiting.is_none()
+    }
+
+    /// The next file worth a check, waited for until `deadline`.
+    async fn next(&mut self, io: &mut impl Io, deadline: tokio::time::Instant) -> Option<PathBuf> {
+        loop {
+            let again = self.waiting.is_some();
+            let path = match self.waiting.take() {
+                Some(path) => path,
+                None if !self.open => return None,
+                None => match io.human_ready(deadline.saturating_duration_since(tokio::time::Instant::now())).await {
+                    Human::Ready(path) => path,
+                    Human::Pending => return None,
+                    Human::Done => {
+                        self.open = false;
+                        return None;
+                    }
+                },
+            };
+            if self.rejected.contains(&path) || !io.valid(&path) {
+                continue;
+            }
+            // Asked again after an unfinished check, it is no copy of itself.
+            if !again && !self.seen.is_new(&path) {
+                continue;
+            }
+            if io.judged(&path).is_some() {
+                self.rejected.push(path);
+                continue;
+            }
+            return Some(path);
+        }
+    }
+
+    /// Checks the files that come within `wait`. True: one of them is shown
+    /// and the translation is over. `limited`: each check ends with `wait` too.
+    async fn check(&mut self, io: &mut impl Io, wait: Duration, limited: bool) -> bool {
+        let deadline = tokio::time::Instant::now() + wait;
+        while !self.over() && io.current() {
+            let Some(path) = self.next(io, deadline).await else { return false };
+            if !io.current() {
+                return false;
+            }
+            if !std::mem::replace(&mut self.referenced, true) {
+                io.prepare_reference(&self.tracks);
+            }
+            let limit = limited.then(|| deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let ready = match io.sync_human(&path, limit).await {
+                Some(AutoSync::Synced(out)) => out,
+                Some(AutoSync::InSync) => path.clone(),
+                Some(AutoSync::Unverified(note)) if !transient(note) => {
+                    self.rejected.push(path);
+                    continue;
+                }
+                // Not read to the end: nothing is known about it yet.
+                Some(AutoSync::Unverified(_)) | None => {
+                    self.waiting = Some(path);
+                    return false;
+                }
+            };
+            if io.current() && io.show(Target::Online(ready)).await {
+                io.note("Eşitlenmiş Türkçe iz seçildi.");
+                // No next window to translate.
+                io.resume_at(f64::INFINITY);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// After a window is translated and the next one is scheduled. `near`:
+    /// where the window began.
+    async fn late(&mut self, io: &mut impl Io, near: f64, until: f64) {
+        if !self.over() && self.check(io, HUMAN_LATE, false).await {
+            return;
+        }
+        // A seek during a check keeps the session. Behind the window there is
+        // no translation, so the next one starts there.
+        if let Some(now) = io.near().filter(|now| until.is_finite() && now + 1. < near) {
+            if io.current() {
+                io.resume_at(now);
+            }
+        }
+    }
+}
+
+/// The background search behind [`Io::start_human`], for an adapter to hold.
+/// Dropping it ends the search.
+pub(super) struct HumanSearch {
+    files: tokio::sync::mpsc::Receiver<PathBuf>,
+    task: tokio::task::AbortHandle,
+}
+
+impl HumanSearch {
+    /// `hash`: of the playing file, computed in the background. Needs a tokio runtime.
+    pub fn start(
+        hash: impl std::future::Future<Output = Option<(String, u64)>> + Send + 'static,
+        query: String,
+        dir: PathBuf,
+        fit: Fit,
+    ) -> Self {
+        let (tx, files) = tokio::sync::mpsc::channel(4);
+        let task = tokio::spawn(async move {
+            let found = match Box::pin(os::search(hash.await, &query, "tur", &fit)).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::info!(error = %e, "subtitle: background search failed");
+                    return;
+                }
+            };
+            let Some(pick) = os::pick_auto_tr_with_alternates(&found, &fit) else { return };
+            for r in std::iter::once(pick.best).chain(pick.alternates) {
+                if let Ok(path) = os::download_result(r, &dir, &fit).await {
+                    if tx.send(path).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Self { files, task: task.abort_handle() }
+    }
+
+    /// For [`Io::human_ready`].
+    pub async fn ready(&mut self, wait: Duration) -> Human {
+        match tokio::time::timeout(wait, self.files.recv()).await {
+            Ok(Some(path)) => Human::Ready(path),
+            Ok(None) => Human::Done,
+            Err(_) => Human::Pending,
+        }
+    }
+}
+
+impl Drop for HumanSearch {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// An episode is wanted but it is not known which, or the file holds two.
+fn no_episode(fit: &Fit) -> bool {
+    fit.series && (fit.episode == 0 || fit.season == 0 || os::double_ep_covers(&fit.release, fit.episode))
+}
+
 async fn translate(
     io: &mut impl Io,
     t: &TrackInfo,
     mut near: f64,
     find: bool,
     explicit_translate: bool,
+    race: &mut Race,
 ) -> Result<(), &'static str> {
     near = io.near().unwrap_or(near);
     io.note("Türkçe çeviri hazırlanıyor…");
@@ -211,6 +420,7 @@ async fn translate(
             return Err("Bu aralıkta çevrilebilir metin yok.");
         }
         io.resume_at(until);
+        race.late(io, near, until).await;
         return Ok(());
     }
     let now = (near * 1000.) as u64;
@@ -265,7 +475,14 @@ async fn translate(
         io.note("Türkçe çeviri izi seçildi.");
         if complete {
             io.resume_at(until);
+            race.late(io, near, until).await;
             return Ok(());
+        }
+        if n >= HUMAN_GLANCE_AFTER && !race.glanced && !race.over() {
+            race.glanced = true;
+            if race.check(io, HUMAN_GLANCE, true).await {
+                return Ok(());
+            }
         }
     }
 }
@@ -423,7 +640,7 @@ async fn translate_source(
     explicit_translate: bool,
 ) -> Result<(), &'static str> {
     prepare_source(io, sync, t).await?;
-    translate(io, t, near, find, explicit_translate).await
+    translate(io, t, near, find, explicit_translate, &mut Race::default()).await
 }
 
 /// The production decision and commit loop. Only player, disk and network
@@ -442,7 +659,8 @@ pub(super) async fn run(
     }
 }
 
-/// Turkish tracks at hand, then a translation of a source in time, then
+/// Turkish tracks at hand, then a translation of a source in time (people's
+/// Turkish found online meanwhile takes its place, see [`Race`]), then
 /// Turkish found online, then a translation of another language found online.
 /// Only subtitles proven in time replace what is shown. `kept`: the note of
 /// an unproven Turkish track left selected.
@@ -587,6 +805,17 @@ async fn attempt(
             let embedded = pick_translate_source(tracks);
             let external = embedded.filter(|t| !t.external)
                 .and_then(|_| tracks.iter().filter(|t| t.external && is_translatable_track(t)).min_by_key(|t| source_rank(t)));
+            // Without the check of its timing no file could win.
+            let mut race = if embedded.is_some() && policy.find && policy.sync && io.current() {
+                Race::start(io, tracks, fit)
+            } else {
+                Race::default()
+            };
+            // The lines of an earlier window are on screen: the next ones wait for nothing.
+            if !race.over() && !embedded.is_some_and(|t| io.continuing(t)) && race.check(io, HUMAN_WINDOW, true).await {
+                return Ok(());
+            }
+            failed.extend(race.rejected.iter().cloned());
             for t in embedded.into_iter().chain(external) {
                 if !io.current() {
                     return Ok(());
@@ -600,7 +829,7 @@ async fn attempt(
                 if t.external && rescue(io, &failed).await {
                     return Ok(());
                 }
-                match translate(io, t, near, policy.find, false).await {
+                match translate(io, t, near, policy.find, false, &mut race).await {
                     Ok(()) => return Ok(()),
                     Err(reason) => {
                         source_unreadable = [LOCAL_READ_FAILED, REMOTE_READ_FAILED, NO_BUFFER, NEXT_WINDOW_FAILED].contains(&reason);
@@ -615,6 +844,10 @@ async fn attempt(
                     }
                 }
             }
+            // Already measured: the search below does not repeat them.
+            for path in race.rejected {
+                if !failed.contains(&path) { failed.push(path); }
+            }
         }
     }
     if !io.current() {
@@ -628,7 +861,7 @@ async fn attempt(
     }
     // Last: its timing is not proven, but there is no Turkish text at all.
     if let Some(t) = unproven_source.filter(|_| kept.is_none() && io.current()) {
-        return translate(io, &t, near, false, false).await;
+        return translate(io, &t, near, false, false, &mut Race::default()).await;
     }
     Err(failure)
 }
@@ -644,9 +877,7 @@ async fn online(
     mut failure: &'static str,
     failed: &mut Vec<PathBuf>,
 ) -> Result<(), &'static str> {
-    if fit.series
-        && (fit.episode == 0 || fit.season == 0 || os::double_ep_covers(&fit.release, fit.episode))
-    {
+    if no_episode(fit) {
         return Err(os::MISSING_EP);
     }
     io.note("OpenSubtitles üzerinden Türkçe altyazı aranıyor…");
@@ -655,7 +886,13 @@ async fn online(
         io.prepare_reference(tracks);
     }
     let verify_first = policy.sync && !policy.manual;
+    // The same subtitle under another name has the same timing.
+    let mut seen = os::SeenContent::default();
+    for p in failed.iter() {
+        seen.is_new(p);
+    }
     if let Some(p) = io.preloaded() {
+        seen.is_new(&p);
         if verify_first && io.valid(&p) && io.current() {
             io.note("Önceden indirilen Türkçe iz eşitleniyor…");
             let ready = match io.sync(&p).await {
@@ -725,6 +962,10 @@ async fn online(
             }
             if !io.valid(&p) {
                 failure = "Altyazı dosyası okunamadı.";
+                continue;
+            }
+            if failed.contains(&p) || !seen.is_new(&p) {
+                failure = UNVERIFIED;
                 continue;
             }
             // Never flash a different release's cues during automatic sync.

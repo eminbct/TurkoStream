@@ -20,7 +20,7 @@ mod sync;
 
 pub use code::{CodeError, LobbyCode};
 pub use net::{check_relay, host, join, Config, Party, PartyError};
-pub use proto::{clean_name, LoadMedia, Member, PeerId, SyncState, MAX_CHAT};
+pub use proto::{clean_name, LoadMedia, Member, PeerId, ReadyStatus, SyncState, MAX_CHAT};
 pub use room::{Room, GATE_MS, MAX_MEMBERS};
 pub use seat::{Command, Event, Reference, View, Why};
 pub use source::{Offer, Refused, SharedPublicSource};

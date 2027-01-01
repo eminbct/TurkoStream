@@ -5,14 +5,12 @@ use std::sync::Arc;
 
 use slint::{ComponentHandle, ModelRc, VecModel};
 
-use crate::bridge::playback::load_chapters;
 use crate::bridge::playlist::refresh_playlist;
 use crate::bridge::settings::push_settings;
 use crate::bridge::subtitle::{push_sub_style, reset_search_for_current_file};
 use crate::bridge::tracks::track_rows;
 use crate::mpv::player::MpvPlayer;
 use crate::services::media_info::MediaInfoService;
-use crate::services::video::VideoService;
 use crate::state::{AppState, MpvState};
 use crate::util;
 use crate::{InfoRow, MainWindow};
@@ -67,12 +65,8 @@ pub(crate) fn refresh_panel(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_stat
     }
 }
 
-/// Fetch fresh chapter / aspect data, position the menu, and show it.
-fn open_context_menu(ui: &MainWindow, mpv_state: &Arc<MpvState>, x: f32, y: f32) {
-    if let Ok(mpv) = mpv_state.get() {
-        load_chapters(ui, mpv);
-        ui.set_current_aspect(util::match_aspect(&VideoService::get_aspect_ratio(mpv)).into());
-    }
+fn open_context_menu(ui: &MainWindow, x: f32, y: f32) {
+    if !ui.get_has_file() { return; }
     ui.set_ctx_x(x);
     ui.set_ctx_y(y);
     ui.set_ctx_page("main".into());
@@ -81,8 +75,8 @@ fn open_context_menu(ui: &MainWindow, mpv_state: &Arc<MpvState>, x: f32, y: f32)
 
 pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>) {
     ui.on_request_context_menu({
-        let (ui_w, mpv) = (ui.as_weak(), mpv_state.clone());
-        move |x, y| { if let Some(ui) = ui_w.upgrade() { open_context_menu(&ui, &mpv, x, y); } }
+        let ui_w = ui.as_weak();
+        move |x, y| { if let Some(ui) = ui_w.upgrade() { open_context_menu(&ui, x, y); } }
     });
     ui.on_open_info({
         let (ui_w, mpv, app) = (ui.as_weak(), mpv_state.clone(), app_state.clone());

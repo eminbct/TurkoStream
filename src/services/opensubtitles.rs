@@ -7,14 +7,16 @@
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::services::subtitle_extract::{decode_subtitle_bytes, looks_healthy_turkish};
+use crate::services::sub_providers;
+use crate::services::subtitle_extract::{decode_subtitle_bytes, looks_healthy_turkish, SubDoc};
 
 const USER_AGENT: &str = "TurkoStream/1.0";
 const TIMEOUT: Duration = Duration::from_secs(12);
@@ -24,7 +26,8 @@ const MAX_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
 const MIN_SUB_BYTES: u64 = 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 2000;
 
-/// Online subtitle candidate from OpenSubtitles.
+/// Online subtitle candidate from OpenSubtitles or an optional provider
+/// (`sub_providers`).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SubResult {
     #[serde(default, alias = "SubFileName")]
@@ -39,6 +42,10 @@ pub struct SubResult {
     pub matched_by: String,
     #[serde(default, alias = "MovieReleaseName")]
     pub release: String,
+    /// Every release the uploader says this file fits (SubSource, SubDL);
+    /// `rank` keeps the best fitting one in `release`.
+    #[serde(default)]
+    pub releases: Vec<String>,
     #[serde(default, alias = "MovieFPS")]
     pub fps: String,
     #[serde(default, alias = "SeriesSeason")]
@@ -47,7 +54,8 @@ pub struct SubResult {
     pub episode: String,
     #[serde(default, alias = "SubLastTS")]
     pub last_ts: String,
-    /// Provider display tag (`OpenSubtitles`).
+    /// Provider display tag (`OpenSubtitles`, `SubSource`, `SubDL`). It also
+    /// picks the hosts a download may come from.
     #[serde(default)]
     pub provider: String,
     #[serde(default)]
@@ -100,24 +108,33 @@ fn http() -> &'static Client {
     crate::util::http::client()
 }
 
-/// Download links come from provider JSON: accept only HTTPS on OpenSubtitles'
-/// own hosts, so a response cannot point the downloader anywhere else.
-fn allowed_download(link: &str) -> bool {
-    const HOSTS: &[&str] = &["strem.io", "opensubtitles.org", "opensubtitles.com"];
-    let Ok(u) = reqwest::Url::parse(link) else { return false };
+const HOSTS: &[&str] = &["strem.io", "opensubtitles.org", "opensubtitles.com"];
+
+/// HTTPS on its usual port, without credentials, on one of `hosts` or below it.
+pub(crate) fn https_on(u: &reqwest::Url, hosts: &[&str]) -> bool {
     u.scheme() == "https"
+        && u.port().is_none()
+        && u.username().is_empty()
+        && u.password().is_none()
         && u.host_str().is_some_and(|h| {
             let h = h.to_ascii_lowercase();
-            HOSTS.iter().any(|d| h == *d || h.ends_with(&format!(".{d}")))
+            hosts.iter().any(|d| h == *d || h.strip_suffix(*d).is_some_and(|rest| rest.ends_with('.')))
         })
+}
+
+/// Download links come from provider JSON: accept only HTTPS on that
+/// provider's own hosts, so a response cannot point the downloader anywhere
+/// else, another provider included.
+fn allowed_download(provider: &str, link: &str) -> bool {
+    reqwest::Url::parse(link).is_ok_and(|u| https_on(&u, sub_providers::hosts(provider).unwrap_or(HOSTS)))
 }
 
 const MAX_REDIRECTS: usize = 5;
 
 /// Resolves one redirect hop; the target must itself be an allowed download.
-fn redirect_target(base: &reqwest::Url, location: Option<&str>) -> Result<reqwest::Url, String> {
+fn redirect_target(provider: &str, base: &reqwest::Url, location: Option<&str>) -> Result<reqwest::Url, String> {
     let next = location.and_then(|loc| base.join(loc).ok()).ok_or("Altyazı yönlendirmesi geçersiz")?;
-    if !allowed_download(next.as_str()) {
+    if !allowed_download(provider, next.as_str()) {
         return Err("Altyazı yönlendirmesi güvenilir bir sağlayıcıya ait değil".into());
     }
     Ok(next)
@@ -147,7 +164,7 @@ pub fn norm_lang3(s: &str) -> String {
     }
 }
 
-fn lang_matches_filter(item_lang: &str, filter: &str) -> bool {
+pub(crate) fn lang_matches_filter(item_lang: &str, filter: &str) -> bool {
     if filter.trim().is_empty() {
         return true;
     }
@@ -156,7 +173,7 @@ fn lang_matches_filter(item_lang: &str, filter: &str) -> bool {
     want == got || crate::util::same_language(item_lang, filter)
 }
 
-fn clean_imdb(id: &str) -> Option<String> {
+pub(crate) fn clean_imdb(id: &str) -> Option<String> {
     let s = id.trim();
     if s.is_empty() {
         return None;
@@ -277,6 +294,7 @@ fn parse_v3_item(item: &Value, lang_filter: &str) -> Option<SubResult> {
         // `m`: "h" = matched by file hash, otherwise by IMDb id.
         matched_by: if item.get("m").and_then(Value::as_str) == Some("h") { "moviehash" } else { "imdb" }.into(),
         release: text("movieReleaseName"),
+        releases: Vec::new(),
         fps,
         season: num("season"),
         episode: num("episode"),
@@ -294,8 +312,50 @@ fn parse_v3_item(item: &Value, lang_filter: &str) -> Option<SubResult> {
 // Discovery & Ranking
 // ---------------------------------------------------------------------------
 
-/// Search OpenSubtitles v3. Resolves missing IMDb ID automatically via
-/// `smartskip::online::resolve_title` when `fit.imdb_id` is empty.
+const SEARCH_TTL: Duration = Duration::from_mins(10);
+const SEARCH_CACHE_MAX: usize = 64;
+/// The optional providers, on top of the time OpenSubtitles itself takes.
+const EXTRA_WAIT: Duration = Duration::from_secs(6);
+/// The same once OpenSubtitles has a usable Turkish file.
+const EXTRA_GRACE: Duration = Duration::from_millis(1500);
+
+/// Complete answers of recent searches, in memory only. Unranked: the same
+/// answer is ranked again for the release that plays.
+struct SearchCache(Vec<(String, Instant, Vec<SubResult>)>);
+
+static SEARCHES: Mutex<SearchCache> = Mutex::new(SearchCache(Vec::new()));
+
+impl SearchCache {
+    fn get(&mut self, key: &str, now: Instant) -> Option<Vec<SubResult>> {
+        self.0.retain(|(_, at, _)| now.saturating_duration_since(*at) < SEARCH_TTL);
+        self.0.iter().find(|(k, ..)| k == key).map(|(.., v)| v.clone())
+    }
+
+    fn put(&mut self, key: String, now: Instant, v: Vec<SubResult>) {
+        self.0.retain(|(k, ..)| *k != key);
+        // Oldest first.
+        if self.0.len() >= SEARCH_CACHE_MAX {
+            self.0.remove(0);
+        }
+        self.0.push((key, now, v));
+    }
+}
+
+/// All that changes the answer of the providers. Nothing used only for the
+/// ranking (FPS, duration, the release that plays).
+fn search_key(hash: Option<&(String, u64)>, query: &str, lang: &str, fit: &Fit, providers: &str) -> String {
+    let title = clean_imdb(&fit.imdb_id).unwrap_or_else(|| format!("{}|{}", clean_title_query(query).to_lowercase(), fit.year));
+    let hash = hash.map_or_else(String::new, |(h, size)| {
+        let name = if fit.share_filename { shareable_name(&fit.release) } else { String::new() };
+        format!("{h}:{size}:{name}")
+    });
+    format!("{title}|{}|{}|{}|{}|{hash}|{providers}", fit.series, fit.season, fit.episode, lang.trim().to_lowercase())
+}
+
+/// Search OpenSubtitles v3 and, with the user's own keys, SubSource and SubDL
+/// (`sub_providers`): one pool, ranked together. Resolves missing IMDb ID
+/// automatically via `smartskip::online::resolve_title` when `fit.imdb_id` is
+/// empty. The same search within ten minutes makes no request.
 pub async fn search(
     file_hash: Option<(String, u64)>,
     query: &str,
@@ -305,6 +365,27 @@ pub async fn search(
     if (fit.series || fit.season != 0 || fit.episode != 0) && (fit.season == 0 || fit.episode == 0) {
         return Err(MISSING_EP.into());
     }
+    let key = search_key(file_hash.as_ref(), query, lang, fit, &sub_providers::state_tag());
+    let held = SEARCHES.lock().ok().and_then(|mut c| c.get(&key, Instant::now()));
+    let mut merged = if let Some(v) = held {
+        v
+    } else {
+        let (v, complete) = Box::pin(search_all(file_hash.as_ref(), query, lang, fit)).await?;
+        // A provider that failed is asked again the next time.
+        if complete {
+            if let Ok(mut c) = SEARCHES.lock() {
+                c.put(key, Instant::now(), v.clone());
+            }
+        }
+        v
+    };
+    rank(&mut merged, fit);
+    merged.truncate(MAX_RESULTS);
+    Ok(merged)
+}
+
+/// The merged answers, and whether every provider in use gave one.
+async fn search_all(hash: Option<&(String, u64)>, query: &str, lang: &str, fit: &Fit) -> Result<(Vec<SubResult>, bool), String> {
     let mut eff_fit = fit.clone();
     if clean_imdb(&eff_fit.imdb_id).is_none() && !query.trim().is_empty() {
         let title = clean_title_query(query);
@@ -314,34 +395,65 @@ pub async fn search(
             eff_fit.imdb_id = imdb;
         }
     }
+    request_id(&eff_fit)?;
 
-    let items = search_opensubtitles_v3(&eff_fit, lang, file_hash.as_ref()).await?;
-    let mut merged = Vec::new();
+    let extras = sub_providers::search(&eff_fit, lang);
+    tokio::pin!(extras);
+    let mut extra = None;
+    let main = {
+        let main = search_opensubtitles_v3(&eff_fit, lang, hash);
+        tokio::pin!(main);
+        loop {
+            tokio::select! {
+                r = &mut main => break r,
+                e = &mut extras, if extra.is_none() => extra = Some(e),
+            }
+        }
+    };
+    let (extra, extra_complete) = if let Some(e) = extra {
+        e
+    } else {
+        let usable = main.as_ref().is_ok_and(|v| v.iter().any(|r| base_eligible(r, &eff_fit) && !unfit_copy(r, &eff_fit)));
+        tokio::time::timeout(if usable { EXTRA_GRACE } else { EXTRA_WAIT }, extras).await.unwrap_or_default()
+    };
+    let complete = main.is_ok() && extra_complete;
+    let items = match main {
+        Ok(v) => v,
+        // Another provider answered: its files are better than an error.
+        Err(e) if extra.is_empty() => return Err(e),
+        Err(e) => {
+            tracing::info!("subtitle search: {e}");
+            Vec::new()
+        }
+    };
+    Ok((merge(items.into_iter().chain(extra)), complete))
+}
+
+fn merge(items: impl Iterator<Item = SubResult>) -> Vec<SubResult> {
     let mut seen = std::collections::HashSet::new();
     let mut seen_content = std::collections::HashSet::new();
-    for item in items {
-        if !item.download_link.is_empty() && seen.insert(item.download_link.clone()) && seen_content.insert(content_key(&item)) {
-            merged.push(item);
-        }
-    }
-
-    rank(&mut merged, &eff_fit);
-    merged.truncate(MAX_RESULTS);
-    Ok(merged)
+    items
+        .filter(|i| !i.download_link.is_empty() && seen.insert(i.download_link.clone()) && seen_content.insert(content_key(i)))
+        .collect()
 }
 
 /// Same upload mirrored under several ids: identical language, file name,
-/// release, FPS and episode. Dropped before ranking so it is never downloaded twice.
+/// release, FPS and episode. Dropped before ranking so it is never downloaded
+/// twice. Copies under other names are found by `content_fingerprint`. The
+/// optional providers give no file name, so there only the link tells them apart.
 fn content_key(r: &SubResult) -> String {
-    format!("{}|{}|{}|{}|{}|{}", r.lang, r.name.to_lowercase(), r.release.to_lowercase(), r.fps, r.season, r.episode)
+    let file = if r.releases.is_empty() { r.name.to_lowercase() } else { r.download_link.clone() };
+    format!("{}|{}|{}|{}|{}|{}", r.lang, file, r.release.to_lowercase(), r.fps, r.season, r.episode)
 }
 
 /// Order: another episode's subtitle last; then Turkish (nothing to translate),
 /// English (best source for translation), the rest; within each, by rich
 /// Bazarr/Subliminal-style fit score (hash, release group, source class, FPS,
-/// duration fit, non-HI, non-forced, non-AI).
+/// duration fit, non-HI, non-forced, non-AI). Leaks and split halves go after
+/// every clean file of their language.
 fn rank(v: &mut [SubResult], fit: &Fit) {
     for r in v.iter_mut() {
+        best_release(r, fit);
         r.score = fit_score(r, fit);
     }
     v.sort_by_cached_key(|r| {
@@ -350,8 +462,28 @@ fn rank(v: &mut [SubResult], fit: &Fit) {
             "eng" | "en" => 1,
             _ => 2,
         };
-        (other_episode(r, fit), lang_tier, -r.score)
+        (other_episode(r, fit), lang_tier, unfit_copy(r, fit), -r.score)
     });
+}
+
+/// One file can be made for several releases: the one closest to the video
+/// speaks for it.
+fn best_release(r: &mut SubResult, fit: &Fit) {
+    let mut best = None;
+    for name in std::mem::take(&mut r.releases) {
+        r.release.clone_from(&name);
+        let key = (other_episode(r, fit), unfit_copy(r, fit), -fit_score(r, fit));
+        if best.as_ref().is_none_or(|(k, _)| key < *k) {
+            best = Some((key, name.clone()));
+        }
+        r.releases.push(name);
+    }
+    if let Some((_, name)) = best {
+        if r.name.is_empty() {
+            r.name.clone_from(&name);
+        }
+        r.release = name;
+    }
 }
 
 fn full_dialogue(r: &SubResult) -> bool {
@@ -393,12 +525,13 @@ pub fn translation_source(r: &SubResult, fit: &Fit) -> bool {
 }
 
 pub fn eligible(r: &SubResult, fit: &Fit) -> bool {
-    r.score >= -15 && base_eligible(r, fit)
+    r.score >= -15 && base_eligible(r, fit) && !unfit_copy(r, fit)
 }
 
 /// Pure fallback over `results`: when no TR candidate meets the `-15` score floor,
 /// returns the single best-scoring TR candidate that still passes `full_dialogue`,
-/// `!other_episode`, and series episode checks. Callers MUST NOT auto-apply a
+/// `!other_episode`, and series episode checks; a leak or a split half only when
+/// there is nothing else. Callers MUST NOT auto-apply a
 /// relaxed pick unsynced — it is only kept if `sub_sync` returns a verified plan.
 pub fn pick_relaxed_tr<'a>(results: &'a [SubResult], fit: &Fit) -> Option<&'a SubResult> {
     if results.iter().any(|r| eligible(r, fit)) {
@@ -407,13 +540,14 @@ pub fn pick_relaxed_tr<'a>(results: &'a [SubResult], fit: &Fit) -> Option<&'a Su
     results
         .iter()
         .filter(|r| base_eligible(r, fit))
-        .max_by_key(|r| r.score)
+        .max_by_key(|r| (!unfit_copy(r, fit), r.score))
 }
 
 /// Single auto-select decision for Turkish subtitles (coordinator + preload).
 /// `results` is already ranked. A candidate is rejected only on a definite
 /// episode contradiction (`other_episode`); missing season/episode info is
 /// not a contradiction and stays eligible.
+#[cfg(test)]
 pub fn pick_auto_tr<'a>(results: &'a [SubResult], fit: &Fit) -> Option<&'a SubResult> {
     results
         .iter()
@@ -453,28 +587,154 @@ fn source_class(tags: &[String]) -> Option<&'static str> {
     }
 }
 
-fn release_tags(s: &str) -> Vec<String> {
-    const KNOWN: &[&str] = &[
-        "web", "webdl", "webrip", "bluray", "bdrip", "brrip", "hdtv", "dvdrip",
-        "amzn", "nf", "dsnp", "hmax", "atvp", "hulu", "720p", "1080p", "2160p",
-        "remux", "x264", "x265", "h264", "h265", "hevc", "proper", "repack",
-    ];
-    let words: Vec<String> = s
-        .to_lowercase()
+const KNOWN_TAGS: &[&str] = &[
+    "web", "webdl", "webrip", "bluray", "bdrip", "brrip", "hdtv", "dvdrip",
+    "amzn", "nf", "dsnp", "hmax", "atvp", "hulu", "720p", "1080p", "2160p",
+    "remux", "x264", "x265", "h264", "h265", "hevc", "proper", "repack",
+];
+
+/// Technical and language words that stand after a hyphen (`WEB-DL`,
+/// `DTS-HD`, `HEVC-10bit`) and name no release group.
+const NOT_A_GROUP: &[&str] = &[
+    "dl", "rip", "x264", "x265", "hevc", "h264", "h265", "264", "265", "avc", "av1", "xvid", "divx",
+    "hdr", "hdr10", "dv", "dovi", "sdr", "uhd", "hd", "ddp", "ddp5", "dd", "dd5", "aac", "aac2", "ac3", "eac3", "dts",
+    "ma", "es", "hra", "truehd", "atmos", "flac", "opus", "8bit", "10bit", "12bit",
+    "web", "webdl", "webrip", "bluray", "ray", "bdrip", "brrip", "hdtv", "dvd", "dvdrip", "remux",
+    "proper", "repack", "multi", "dual", "sub", "subs", "dub", "dubbed", "forced", "sdh", "hi", "cc",
+    "tr", "tur", "turkish", "en", "eng", "english", "srt", "ass", "ssa", "vtt", "mkv", "mp4", "avi",
+];
+
+/// Lowercase words of a release name, hyphenated source tags joined.
+fn release_words(s: &str) -> Vec<String> {
+    s.to_lowercase()
         .replace("web-dl", "webdl")
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .replace("web-rip", "webrip")
+        .replace("blu-ray", "bluray")
+        .replace("h.264", "h264")
+        .replace("h.265", "h265")
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_owned)
-        .collect();
-    let mut tags: Vec<String> = words.iter().filter(|w| KNOWN.contains(&w.as_str())).cloned().collect();
-    if let Some(g) = s
-        .rsplit_once('-')
-        .map(|(_, g)| g.split('.').next().unwrap_or("").to_lowercase())
-        .filter(|g| g.len() >= 2 && g.chars().all(|c| c.is_ascii_alphanumeric()))
-    {
-        tags.push(format!("grp:{g}"));
+        .collect()
+}
+
+fn is_year(w: &str) -> bool {
+    w.len() == 4 && (w.starts_with("19") || w.starts_with("20")) && w.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `s01`, `e05`, `s01e05`, `1x05`.
+fn is_episode_word(w: &str) -> bool {
+    w.contains(['s', 'e', 'x']) && w.starts_with(|c: char| matches!(c, 's' | 'e') || c.is_ascii_digit())
+        && w.ends_with(|c: char| c.is_ascii_digit())
+        && w.chars().all(|c| c.is_ascii_digit() || matches!(c, 's' | 'e' | 'x'))
+}
+
+/// A word only the technical part of a release name has.
+fn is_release_word(w: &str) -> bool {
+    is_year(w) || is_episode_word(w) || KNOWN_TAGS.contains(&w)
+}
+
+/// The release group: the word right after the last hyphen. Not a technical
+/// word (`WEB-DL.x264`), a number or an episode, and not the second half of a
+/// title (`Spider-Man.2002.1080p`): the technical part stands before it.
+fn release_group(s: &str) -> Option<String> {
+    let base = s.rsplit(['/', '\\']).next().unwrap_or(s);
+    let (head, tail) = base.rsplit_once('-')?;
+    if tail.starts_with(char::is_whitespace) || !release_words(head).iter().any(|w| is_release_word(w)) {
+        return None;
     }
+    let mut words = release_words(tail).into_iter();
+    let group = words.next().filter(|g| {
+        g.len() >= 2
+            && g.is_ascii()
+            && !g.bytes().all(|b| b.is_ascii_digit())
+            && !is_episode_word(g)
+            && !KNOWN_TAGS.contains(&g.as_str())
+            && !NOT_A_GROUP.contains(&g.as_str())
+    })?;
+    // `-GRP.repack.tr.srt` is fine, `-Man.2002.1080p` is a title.
+    words.all(|w| matches!(w.as_str(), "proper" | "repack") || !is_release_word(&w)).then_some(group)
+}
+
+fn release_tags(s: &str) -> Vec<String> {
+    let mut tags: Vec<String> = release_words(s).into_iter().filter(|w| KNOWN_TAGS.contains(&w.as_str())).collect();
+    tags.extend(release_group(s).map(|g| format!("grp:{g}")));
     tags
+}
+
+/// A copy made from a cinema or a leak, by its kind. `sure` words are enough
+/// on their own; the short ones are also titles and file extensions.
+fn leak_kind(w: &str, sure: bool) -> Option<&'static str> {
+    Some(match w {
+        "hdcam" | "camrip" | "hqcam" | "hdcamrip" => "cam",
+        "telesync" | "hdts" | "hqts" | "hdtsrip" | "tsrip" => "ts",
+        "telecine" | "hdtc" | "hdtcrip" => "tc",
+        "screener" | "dvdscr" | "bdscr" | "webscr" | "dvdscreener" => "scr",
+        "workprint" => "workprint",
+        "cam" if !sure => "cam",
+        "ts" if !sure => "ts",
+        "tc" if !sure => "tc",
+        "scr" if !sure => "scr",
+        "r5" if !sure => "r5",
+        _ => return None,
+    })
+}
+
+/// A short word counts only outside the title: not first, and with no year or
+/// episode after it (`Cam.2018.1080p`, `Spy.Cam.S01E02`). `ts` next to a clean
+/// source is the container (`WEB-DL.ts`).
+fn leak_of(name: &str) -> Option<&'static str> {
+    let words = release_words(name);
+    words.iter().enumerate().find_map(|(i, w)| {
+        leak_kind(w, true).or_else(|| {
+            let title = i == 0 || words[i + 1..].iter().any(|w| is_year(w) || is_episode_word(w));
+            leak_kind(w, false).filter(|k| !title && (*k != "ts" || source_class(&words).is_none()))
+        })
+    })
+}
+
+/// The number in `CD1`, `Disc 2`, `PART1` at word `i`.
+fn split_number(words: &[String], i: usize, prefixes: &[&str]) -> Option<(u32, bool)> {
+    let one = |d: &str| (d.len() == 1).then(|| d.parse::<u32>().ok()).flatten().filter(|n| *n > 0);
+    prefixes.iter().find_map(|p| {
+        let rest = words[i].strip_prefix(*p)?;
+        if rest.is_empty() { words.get(i + 1).and_then(|n| one(n)).map(|n| (n, false)) } else { one(rest).map(|n| (n, true)) }
+    })
+}
+
+/// This file covers only one half of a split video. `Part 1` is part of many
+/// film titles: it counts apart only behind the technical part, and never for
+/// a series, where it is in the episode titles.
+fn split_of(name: &str, series: bool) -> Option<u32> {
+    let words = release_words(name);
+    (0..words.len()).find_map(|i| {
+        if let Some((n, _)) = split_number(&words, i, &["cd", "disc", "disk"]) {
+            return Some(n);
+        }
+        let (n, joined) = split_number(&words, i, &["part", "pt"]).filter(|_| !series)?;
+        let behind = words[..i].iter().any(|w| is_release_word(w));
+        let title = words[i + 1..].iter().any(|w| is_year(w));
+        (!title && (behind || joined)).then_some(n)
+    })
+}
+
+/// Timed to another kind of copy than the video: a cinema recording, a leak or
+/// one half of a split file. Never taken on its own while a clean file exists.
+/// A video of the same kind is no reason against it.
+fn unfit_copy(r: &SubResult, fit: &Fit) -> bool {
+    // The `.ts` of a recording or a stream is a container, not a telesync.
+    let video = fit.release.trim();
+    let video = video.strip_suffix(".ts").unwrap_or(video);
+    let mine = leak_of(video);
+    let format = r.format.to_lowercase();
+    if [leak_of(&r.release), leak_of(&r.name), leak_kind(&format, false)].into_iter().flatten().any(|k| mine != Some(k)) {
+        return true;
+    }
+    let series = fit.series || fit.episode > 0;
+    [&r.release, &r.name].into_iter().filter_map(|n| split_of(n, series)).any(|n| {
+        let words = release_words(video);
+        !(0..words.len()).any(|i| split_number(&words, i, &["cd", "disc", "disk", "part", "pt"]).is_some_and(|(m, _)| m == n))
+    })
 }
 
 fn secs_of(ts: &str) -> f64 {
@@ -502,7 +762,8 @@ pub fn fit_score(r: &SubResult, fit: &Fit) -> i32 {
     let text_low = format!("{} {}", r.release, r.name).to_lowercase();
     if !fit.release.is_empty() {
         let mine = release_tags(&fit.release);
-        let mut theirs = release_tags(&text_low);
+        let mut theirs = release_tags(&r.release);
+        theirs.extend(release_tags(&r.name));
         if !r.group.is_empty() {
             theirs.push(format!("grp:{}", r.group));
         }
@@ -542,6 +803,9 @@ pub fn fit_score(r: &SubResult, fit: &Fit) -> i32 {
         if dl > 0 {
             s += ((dl as f64).log10() * 4.0) as i32;
         }
+    }
+    if unfit_copy(r, fit) {
+        s -= 200;
     }
     s
 }
@@ -811,6 +1075,11 @@ pub fn extract_payload(bytes: &[u8], season: u32, episode: u32, lang: &str) -> R
         return Ok((out, "srt".into()));
     }
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).trim_start_matches('\u{feff}').trim_start().to_string();
+    // RAR cannot be opened here; an error page or a JSON answer is no subtitle.
+    let low = head.to_ascii_lowercase();
+    if bytes.starts_with(b"Rar!") || low.starts_with("<!doctype") || low.starts_with("<html") || low.starts_with("{\"") {
+        return Err(ARCHIVE_ERROR.into());
+    }
     let ext = if head.starts_with("WEBVTT") {
         "vtt"
     } else if head.contains("[Script Info]") || head.contains("[V4+ Styles]") {
@@ -826,7 +1095,7 @@ pub fn extract_payload(bytes: &[u8], season: u32, episode: u32, lang: &str) -> R
 pub async fn download_result(item: &SubResult, dir: &Path, fit: &Fit) -> Result<PathBuf, String> {
     let url = item.download_link.clone();
 
-    if !allowed_download(&url) {
+    if !allowed_download(&item.provider, &url) {
         return Err("Altyazı bağlantısı güvenilir bir sağlayıcıya ait değil".into());
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("mkdir failed: {e}"))?;
@@ -835,20 +1104,24 @@ pub async fn download_result(item: &SubResult, dir: &Path, fit: &Fit) -> Result<
         return Ok(hit);
     }
     // Redirects are followed by hand: every hop must pass `allowed_download`
-    // (HTTPS + OpenSubtitles host).
+    // (HTTPS + a host of this provider). The user's key goes only to those.
     let mut hop = reqwest::Url::parse(&url).map_err(|_| "Geçersiz altyazı bağlantısı".to_string())?;
     let mut resp = None;
     for _ in 0..=MAX_REDIRECTS {
-        let req = crate::util::http::no_redirect()
+        let mut req = crate::util::http::no_redirect()
             .get(hop.clone())
             .timeout(TIMEOUT)
             .header(reqwest::header::USER_AGENT, USER_AGENT);
+        if let Some((name, value)) = sub_providers::auth_header(&item.provider, &hop) {
+            req = req.header(name, value);
+        }
         let r = req.send().await.map_err(|e| format!("İndirme hatası: {}", e.without_url()))?;
+        sub_providers::note_status(&item.provider, r.status());
         if !r.status().is_redirection() {
             resp = Some(r.error_for_status().map_err(|e| format!("İndirme hatası: {}", e.without_url()))?);
             break;
         }
-        hop = redirect_target(&hop, r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()))?;
+        hop = redirect_target(&item.provider, &hop, r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()))?;
     }
     let mut resp = resp.ok_or("Altyazı çok fazla yönlendirme yaptı")?;
     if resp.content_length().is_some_and(|n| n as usize > MAX_ARCHIVE_BYTES) {
@@ -909,26 +1182,146 @@ fn cached_download(dir: &Path, stem: &str, hash: u64) -> Option<PathBuf> {
     })
 }
 
+/// What a downloaded file says and when, whatever its name and format: equal
+/// for the same subtitle uploaded twice. `None`: not readable.
+pub fn content_fingerprint(path: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let doc = SubDoc::parse_str(&text, path.extension().and_then(|e| e.to_str())).ok()?;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut add = |bytes: &[u8]| {
+        for b in bytes {
+            hash = (hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let mut any = false;
+    for c in &doc.cues {
+        let words = c.anchor.plain.to_lowercase();
+        let mut words = words.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).peekable();
+        if words.peek().is_none() {
+            continue;
+        }
+        any = true;
+        // Tenths: ASS keeps only hundredths.
+        add(&(c.start_ms / 100).to_le_bytes());
+        add(&(c.end_ms / 100).to_le_bytes());
+        for w in words {
+            add(w.as_bytes());
+            add(b" ");
+        }
+    }
+    any.then_some(hash)
+}
+
+/// Files already tried in one run, by what is in them.
+#[derive(Default)]
+pub struct SeenContent(std::collections::HashSet<u64>);
+
+impl SeenContent {
+    /// False for a copy of an earlier file. An unreadable file is not a copy.
+    pub fn is_new(&mut self, path: &Path) -> bool {
+        content_fingerprint(path).is_none_or(|f| self.0.insert(f))
+    }
+}
+
 /// OpenSubtitles file hash: 64-bit sum of file size + 8-byte LE longs across
-/// the first and last 64 KiB.
+/// the first and last 64 KiB. `None` unless both are exactly that long.
+pub fn compute_hash_from_chunks(file_size: u64, head: &[u8], tail: &[u8]) -> Option<String> {
+    let whole = |b: &[u8]| b.len() as u64 == HASH_CHUNK;
+    if file_size < HASH_CHUNK || !whole(head) || !whole(tail) {
+        return None;
+    }
+    let hash = [head, tail]
+        .into_iter()
+        .flat_map(|b| b.as_chunks::<8>().0)
+        .fold(file_size, |h, c| h.wrapping_add(u64::from_le_bytes(*c)));
+    Some(format!("{hash:016x}"))
+}
+
+/// `compute_hash_from_chunks` of a local file, and its size.
 pub fn compute_hash(path: &str) -> Result<(String, u64), String> {
     let mut file = File::open(path).map_err(|e| format!("Cannot open: {e}"))?;
     let size = file.metadata().map_err(|e| format!("Cannot read size: {e}"))?.len();
     if size < HASH_CHUNK {
         return Err("File too small".into());
     }
-    let mut hash: u64 = size;
-    let mut buf = [0u8; HASH_CHUNK as usize];
-    file.read_exact(&mut buf).map_err(|e| format!("Read error: {e}"))?;
-    for chunk in buf.as_chunks::<8>().0 {
-        hash = hash.wrapping_add(u64::from_le_bytes(*chunk));
-    }
+    let mut head = vec![0u8; HASH_CHUNK as usize];
+    let mut tail = head.clone();
+    file.read_exact(&mut head).map_err(|e| format!("Read error: {e}"))?;
     file.seek(SeekFrom::End(-(HASH_CHUNK as i64))).map_err(|e| format!("Seek error: {e}"))?;
-    file.read_exact(&mut buf).map_err(|e| format!("Read error: {e}"))?;
-    for chunk in buf.as_chunks::<8>().0 {
-        hash = hash.wrapping_add(u64::from_le_bytes(*chunk));
+    file.read_exact(&mut tail).map_err(|e| format!("Read error: {e}"))?;
+    let hash = compute_hash_from_chunks(size, &head, &tail).ok_or("File too small")?;
+    Ok((hash, size))
+}
+
+/// Whether `remote_hash` may read this address: one file over HTTP, not a
+/// playlist.
+fn hashable_url(url: &str) -> Option<reqwest::Url> {
+    let u = reqwest::Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+    let path = u.path().to_ascii_lowercase();
+    let list = [".m3u8", ".m3u", ".mpd"].iter().any(|e| path.ends_with(e) || u.query().is_some_and(|q| q.to_ascii_lowercase().contains(e)));
+    (!list).then_some(u)
+}
+
+/// `bytes 0-65535/123456` as first, last and size.
+fn content_range(v: &str) -> Option<(u64, u64, u64)> {
+    let (span, size) = v.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    Some((first.trim().parse().ok()?, last.trim().parse().ok()?, size.trim().parse().ok()?))
+}
+
+/// One 64 KiB window from byte `first`: the bytes, the file size and the address that
+/// answered. Anything but the exact range is refused before it is read.
+async fn range_window(mut url: reqwest::Url, headers: &[(String, String)], first: u64) -> Option<(Vec<u8>, u64, reqwest::Url)> {
+    let origin = url.origin();
+    let last = first + HASH_CHUNK - 1;
+    for _ in 0..=MAX_REDIRECTS {
+        let mut req = crate::util::http::no_redirect()
+            .get(url.clone())
+            .timeout(Duration::from_secs(4))
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .header(reqwest::header::RANGE, format!("bytes={first}-{last}"));
+        // The headers of the source are for its own server.
+        if url.origin() == origin {
+            for (k, v) in headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("range")) {
+                req = req.header(k, v);
+            }
+        }
+        let mut r = req.send().await.ok()?;
+        if r.status().is_redirection() {
+            let next = url.join(r.headers().get(reqwest::header::LOCATION)?.to_str().ok()?).ok()?;
+            if url.scheme() == "https" && next.scheme() != "https" {
+                return None;
+            }
+            url = hashable_url(next.as_str())?;
+            continue;
+        }
+        let (a, b, size) = content_range(r.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?)?;
+        if r.status() != reqwest::StatusCode::PARTIAL_CONTENT || (a, b) != (first, last) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(HASH_CHUNK as usize);
+        while let Some(chunk) = r.chunk().await.ok()? {
+            if (out.len() + chunk.len()) as u64 > HASH_CHUNK {
+                return None;
+            }
+            out.extend_from_slice(&chunk);
+        }
+        return Some((out, size, url));
     }
-    Ok((format!("{hash:016x}"), size))
+    None
+}
+
+/// The same hash for the one file behind an HTTP address that answers ranges:
+/// two reads of 64 KiB. `None` for a playlist, a server without ranges or any
+/// error. Only for the source that plays, never while sources are listed.
+pub async fn remote_hash(url: &str, headers: &[(String, String)]) -> Option<(String, u64)> {
+    let first = hashable_url(url)?;
+    let origin = first.origin();
+    let (head, size, at) = range_window(first, headers, 0).await?;
+    let start = size.checked_sub(HASH_CHUNK)?;
+    let headers = if at.origin() == origin { headers } else { &[] };
+    let (tail, again, _) = range_window(at, headers, start).await?;
+    (again == size).then(|| compute_hash_from_chunks(size, &head, &tail)).flatten().map(|h| (h, size))
 }
 
 #[cfg(test)]
@@ -1195,28 +1588,187 @@ mod tests {
 
     #[test]
     fn downloads_only_from_provider_hosts_over_https() {
-        assert!(super::allowed_download("https://dl.opensubtitles.org/x.zip"));
-        assert!(super::allowed_download("https://opensubtitles-v3.strem.io/sub.srt"));
-        assert!(super::allowed_download("https://api.opensubtitles.com/x.srt"));
-        assert!(!super::allowed_download("https://api.subsource.net/api/download/1"));
-        assert!(!super::allowed_download("https://dl.subdl.com/subtitle/1.zip"));
-        assert!(!super::allowed_download("https://api.gestdown.info/x"));
-        assert!(!super::allowed_download("http://dl.opensubtitles.org/x.zip"));
-        assert!(!super::allowed_download("https://opensubtitles.org.evil.example/x"));
+        assert!(super::allowed_download("OpenSubtitles", "https://dl.opensubtitles.org/x.zip"));
+        assert!(super::allowed_download("OpenSubtitles", "https://opensubtitles-v3.strem.io/sub.srt"));
+        assert!(super::allowed_download("OpenSubtitles", "https://api.opensubtitles.com/x.srt"));
+        assert!(!super::allowed_download("OpenSubtitles", "https://api.subsource.net/api/download/1"));
+        assert!(!super::allowed_download("OpenSubtitles", "https://dl.subdl.com/subtitle/1.zip"));
+        assert!(!super::allowed_download("OpenSubtitles", "https://api.gestdown.info/x"));
+        assert!(!super::allowed_download("OpenSubtitles", "http://dl.opensubtitles.org/x.zip"));
+        assert!(!super::allowed_download("OpenSubtitles", "https://opensubtitles.org.evil.example/x"));
+        assert!(!super::allowed_download("OpenSubtitles", "https://user:pw@dl.opensubtitles.org/x"));
+        assert!(!super::allowed_download("OpenSubtitles", "https://dl.opensubtitles.org:8443/x"));
+        // Each provider only from its own hosts.
+        assert!(super::allowed_download("SubSource", "https://api.subsource.net/api/v1/subtitles/1/download"));
+        assert!(super::allowed_download("SubDL", "https://dl.subdl.com/subtitle/1.zip"));
+        assert!(!super::allowed_download("SubDL", "https://api.subsource.net/api/v1/subtitles/1/download"));
+        assert!(!super::allowed_download("SubSource", "https://dl.opensubtitles.org/x.zip"));
     }
 
     #[test]
     fn redirects_must_stay_https_on_provider_hosts() {
         let base = reqwest::Url::parse("https://opensubtitles-v3.strem.io/subtitles/1").unwrap();
-        assert!(super::redirect_target(&base, Some("https://dl.opensubtitles.org/f.zip")).is_ok());
-        assert!(super::redirect_target(&base, Some("/subtitles/2")).is_ok());
-        assert!(super::redirect_target(&base, Some("http://dl.opensubtitles.org/f.zip")).is_err());
-        assert!(super::redirect_target(&base, Some("https://127.0.0.1/x")).is_err());
-        assert!(super::redirect_target(&base, Some("https://evil.example/opensubtitles.org")).is_err());
-        assert!(super::redirect_target(&base, None).is_err());
-        assert!(!super::allowed_download("https://evilopensubtitles.org/x"));
-        assert!(!super::allowed_download("https://127.0.0.1/x"));
-        assert!(!super::allowed_download("file:///c:/x"));
+        assert!(super::redirect_target("OpenSubtitles", &base, Some("https://dl.opensubtitles.org/f.zip")).is_ok());
+        assert!(super::redirect_target("OpenSubtitles", &base, Some("/subtitles/2")).is_ok());
+        assert!(super::redirect_target("OpenSubtitles", &base, Some("http://dl.opensubtitles.org/f.zip")).is_err());
+        assert!(super::redirect_target("OpenSubtitles", &base, Some("https://127.0.0.1/x")).is_err());
+        assert!(super::redirect_target("OpenSubtitles", &base, Some("https://evil.example/opensubtitles.org")).is_err());
+        assert!(super::redirect_target("OpenSubtitles", &base, None).is_err());
+        assert!(!super::allowed_download("OpenSubtitles", "https://evilopensubtitles.org/x"));
+        assert!(!super::allowed_download("OpenSubtitles", "https://127.0.0.1/x"));
+        assert!(!super::allowed_download("OpenSubtitles", "file:///c:/x"));
+    }
+
+    #[test]
+    fn technical_words_are_no_release_group() {
+        for name in [
+            "Show.S01E05.1080p.WEB-DL", "Show.S01E05.1080p.WEB-DL.x264", "Movie.2020.BluRay-x265", "Movie.2020.HEVC-10bit.mkv",
+            "Movie.2020.DTS-HD.MA.5.1", "Movie.2020.WEB-Rip", "Movie.2020.BluRay-REMUX", "Movie.2020.1080p-HDR10", "Show.S01E05-E06",
+            "Spider-Man.2002.1080p.BluRay", "Spider-Man", "Show - 07 - Title", "Movie.2020-1080p",
+        ] {
+            assert_eq!(release_group(name), None, "{name}");
+        }
+        for name in ["Show.S01E05.1080p.WEB-DL-GRP", "Show.S01E05.WEB-DL.H.264-GRP.mkv", "Show.S01E05.720p.HDTV.x264-GRP[rarbg].tr.srt"] {
+            assert_eq!(release_group(name).as_deref(), Some("grp"), "{name}");
+        }
+        // Two WEB-DL names without a group share the source, not a group.
+        let fit = Fit { release: "Movie.2020.1080p.WEB-DL".into(), ..Default::default() };
+        let mut r = cand("x", "", "", "imdb", "");
+        r.release = "Movie.2020.WEB-DL".into();
+        assert_eq!(fit_score(&r, &fit), 15 + 25 + 5);
+    }
+
+    #[test]
+    fn cinema_copies_and_split_halves_lose_to_any_clean_file() {
+        let movie = Fit { release: "Movie.2024.1080p.WEB-DL.x264-GRP".into(), year: 2024, ..Default::default() };
+        let named = |release: &str| {
+            let mut r = cand(release, "", "", "moviehash", "100000");
+            r.release = release.into();
+            r
+        };
+        for bad in [
+            "Movie.2024.CAM.x264-GRP", "Movie.2024.HDCAM", "Movie.2024.1080p.TS.x264", "Movie.2024.TELESYNC", "Movie.2024.HDTS", "Movie.2024.TC",
+            "Movie.2024.TELECINE", "Movie.2024.DVDSCR", "Movie.2024.SCREENER", "Movie.2024.SCR", "Movie.2024.WORKPRINT", "Movie.2024.R5",
+            "Movie.2024.DVDRip.CD1", "Movie.2024.DVDRip.CD2", "Movie 2024 Disc 1", "Movie.2024.PART1", "Movie.2024.1080p.Part.2",
+        ] {
+            assert!(unfit_copy(&named(bad), &movie), "{bad}");
+            let v = ranked(vec![named(bad), cand("clean", "", "", "", "")], &movie);
+            let p = pick_auto_tr_with_alternates(&v, &movie).unwrap();
+            assert_eq!((p.best.name.as_str(), p.relaxed, p.alternates.len()), ("clean", false, 0), "{bad}");
+            // On its own it is only the relaxed pick, kept if the timing proves it.
+            let v = ranked(vec![named(bad)], &movie);
+            assert!(pick_auto_tr(&v, &movie).is_none() && pick_auto_tr_with_alternates(&v, &movie).unwrap().relaxed, "{bad}");
+        }
+        for good in ["Cam.2018.1080p.WEBRip", "Spy.Cam.2019.BluRay", "Dune.Part.2.2024.BluRay", "Dune.Part2.2024", "Movie.2024.1080p.WEB-DL.ts", "Movie.2024.Scream"] {
+            assert!(!unfit_copy(&named(good), &movie), "{good}");
+        }
+        // The video is such a copy itself.
+        let cam = Fit { release: "Movie.2024.HDCAM.x264.mkv".into(), ..Default::default() };
+        assert!(!unfit_copy(&named("Movie.2024.CAM"), &cam));
+        let half = Fit { release: "Movie.2004.DVDRip.CD1.avi".into(), ..Default::default() };
+        assert!(!unfit_copy(&named("Movie.2004.DVDRip.CD1"), &half));
+        assert!(unfit_copy(&named("Movie.2004.DVDRip.CD2"), &half));
+        // A recorded `.ts` file is no telesync, a part in an episode title no split.
+        let ts = Fit { release: "Movie.2024.ts".into(), ..Default::default() };
+        assert!(unfit_copy(&named("Movie.2024.HDTS"), &ts));
+        let series = fit_s1e5();
+        assert!(!unfit_copy(&named("Show.S01E05.Part.2.720p.WEB"), &series));
+    }
+
+    #[test]
+    fn the_closest_of_many_releases_speaks_for_a_file() {
+        let fit = fit_s1e5();
+        let mut r = cand("x", "1", "5", "imdb", "");
+        r.releases = vec!["Show.S01E05.HDCAM".into(), "Show.S01E05.1080p.WEB-DL-GRP".into(), "Show.S01E06.1080p.WEB-DL-GRP".into()];
+        let v = ranked(vec![r], &fit);
+        assert_eq!(v[0].release, "Show.S01E05.1080p.WEB-DL-GRP");
+        assert_eq!(v[0].releases.len(), 3);
+        assert!(eligible(&v[0], &fit));
+    }
+
+    #[test]
+    fn repeated_search_is_answered_from_memory_for_ten_minutes() {
+        let mut c = SearchCache(Vec::new());
+        let t = Instant::now();
+        c.put("a".into(), t, vec![cand("x", "", "", "imdb", "")]);
+        c.put("none".into(), t, Vec::new());
+        assert_eq!(c.get("a", t + Duration::from_secs(599)).unwrap()[0].name, "x");
+        assert!(c.get("none", t).unwrap().is_empty() && c.get("b", t).is_none());
+        assert!(c.get("a", t + SEARCH_TTL).is_none());
+        for i in 0..=SEARCH_CACHE_MAX {
+            c.put(i.to_string(), t, Vec::new());
+        }
+        assert_eq!(c.0.len(), SEARCH_CACHE_MAX);
+        assert!(c.get("0", t).is_none() && c.get("64", t).is_some());
+
+        // Other episode, language, hash or provider: another search. The
+        // playing release only changes the ranking.
+        let fit = Fit { imdb_id: "tt0944947".into(), ..fit_s1e5() };
+        let h = ("8e245d9679d31e12".to_string(), 1u64);
+        let key = search_key(None, "Show", "tur", &fit, "");
+        assert_eq!(key, search_key(None, "Başka ad", "tur", &Fit { release: "x".into(), fps: 25., ..fit.clone() }, ""));
+        for other in [
+            search_key(None, "Show", "tur", &Fit { episode: 6, ..fit.clone() }, ""),
+            search_key(None, "Show", "", &fit, ""),
+            search_key(Some(&h), "Show", "tur", &fit, ""),
+            search_key(None, "Show", "tur", &fit, "1"),
+        ] {
+            assert_ne!(key, other);
+        }
+    }
+
+    #[test]
+    fn same_subtitle_under_another_name_is_tried_once() {
+        let dir = std::env::temp_dir().join(format!("turkostream-sub-seen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, text: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let a = file("a.srt", "1\n00:00:01,000 --> 00:00:02,500\nMerhaba dünya!\n\n2\n00:00:03,000 --> 00:00:04,000\nNasılsın?\n");
+        let b = file("b.vtt", "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\n<i>Merhaba</i> dünya\n\n00:00:03.000 --> 00:00:04.000\nNasılsın\n");
+        let moved = file("c.srt", "1\n00:00:09,000 --> 00:00:10,500\nMerhaba dünya!\n\n2\n00:00:11,000 --> 00:00:12,000\nNasılsın?\n");
+        let mut seen = SeenContent::default();
+        assert!(seen.is_new(&a));
+        assert!(!seen.is_new(&b));
+        // The same words on another clock can fit where the first did not.
+        assert!(seen.is_new(&moved));
+        assert!(seen.is_new(&dir.join("missing.srt")) && seen.is_new(&dir.join("missing.srt")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hash_from_two_chunks_equals_the_local_file_hash() {
+        let bytes: Vec<u8> = (0..300_001u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let path = temp_file("chunks", &bytes);
+        let (hash, size) = compute_hash(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let n = HASH_CHUNK as usize;
+        let (head, tail) = (&bytes[..n], &bytes[bytes.len() - n..]);
+        assert_eq!(compute_hash_from_chunks(size, head, tail), Some(hash));
+        assert_eq!(compute_hash_from_chunks(size, &head[1..], tail), None);
+        assert_eq!(compute_hash_from_chunks(size, head, &[]), None);
+        assert_eq!(compute_hash_from_chunks(100, head, tail), None);
+    }
+
+    #[test]
+    fn remote_hash_reads_only_single_files() {
+        assert!(hashable_url("https://h.example/v/movie.mkv?sig=1").is_some());
+        for no in ["https://h.example/v/master.m3u8", "https://h.example/p?u=x.m3u8", "https://h.example/a.mpd", "file:///c:/x.mkv", r"C:\x.mkv"] {
+            assert!(hashable_url(no).is_none(), "{no}");
+        }
+        assert_eq!(content_range("bytes 0-65535/123456"), Some((0, 65535, 123_456)));
+        assert_eq!(content_range("bytes 0-65535/*"), None);
+        assert_eq!(content_range("bytes */123"), None);
+    }
+
+    #[test]
+    fn rar_and_error_pages_are_not_subtitles() {
+        for bad in [b"Rar!\x1a\x07\x01\x00xx".as_slice(), b"<!DOCTYPE html><html>", b"{\"success\":false}"] {
+            assert!(extract_payload(bad, 0, 0, "tur").is_err());
+        }
+        assert!(extract_payload(b"{1}{25}Merhaba", 0, 0, "tur").is_ok());
     }
 
     fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {

@@ -143,6 +143,18 @@ impl Owner {
                 return false;
             }
         }
+        // Reloading a growing translation selected on top must not turn it
+        // back into the main track or evict the user's original-language sid.
+        if reload && existing.is_some() && existing == user_secondary() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.post(move |ui, owner| {
+                dual::sync(&owner.m, &owner.app);
+                caption_layout(ui, &owner.m, &owner.app);
+                let _ = tx.send(existing == user_secondary()
+                    && owner.m.get::<i64>("secondary-sid").ok() == existing);
+            });
+            return rx.await.unwrap_or(false);
+        }
         let mut requested = None;
         for ms in [0, 30, 60, 120, 240, 400] {
             if ms > 0 {
@@ -256,8 +268,28 @@ struct SecondaryPin {
     prev_secondary_vis: String,
 }
 
+// Keep the user's selection recorded during a cache-only read. An explicit
+// second-track change calls yield_pins and wins over any pending restore.
+static BORROWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn secondary_borrowed() -> bool {
+    BORROWED.load(Ordering::SeqCst)
+}
+
+fn can_borrow(path: &str, id: i64, user: Option<i64>, selected: Option<i64>, cache_only: bool) -> bool {
+    path.contains("://") && cache_only && user.is_some() && user == selected && user != Some(id)
+}
+
+fn borrow_slot(m: &MpvPlayer, path: &str, id: i64) -> bool {
+    can_borrow(path, id, user_secondary(), m.get::<i64>("secondary-sid").ok(),
+        playback::seek_cap() == services::stream_caps::Seek::CacheOnly || http_window_failed(path))
+        && m.get_property_string("path").ok().as_deref() == Some(path)
+}
+
 fn restore_pin_record(pin: SecondaryPin) {
-    if user_secondary().is_some() {
+    let was_user = pin.prev_secondary_sid.parse::<i64>().ok();
+    if was_user.is_some() { BORROWED.store(false, Ordering::SeqCst); }
+    if user_secondary() != was_user {
         return;
     }
     if pin.mpv.get_property_string("path").ok().as_deref() == Some(pin.path.as_str())
@@ -273,6 +305,7 @@ fn restore_pin_record(pin: SecondaryPin) {
 /// The user took the second subtitle slot (`dual`): forget the pins without
 /// touching mpv, so their end cannot undo the user's choice.
 pub(super) fn yield_pins() {
+    BORROWED.store(false, Ordering::SeqCst);
     SECONDARY_PIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     REFERENCE_PIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     if let Some(w) = SECONDARY_WATCHER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
@@ -394,17 +427,19 @@ fn reference_pin_action(
 /// Keep embedded text track `id` demuxed as a hidden `secondary-sid` while a
 /// downloaded Turkish track becomes the primary `sid`: a deselected stream's
 /// packets leave mpv's cache, and the sync after it times the download
-/// against this track's cached cues. Never takes a secondary that is in use.
+/// against this track's cached cues. Cache-only reads can borrow a visible slot.
 /// Returns the playback position its cached packets start from.
 pub(super) fn pin_reference_sub(m: &Arc<MpvPlayer>, path: &str, id: i64, generation: u64) -> Option<f64> {
-    if user_secondary().is_some() {
-        return None;
-    }
     let secondary = m.get_property_string("secondary-sid").unwrap_or_default();
+    if user_secondary() == Some(id) && secondary.parse().ok() == Some(id) {
+        return Some(m.get::<f64>("time-pos").unwrap_or_default().max(0.));
+    }
+    let borrow = borrow_slot(m, path, id);
+    if user_secondary().is_some() && !borrow && !secondary_borrowed() { return None; }
     let translation_pinned = SECONDARY_PIN.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     let mut guard = REFERENCE_PIN.lock().unwrap_or_else(|e| e.into_inner());
     let ours = guard.as_ref().is_some_and(|p| p.pin.path == path && p.pin.source_id == id);
-    match reference_pin_action(m.get::<i64>("sid").ok(), &secondary, id, ours, translation_pinned) {
+    match reference_pin_action(m.get::<i64>("sid").ok(), if borrow { "no" } else { &secondary }, id, ours, translation_pinned) {
         ReferencePinAction::Skip => return None,
         ReferencePinAction::Keep => {
             let p = guard.as_mut()?;
@@ -422,8 +457,13 @@ pub(super) fn pin_reference_sub(m: &Arc<MpvPlayer>, path: &str, id: i64, generat
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "yes".into());
     let since = m.get::<f64>("time-pos").unwrap_or(0.0).max(0.0);
-    m.set::<&str>("secondary-sub-visibility", "no").ok()?;
+    if borrow { BORROWED.store(true, Ordering::SeqCst); }
+    if m.set::<&str>("secondary-sub-visibility", "no").is_err() {
+        if borrow { BORROWED.store(false, Ordering::SeqCst); }
+        return None;
+    }
     if m.set::<&str>("secondary-sid", &id.to_string()).is_err() {
+        if borrow { BORROWED.store(false, Ordering::SeqCst); }
         let _ = m.set::<&str>("secondary-sub-visibility", &prev_secondary_vis);
         return None;
     }
@@ -433,7 +473,7 @@ pub(super) fn pin_reference_sub(m: &Arc<MpvPlayer>, path: &str, id: i64, generat
             mpv: m.clone(),
             path: path.to_owned(),
             source_id: id,
-            prev_secondary_sid: "no".into(),
+            prev_secondary_sid: if borrow { secondary } else { "no".into() },
             prev_secondary_vis,
         },
         since,
@@ -459,7 +499,10 @@ pub(super) fn reference_pin_since(path: &str, id: i64) -> Option<f64> {
 pub(super) fn pin_secondary_sub(m: &Arc<MpvPlayer>, path: &str, source_id: i64) {
     // The slot is the user's while they see a second subtitle. If it is this
     // very track, `demuxed_now` already reads it from there.
-    if user_secondary().is_some() || m.get::<i64>("sid").ok() == Some(source_id) {
+    if user_secondary() == Some(source_id) || m.get::<i64>("sid").ok() == Some(source_id) {
+        return;
+    }
+    if user_secondary().is_some() && !secondary_borrowed() && !borrow_slot(m, path, source_id) {
         return;
     }
     // The translation owns the secondary from here; the previous value it
@@ -492,10 +535,15 @@ pub(super) fn pin_secondary_sub(m: &Arc<MpvPlayer>, path: &str, source_id: i64) 
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "yes".into());
-    if prev_secondary_sid.parse::<i64>().is_ok() || m.set::<&str>("secondary-sub-visibility", "no").is_err() {
+    let borrow = borrow_slot(m, path, source_id);
+    if !borrow && (user_secondary().is_some() || prev_secondary_sid.parse::<i64>().is_ok()) { return; }
+    if borrow { BORROWED.store(true, Ordering::SeqCst); }
+    if m.set::<&str>("secondary-sub-visibility", "no").is_err() {
+        if borrow { BORROWED.store(false, Ordering::SeqCst); }
         return;
     }
     if m.set::<&str>("secondary-sid", &source_id.to_string()).is_err() {
+        if borrow { BORROWED.store(false, Ordering::SeqCst); }
         let _ = m.set::<&str>("secondary-sub-visibility", &prev_secondary_vis);
         return;
     }
@@ -669,6 +717,8 @@ pub(super) struct Live {
     duration: f64,
     refs: TextReferences,
     cache: Option<PathBuf>,
+    content_cache: Option<PathBuf>,
+    source_lang: String,
     source_key: Option<String>,
     dir: Option<Arc<stream::TempDir>>,
     singles: Arc<AtomicU64>,
@@ -684,11 +734,13 @@ pub(super) struct Live {
     fresh_pin: bool,
     /// Embedded text track kept cached as a sync reference (`pin_reference_sub`).
     reference_track: Option<i64>,
+    /// The search for people's Turkish beside the translation (`flow::Race`).
+    human: Option<flow::HumanSearch>,
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
-        if !self.scheduled_next.load(Ordering::Relaxed)
+        if (!self.scheduled_next.load(Ordering::Relaxed) || secondary_borrowed())
             && self.embedded_source.is_some()
             && self.owner.generation.is_some_and(coord_current)
         {
@@ -760,6 +812,8 @@ impl Live {
             duration,
             refs: Default::default(),
             cache: None,
+            content_cache: None,
+            source_lang: String::new(),
             source_key: None,
             dir,
             singles: SINGLE_BUDGET.with_borrow(Clone::clone),
@@ -770,6 +824,7 @@ impl Live {
             finished: std::sync::atomic::AtomicBool::new(false),
             fresh_pin: false,
             reference_track: None,
+            human: None,
         }
     }
     pub async fn refresh_tracks(&mut self) -> Option<Vec<TrackInfo>> {
@@ -784,6 +839,15 @@ impl Live {
             }
         });
         rx.await.ok()
+    }
+
+    /// The text of a search for the playing file.
+    fn search_query(&self, fit: &Fit) -> String {
+        if self.hint.query.is_empty() && fit.share_filename && !self.owner.path.contains("://") {
+            os::shareable_name(&fit.release)
+        } else {
+            self.hint.query.clone()
+        }
     }
 
     pub fn position(&self) -> f64 {
@@ -896,7 +960,9 @@ impl Live {
         let Some((slice_start, slice_end)) = buffered_window_bounds(near, end, &cs) else {
             return BufferedTry::InsufficientCache;
         };
-        match self.buffered(t, slice_start, slice_end, fmt, tracks).await {
+        let result = self.buffered(t, slice_start, slice_end, fmt, tracks).await;
+        if result.is_none() && self.current() && secondary_borrowed() { restore_secondary_pin(); }
+        match result {
             Some(doc) => BufferedTry::Hit(doc, slice_end),
             None => BufferedTry::Unavailable,
         }
@@ -909,17 +975,24 @@ enum BufferedTry {
     Unavailable,
 }
 
+fn buffered_resume(near: f64, end: f64, delay: f64, duration: f64) -> f64 {
+    if duration > 0. && end >= duration { return f64::INFINITY; }
+    // A short cache must advance too. Do not re-dump the same slice every tick.
+    let margin = ((end - near) * 0.65).min(27.);
+    (end - margin).max(near + 1.) + delay
+}
+
 /// Compute a cache-dump slice `[slice_start, slice_end]` around `near` (capped
-/// at `min(near + 22 s, end)`): uses whatever is buffered once at least 6 s
+/// at `min(near + 60 s, end)`): uses whatever is buffered once at least 6 s
 /// ahead of `near` is available (or until EOF when `eof_cached`), clamping the
-/// window end to the cached range end instead of requiring a fixed 22 s ahead.
+/// window end to the cached range end instead of requiring a fixed 60 s ahead.
 pub(super) fn buffered_window_bounds(
     near: f64,
     end: f64,
     cs: &stream::CacheState,
 ) -> Option<(f64, f64)> {
     const MIN_AHEAD_S: f64 = 6.0;
-    const TARGET_AHEAD_S: f64 = 22.0;
+    const TARGET_AHEAD_S: f64 = 60.0;
     if !near.is_finite() || near < 0.0 || !end.is_finite() && !end.is_infinite() {
         return None;
     }
@@ -1136,7 +1209,7 @@ impl Io for Live {
             .await;
         if ok {
             if translated {
-                if let Some(src_id) = self.embedded_source {
+                if let Some(src_id) = self.embedded_source.filter(|_| user_secondary().is_none()) {
                     pin_secondary_sub(&self.owner.m, &self.owner.path, src_id);
                 }
             } else {
@@ -1205,6 +1278,8 @@ impl Io for Live {
         self.deferred = false;
         self.need_cache_ahead = false;
         self.cache = None;
+        self.content_cache = None;
+        self.source_lang = util::lang_code(&t.lang).or_else(|| util::lang_code(&t.title)).unwrap_or_default();
         self.source_key = Some(self.track_accum_key(t));
         self.embedded_source = (!t.external).then_some(t.id);
         let all_tracks = TracksService::get_all(&self.owner.m);
@@ -1297,7 +1372,7 @@ impl Io for Live {
         };
         if !version.is_empty() {
             let key = crate::bridge::sources::digest((
-                "window-v4",
+                "window-v5",
                 t.ff_index,
                 &t.lang,
                 &t.title,
@@ -1314,6 +1389,9 @@ impl Io for Live {
                 });
             }
             self.cache = Some(p);
+        }
+        if !*self.cancel.borrow() && self.current() {
+            runtime().spawn(services::translate::prefetch_token());
         }
         let cached_now = || demuxed_now(&m, t);
         let mut in_demuxer_cache = cached_now();
@@ -1371,7 +1449,7 @@ impl Io for Live {
                 BufferedTry::Hit(doc, slice_end) => {
                     // Short cache slices never count as a full 90-second window.
                     self.cache = None;
-                    until = (slice_end - 5.).max(near + 1.) + self.owner.delay;
+                    until = buffered_resume(near, slice_end, self.owner.delay, self.duration);
                     buffered = Some(doc);
                 }
                 BufferedTry::InsufficientCache => {
@@ -1487,7 +1565,7 @@ impl Io for Live {
                 match self.try_buffered(t, near, end, fmt, &all_tracks).await {
                     BufferedTry::Hit(doc, slice_end) => {
                         self.cache = None;
-                        until = (slice_end - 5.).max(near + 1.) + self.owner.delay;
+                        until = buffered_resume(near, slice_end, self.owner.delay, self.duration);
                         doc
                     }
                     BufferedTry::InsufficientCache => {
@@ -1522,6 +1600,13 @@ impl Io for Live {
                 self.calibrate(t, &mut doc).await;
             }
         }
+        if self.current() && secondary_borrowed() { restore_secondary_pin(); }
+        let file = partial::window_path(&subfiles::cache_dir().join("auto_tr_trans"), &doc, &self.source_lang);
+        if let Some(hit) = parsed(&file).filter(|hit| hit.cues.len() == doc.cues.len()
+            && hit.cues.iter().zip(&doc.cues).all(|(a,b)| (a.start_ms,a.end_ms) == (b.start_ms,b.end_ms))) {
+            return Some(flow::Window { doc: hit, cached: true, until });
+        }
+        self.content_cache = Some(file);
         Some(flow::Window {
             doc,
             cached: false,
@@ -1530,15 +1615,17 @@ impl Io for Live {
     }
     async fn translate(&mut self, doc: &mut SubDoc, group: &[usize], lang: &str) -> bool {
         let singles = &self.singles;
+        let lang = if self.source_lang.is_empty() { lang } else { &self.source_lang };
         services::translate::translate_doc_with(doc, group, lang, self.cancel.clone(), |v| {
-            services::translate::batch(v, singles)
+            services::translate::batch_from(v, singles, lang)
         })
         .await
         .is_ok()
     }
     fn publish(&mut self, doc: &SubDoc, complete: bool) -> Option<PathBuf> {
+        if !self.current() { return None; }
         if complete {
-            if let Some(p) = &self.cache {
+            for p in self.cache.iter().chain(&self.content_cache) {
                 let _ = doc.write_atomic(p);
             }
         }
@@ -1597,13 +1684,7 @@ impl Io for Live {
         if !self.current() {
             return Err("Arama iptal edildi.");
         }
-        let query =
-            if self.hint.query.is_empty() && fit.share_filename && !self.owner.path.contains("://")
-            {
-                os::shareable_name(&fit.release)
-            } else {
-                self.hint.query.clone()
-            };
+        let query = self.search_query(fit);
         os::search(hash, &query, "tur", fit)
             .await
             .map_err(|e| match e.as_str() {
@@ -1684,6 +1765,33 @@ impl Io for Live {
         let key = normalized(&path.to_string_lossy());
         judged.1.iter().find(|(k, _)| judged.0 == self.owner.path && *k == key).map(|(_, n)| *n)
     }
+    fn start_human(&mut self, fit: &Fit) -> bool {
+        let (m, path, hint) = (self.owner.m.clone(), self.owner.path.clone(), self.hint.clone());
+        self.human = Some(flow::HumanSearch::start(
+            async move { background_hash(m, path, hint).await },
+            self.search_query(fit),
+            subfiles::cache_dir().join("auto_tr"),
+            fit.clone(),
+        ));
+        true
+    }
+    async fn human_ready(&mut self, wait: Duration) -> flow::Human {
+        let Some(search) = self.human.as_mut() else { return flow::Human::Done };
+        match search.ready(wait).await {
+            flow::Human::Ready(path) => flow::Human::Ready(demo_shift(path, self.duration)),
+            other => other,
+        }
+    }
+    /// Dropping the check is the same as a cancelled run; only the whole-file
+    /// mark has no guard of its own.
+    async fn sync_human(&mut self, path: &std::path::Path, limit: Option<Duration>) -> Option<AutoSync> {
+        let Some(limit) = limit else { return Box::pin(Io::sync(self, path)).await };
+        if let Ok(result) = tokio::time::timeout(limit, Box::pin(Io::sync(self, path))).await {
+            return result;
+        }
+        self.owner.whole_file(false);
+        None
+    }
     fn aligned_source(&mut self, original: &str, aligned: PathBuf) {
         self.aligned = Some((original.to_owned(), aligned));
     }
@@ -1721,11 +1829,7 @@ impl Io for Live {
         }
         self.note("Çevrilecek altyazı çevrimiçi aranıyor…");
         let hash = file_hash(self.owner.path.clone(), &self.hint).await;
-        let query = if self.hint.query.is_empty() && fit.share_filename && !self.owner.path.contains("://") {
-            os::shareable_name(&fit.release)
-        } else {
-            self.hint.query.clone()
-        };
+        let query = self.search_query(fit);
         let (mut chosen, mut fallback) = (None, None);
         // English first; then any other language there is, one file each.
         'search: for filter in ["eng", ""] {
@@ -1856,6 +1960,28 @@ fn demo_shift(path: PathBuf, dur: f64) -> PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cache_windows_are_reusable_across_sessions() {
+        let dir = std::env::temp_dir().join(format!("ts-win-mt-{}", std::process::id()));
+        let mut doc = SubDoc::parse_str("1\n00:00:01,000 --> 00:00:03,000\nHello\n", None).unwrap();
+        let path = partial::window_path(&dir, &doc, "eng");
+        assert_eq!(path, partial::window_path(&dir, &doc, "en"));
+        assert_ne!(path, partial::window_path(&dir, &doc, "de"));
+        doc.cues[0].text = "Merhaba".into();
+        assert_ne!(path, partial::window_path(&dir, &doc, "en"));
+        doc.write_atomic(&path).unwrap();
+        assert_eq!(parsed(&path).unwrap().cues[0].text, "Merhaba");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn long_and_short_cache_resumes_advance_without_polling_at_eof() {
+        assert_eq!(buffered_resume(10., 70., 2., 120.), 45.);
+        let soon = buffered_resume(10., 18., 0., 120.);
+        assert!(soon > 11. && soon < 14.);
+        assert!(buffered_resume(10., 18., 0., 18.).is_infinite());
+    }
+
     fn sub_track(id: i64, ff_index: Option<i64>, selected: bool, external: bool) -> TrackInfo {
         serde_json::from_value(serde_json::json!({
             "type": "sub",
@@ -1932,6 +2058,15 @@ mod tests {
     }
 
     #[test]
+    fn only_cache_only_streams_may_temporarily_borrow_a_different_track() {
+        assert!(can_borrow("https://example.test", 4, Some(5), Some(5), true));
+        assert!(!can_borrow("https://example.test", 5, Some(5), Some(5), true));
+        assert!(!can_borrow("https://example.test", 4, Some(5), Some(5), false));
+        assert!(!can_borrow("file.mkv", 4, Some(5), Some(5), true));
+        assert!(!can_borrow("https://example.test", 4, Some(5), Some(6), true));
+    }
+
+    #[test]
     fn the_users_visible_secondary_is_a_readable_source() {
         let main = sub_track(4, Some(14), true, false);
         let source = sub_track(5, Some(15), false, false);
@@ -2002,9 +2137,9 @@ mod tests {
         // With eof_cached=true and > 1 s remaining: accepted.
         cs.eof_cached = true;
         assert_eq!(buffered_window_bounds(15.0, 20.0, &cs), Some((13.0, 20.0)));
-        // When cache covers well past 22 s ahead: capped at near + 22 s.
+        // When cache covers well past 60 s ahead: capped at near + 60 s.
         cs.ranges = vec![(0.0, 100.0)];
-        assert_eq!(buffered_window_bounds(10.0, 125.0, &cs), Some((8.0, 32.0)));
+        assert_eq!(buffered_window_bounds(10.0, 125.0, &cs), Some((8.0, 70.0)));
     }
 
     #[test]

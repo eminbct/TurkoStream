@@ -82,12 +82,12 @@ pub(crate) fn spawn_mpv(
         }) {
             if !alang.is_empty() { mpv.set::<&str>("alang", &crate::util::mpv_lang_list(&alang)).log_err("set alang"); }
             if !slang.is_empty() { mpv.set::<&str>("slang", &crate::util::mpv_lang_list(&slang)).log_err("set slang"); }
-            mpv.set::<&str>("volume-max", if vol_boost { "200" } else { "100" }).log_err("set volume-max");
+            super::playback::apply_volume_limit(&mpv, vol_boost);
             mpv.set::<&str>("sub-ass-override", if embedded_styles { "no" } else { "force" }).log_err("set sub-ass-override");
             if !sub_codepage.is_empty() { mpv.set::<&str>("sub-codepage", &sub_codepage).log_err("set sub-codepage"); }
             // Apply the persisted default volume/speed to mpv so playback starts
             // at the saved level (the UI was already seeded with these values).
-            PlaybackService::set_volume(&mpv, volume).log_err("set initial volume");
+            PlaybackService::set_volume(&mpv, super::playback::bounded_volume(volume, vol_boost)).log_err("set initial volume");
             PlaybackService::set_speed(&mpv, speed).log_err("set initial speed");
         }
 
@@ -344,7 +344,11 @@ fn handle_event(
                 ui.set_flash_seq(ui.get_flash_seq().wrapping_add(1));
             }
         }
-        PlayerEvent::Volume(v) => ui.set_volume(v as f32),
+        PlayerEvent::Volume(v) => {
+            if !ui.get_muted() {
+                ui.set_volume(super::playback::bounded_volume(v, ui.get_volume_boost()) as f32);
+            }
+        }
         PlayerEvent::SubtitleSelected(selected) => {
             let active = if selected {
                 match mpv_state.get() {
@@ -707,6 +711,7 @@ fn open_media(path: &str, stream: Option<&StreamSpec>, mpv_state: &Arc<MpvState>
         return Err("dosya yok".into());
     }
     let mpv = mpv_state.get().map_err(|e| e.to_string())?;
+    if stream.is_none() { crate::bridge::catalog::own_file(); }
     reset_for_new_file();
     crate::bridge::catalog::cancel_subs();
     crate::bridge::tracks::reset_user_picks();

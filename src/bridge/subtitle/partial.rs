@@ -7,6 +7,18 @@ use crate::services::smartskip::{online::join_all, stream::TempDir};
 use crate::services::subtitle_extract::HlsTimedSegment;
 use std::sync::atomic::AtomicBool;
 
+/// Cache slices by their actual subtitle content. Demux timestamps and the
+/// source language are part of the key, playback URLs and headers never are.
+pub(super) fn window_path(root: &std::path::Path, doc: &services::subtitle_extract::SubDoc, lang: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"window-v5\0");
+    hash.update(services::translate::source_language(lang));
+    hash.update([0]);
+    hash.update(doc.render());
+    root.join(format!("{:x}.{}", hash.finalize(), doc.format.ext()))
+}
+
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(12);
 /// Requests at a time.
@@ -58,13 +70,11 @@ impl AudioReader {
         let headers = headers(&self.ctx, &url);
         if runs.len() > 1 && !self.single.load(Ordering::Relaxed) {
             let _turn = self.turns.acquire().await.ok()?;
-            match subfiles::get_ranges(&url, &headers, &runs).await {
-                Ok(b) => return Some(b),
-                Err(error) => {
-                    tracing::info!(%error, "sub_sync: no multi-range reads here");
-                    self.single.store(true, Ordering::Relaxed);
-                }
+            if let Ok(b) = subfiles::get_ranges(&url, &headers, &runs).await {
+                return Some(b);
             }
+            tracing::info!("sub_sync: no multi-range reads here");
+            self.single.store(true, Ordering::Relaxed);
         }
         let (url, headers) = (&url, &headers);
         let parts = join_all(runs.into_iter().map(|(at, len)| async move {
@@ -95,7 +105,7 @@ impl AudioReader {
             }
             Err(error) => {
                 self.failed.store(true, Ordering::SeqCst);
-                tracing::info!(at = a, %error, ms = t.elapsed().as_millis() as u64, "sub_sync: audio bytes not read alone");
+                tracing::info!(at = a, ms = t.elapsed().as_millis() as u64, "sub_sync: audio bytes not read alone");
                 Err(error)
             }
         }

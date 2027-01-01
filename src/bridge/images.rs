@@ -477,6 +477,56 @@ pub async fn load(url: String, headers: Vec<(String, String)>, kind: Kind) -> Re
     load_one(&url, &headers, kind).await
 }
 
+/// A poster for an upright card, `w` wide. Artwork that lies on its side is
+/// set whole on a soft copy of itself instead of being cropped to its middle;
+/// upright and square artwork comes back untouched.
+pub async fn load_poster(url: String, headers: Vec<(String, String)>, w: u32) -> Result<SharedPixelBuffer<Rgba8Pixel>, String> {
+    let buf = load(url, headers, Kind::Fit(w)).await?;
+    if !lies_down(buf.width(), buf.height()) {
+        return Ok(buf);
+    }
+    tokio::task::spawn_blocking(move || upright(&buf)).await.map_err(|e| e.to_string())
+}
+
+/// Wider than tall by more than a tenth. Strips and tiny pictures are left as
+/// they are, for the caller to refuse by their own size.
+fn lies_down(w: u32, h: u32) -> bool {
+    w >= 64 && h >= 64 && w <= h * 3 && u64::from(w) * 10 > u64::from(h) * 11
+}
+
+/// The picture at its own width in the middle of a 2:3 canvas filled with its
+/// blurred, darker middle. Its upper and lower edges melt into the fill.
+fn upright(buf: &SharedPixelBuffer<Rgba8Pixel>) -> SharedPixelBuffer<Rgba8Pixel> {
+    let (w, h) = (buf.width(), buf.height());
+    let tall = w * 3 / 2;
+    let img = image::RgbaImage::from_raw(w, h, buf.as_bytes().to_vec())
+        .expect("RGBA buffer dimensions");
+    let slice = (h * 2 / 3).clamp(1, w);
+    let middle = image::imageops::crop_imm(&img, (w - slice) / 2, 0, slice, h).to_image();
+    let small = image::imageops::blur(&image::imageops::resize(&middle, 32, 48, FilterType::Triangle), 3.0);
+    let mut canvas = image::imageops::resize(&small, w, tall, FilterType::Triangle);
+    for p in canvas.pixels_mut() {
+        for c in &mut p.0[..3] {
+            *c = (u16::from(*c) * 7 / 10) as u8;
+        }
+        p.0[3] = 255;
+    }
+    let top = (tall - h) / 2;
+    let soft = (h / 14).max(1);
+    for y in 0..h {
+        let edge = ((y.min(h - 1 - y) + 1) as f32 / soft as f32).min(1.);
+        for x in 0..w {
+            let front = img.get_pixel(x, y).0;
+            let a = edge * f32::from(front[3]) / 255.;
+            let back = canvas.get_pixel_mut(x, top + y);
+            for (b, f) in back.0.iter_mut().zip(front).take(3) {
+                *b = f32::from(f).mul_add(a, f32::from(*b) * (1. - a)).round() as u8;
+            }
+        }
+    }
+    SharedPixelBuffer::clone_from_slice(canvas.as_raw(), w, tall)
+}
+
 async fn load_one(url: &str, headers: &[(String, String)], kind: Kind) -> Result<SharedPixelBuffer<Rgba8Pixel>, String> {
     let lane = pipeline(Prio::Normal).acquire().await.map_err(|e| e.to_string())?;
     let b = fetch(url, headers, Prio::Normal).await?;
@@ -546,21 +596,22 @@ pub struct Art {
     pub height: u32,
 }
 
-pub async fn load_art(url: String, headers: Vec<(String, String)>, w: u32, accept: fn(u32, u32) -> bool) -> Result<Art, String> {
+/// `stage` feathers `fit` for the home hero (see `feather_stage`).
+pub async fn load_art(url: String, headers: Vec<(String, String)>, w: u32, accept: fn(u32, u32) -> bool, stage: bool) -> Result<Art, String> {
     if let Some(candidate) = upgrade_image_url(&url, w) {
-        if let Ok(art) = load_art_one(&candidate, &headers, w, accept).await {
+        if let Ok(art) = load_art_one(&candidate, &headers, w, accept, stage).await {
             return Ok(art);
         }
     }
-    load_art_one(&url, &headers, w, accept).await
+    load_art_one(&url, &headers, w, accept, stage).await
 }
 
-async fn load_art_one(url: &str, headers: &[(String, String)], w: u32, accept: fn(u32, u32) -> bool) -> Result<Art, String> {
+async fn load_art_one(url: &str, headers: &[(String, String)], w: u32, accept: fn(u32, u32) -> bool, stage: bool) -> Result<Art, String> {
     let lane = pipeline(Prio::Critical).acquire().await.map_err(|e| e.to_string())?;
     let b = fetch(url, headers, Prio::Critical).await?;
     let r = tokio::task::spawn_blocking(move || {
         let _permit = lane;
-        decode_art(&b, w, accept)
+        decode_art(&b, w, accept, stage)
     }).await.map_err(|e| e.to_string())?;
     if let Err(e) = &r {
         if e != TOO_SMALL {
@@ -577,14 +628,39 @@ fn dims_of(bytes: &[u8]) -> Result<(u32, u32), String> {
     image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?.into_dimensions().map_err(|e| e.to_string())
 }
 
-fn decode_art(bytes: &[u8], w: u32, accept: fn(u32, u32) -> bool) -> Result<Art, String> {
+fn decode_art(bytes: &[u8], w: u32, accept: fn(u32, u32) -> bool, stage: bool) -> Result<Art, String> {
     let (nw, nh) = dims_of(bytes)?;
     if !accept(nw, nh) {
         return Err(TOO_SMALL.into());
     }
-    let (fit, width, height) = decode_dims(bytes, Kind::Fit(w))?;
+    let (mut fit, width, height) = decode_dims(bytes, Kind::Fit(w))?;
     let ambient = ambient_from(&fit);
+    // After the wash: it must stay opaque.
+    if stage {
+        feather_stage(&mut fit);
+    }
     Ok(Art { fit, ambient, width, height })
+}
+
+/// Fade the left 34 % and top 6 % of the hero art to transparent, so it melts
+/// into the wash behind it. Only alpha changes (the buffer is not premultiplied).
+fn feather_stage(buf: &mut SharedPixelBuffer<Rgba8Pixel>) {
+    let smooth = |i: usize, edge: f32| {
+        let t = (i as f32 / edge).min(1.);
+        t * t * 2.0f32.mul_add(-t, 3.)
+    };
+    let (w, h) = (buf.width() as usize, buf.height() as usize);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let (left, up) = ((w as f32 * 0.34).max(1.), (h as f32 * 0.06).max(1.));
+    let columns: Vec<f32> = (0..w).map(|x| smooth(x, left)).collect();
+    for (y, row) in buf.make_mut_slice().chunks_exact_mut(w).enumerate() {
+        let top = smooth(y, up);
+        for (p, l) in row.iter_mut().zip(&columns) {
+            p.a = (f32::from(p.a) * l * top).round() as u8;
+        }
+    }
 }
 
 /// Reuse the downscaled picture for the ambient wash.
@@ -737,6 +813,20 @@ mod tests {
     }
 
     #[test]
+    fn landscape_art_is_set_whole_on_an_upright_canvas() {
+        assert!(lies_down(160, 90) && lies_down(120, 100));
+        // Upright and square posters, strips and icons are not touched.
+        assert!(!lies_down(200, 300) && !lies_down(200, 200) && !lies_down(400, 100) && !lies_down(60, 30));
+        let buf = decode(&png(160, 90), Kind::Fit(160)).unwrap();
+        let out = upright(&buf);
+        assert_eq!((out.width(), out.height()), (160, 240));
+        let at = |x: usize, y: usize| out.as_slice()[y * 160 + x];
+        // The picture itself keeps its colour; the fill is a darker copy.
+        assert_eq!((at(80, 120).r, at(80, 120).g), (200, 40));
+        assert!(at(80, 5).r < 160 && at(80, 5).r > 100 && at(80, 5).a == 255);
+    }
+
+    #[test]
     fn upgrade_image_url_selects_smallest_sufficient_bucket() {
         for (px, bucket) in [(160, "w185"), (186, "w342"), (343, "w500"), (600, "w780"), (1280, "w1280"), (1281, "original")] {
             let url = "https://image.tmdb.org/t/p/w92/a.jpg?q=w92";
@@ -787,11 +877,26 @@ mod tests {
     #[test]
     fn banner_art_is_refused_from_the_header_and_made_in_one_decode() {
         let wide = |w: u32, h: u32| w >= 1000 && w * 10 >= h * 12;
-        assert_eq!(decode_art(&png(400, 600), 1600, wide).err().as_deref(), Some(TOO_SMALL));
-        let a = decode_art(&png(1280, 720), 1600, wide).unwrap();
+        assert_eq!(decode_art(&png(400, 600), 1600, wide, false).err().as_deref(), Some(TOO_SMALL));
+        let a = decode_art(&png(1280, 720), 1600, wide, false).unwrap();
         assert_eq!((a.width, a.height), (1280, 720));
         assert_eq!(a.fit.width(), 1280, "never upscaled");
         assert_eq!((a.ambient.width(), a.ambient.height()), (96, 54));
+    }
+
+    #[test]
+    fn hero_stage_feathers_only_the_alpha_of_the_left_and_top_edges() {
+        let wide = |_: u32, _: u32| true;
+        let plain = decode_art(&png(1280, 720), 1600, wide, false).unwrap();
+        let a = decode_art(&png(1280, 720), 1600, wide, true).unwrap();
+        let w = a.fit.width() as usize;
+        let at = |x: usize, y: usize| a.fit.as_slice()[y * w + x];
+        assert_eq!(at(0, 0).a, 0);
+        assert_eq!(at(640, 360).a, 255);
+        assert!((1..w).all(|x| at(x, 360).a >= at(x - 1, 360).a));
+        assert!((1..720).all(|y| at(640, y).a >= at(640, y - 1).a));
+        assert!(a.fit.as_slice().iter().zip(plain.fit.as_slice()).all(|(p, q)| (p.r, p.g, p.b) == (q.r, q.g, q.b)));
+        assert!(a.ambient.as_slice().iter().all(|p| p.a == 255));
     }
 
     #[tokio::test]

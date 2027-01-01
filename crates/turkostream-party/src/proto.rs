@@ -11,6 +11,11 @@ use crate::SharedPublicSource;
 
 pub(crate) const ALPN: &[u8] = b"turkostream/party/1";
 const VERSION: u8 = 1;
+pub(crate) const SCHEDULED: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadyStatus { Ready, Buffering, Failed }
 /// Far above any real message: a title with its addresses.
 const MAX_FRAME: usize = 24 * 1024;
 const MAX_NAME: usize = 32;
@@ -74,6 +79,15 @@ pub(crate) struct Place {
     pub direct: Vec<SocketAddr>,
 }
 
+impl Place {
+    fn clean(mut self) -> Self {
+        self.relay = self.relay.and_then(|r| crate::check_relay(&r).ok());
+        self.direct.retain(|addr| addr.ip().is_loopback());
+        self.direct.truncate(16);
+        self
+    }
+}
+
 impl fmt::Debug for Place {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Place({:?})", self.id)
@@ -109,12 +123,16 @@ impl LoadMedia {
         let key = |m: &Self| (m.identity.series, m.season, m.episode);
         let work = match (&self.identity.imdb_id, &o.identity.imdb_id) {
             (Some(a), Some(b)) => a == b,
-            _ => self.identity.title.to_lowercase() == o.identity.title.to_lowercase() && self.identity.year == o.identity.year,
+            _ => match (&self.identity.tmdb_id, &o.identity.tmdb_id) {
+                (Some(a), Some(b)) => a == b,
+                _ => !self.identity.title.trim().is_empty() && self.identity.title.trim().to_lowercase() == o.identity.title.trim().to_lowercase()
+                    && self.identity.year == o.identity.year,
+            },
         };
         work && key(self) == key(o)
     }
 
-    fn clean(mut self) -> Self {
+    pub(crate) fn clean(mut self) -> Self {
         let id = &mut self.identity;
         id.imdb_id = id.imdb_id.take().and_then(|i| identity::imdb(&i));
         id.tmdb_id = id.tmdb_id.take().and_then(|i| identity::tmdb(&i));
@@ -122,6 +140,10 @@ impl LoadMedia {
         id.original_title = id.original_title.take().map(|t| line(&t, MAX_TITLE)).filter(|t| !t.is_empty());
         // Names the file, not the title: may hold the user's own words.
         id.release_filename = None;
+        self.season = self.season.or(id.season);
+        self.episode = self.episode.or(id.episode);
+        id.season = self.season;
+        id.episode = self.episode;
         self.title = line(&self.title, MAX_TITLE);
         self.start_pos_s = position(self.start_pos_s);
         self
@@ -160,17 +182,27 @@ impl SyncState {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub(crate) enum Msg {
     // From a member to the host.
-    Join { display_name: String, app_version: String, secret: String },
+    Join { display_name: String, app_version: String, secret: String, #[serde(default)] capabilities: u32 },
     /// Where this member would host, should it come to that.
     Here { place: Place },
     Leave,
-    Ready { media_gen: u64, buffered: bool },
+    Ready { media_gen: u64, buffered: bool, #[serde(default)] status: Option<ReadyStatus>,
+        #[serde(default)] buffered_ms: u64, #[serde(default)] landed_pos: Option<f64> },
     Ping { t0_ms: u64 },
     // Both ways.
-    SyncState { state: SyncState, #[serde(default)] by: Option<PeerId> },
+    SyncState {
+        state: SyncState,
+        #[serde(default)]
+        by: Option<PeerId>,
+        #[serde(default)]
+        media_gen: Option<u64>,
+        /// Display name supplied by the host for manual decisions only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
+    },
     Chat { from: Option<PeerId>, text: String },
     // From the host.
-    Welcome { room_id: String, host: PeerId, members: Vec<Member>, state: SyncState, media: Option<LoadMedia>, now_ms: u64 },
+    Welcome { room_id: String, host: PeerId, members: Vec<Member>, state: SyncState, media: Option<LoadMedia>, now_ms: u64, #[serde(default)] capabilities: u32 },
     Refused { why: Refusal },
     Members { host: PeerId, members: Vec<Member> },
     LoadMedia { media: LoadMedia, state: SyncState },
@@ -178,7 +210,9 @@ pub(crate) enum Msg {
     Waiting { media_gen: u64, left: usize },
     /// That was not theirs to decide; this is how it stands.
     Denied { state: SyncState },
-    Pong { t0_ms: u64, server_ms: u64 },
+    Pong { t0_ms: u64, server_ms: u64, #[serde(default)] sent_ms: Option<u64> },
+    Prepare { media: LoadMedia, state: SyncState },
+    StartAt { media_gen: u64, seq: u64, host_start_ms: u64, pos: f64, rate: f64 },
     TransferHost { peer_id: PeerId, place: Place },
     Closed,
     // The host's own window, to the lobby it holds. Refused from the network.
@@ -198,13 +232,21 @@ impl Msg {
     fn clean(self) -> Self {
         let members = |m: Vec<Member>| m.into_iter().map(|m| Member { name: clean_name(&m.name), ..m }).collect();
         match self {
-            Self::Join { display_name, app_version, secret } => Self::Join { display_name: clean_name(&display_name), app_version: line(&app_version, 32), secret },
-            Self::SyncState { state, by } => Self::SyncState { state: state.clean(), by },
+            Self::Join { display_name, app_version, secret, capabilities } => Self::Join { capabilities, display_name: clean_name(&display_name), app_version: line(&app_version, 32), secret },
+            Self::SyncState { state, by, media_gen, actor } => Self::SyncState {
+                state: state.clean(), by, media_gen,
+                actor: actor.filter(|_| !state.beat).map(|name| line(&name, MAX_NAME)).filter(|s| !s.is_empty()),
+            },
+            Self::Here { place } => Self::Here { place: place.clean() },
+            Self::TransferHost { peer_id, place } => Self::TransferHost { peer_id, place: place.clean() },
             Self::Denied { state } => Self::Denied { state: state.clean() },
             Self::Chat { from, text } => Self::Chat { from, text: line(&text, MAX_CHAT) },
             Self::LoadMedia { media, state } => Self::LoadMedia { media: media.clean(), state: state.clean() },
-            Self::Welcome { room_id, host, members: m, state, media, now_ms } => {
-                Self::Welcome { room_id: line(&room_id, 64), host, members: members(m), state: state.clean(), media: media.map(LoadMedia::clean), now_ms }
+            Self::Prepare { media, state } => Self::Prepare { media: media.clean(), state: state.clean() },
+            Self::StartAt { media_gen, seq, host_start_ms, pos, rate } => Self::StartAt {
+                media_gen, seq, host_start_ms, pos: position(pos), rate: rate.clamp(0.25,4.0) },
+            Self::Welcome { room_id, host, members: m, state, media, now_ms, capabilities } => {
+                Self::Welcome { capabilities, room_id: line(&room_id, 64), host, members: members(m), state: state.clean(), media: media.map(LoadMedia::clean), now_ms }
             }
             Self::Members { host, members: m } => Self::Members { host, members: members(m) },
             other => other,
@@ -215,8 +257,9 @@ impl Msg {
 /// One line without control or direction characters.
 fn line(t: &str, max: usize) -> String {
     let hidden = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
-    let t: String = t.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !hidden(*c)).take(max).collect();
-    t.trim().to_owned()
+    let t: String = t.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !hidden(*c)).collect();
+    if crate::source::private_text(&t) { return String::new(); }
+    t.trim().chars().take(max).collect::<String>().trim_end().to_owned()
 }
 
 /// A name as the others see it.
@@ -277,6 +320,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_actor_is_optional_bounded_and_ignored_by_legacy_readers() {
+        let old = br#"{"v":1,"t":"sync_state","state":{"seq":7,"playing":true,"pos_s":2530.0,"sent_at_ms":5,"rate":1.0}}"#;
+        let mut bytes = u32::try_from(old.len()).unwrap().to_be_bytes().to_vec();
+        bytes.extend_from_slice(old);
+        let Some(Msg::SyncState { state, actor: None, .. }) = read(&mut bytes.as_slice()).await.unwrap() else { panic!() };
+        let frame = |actor| encode(Msg::SyncState { state, by: None, media_gen: None, actor }).unwrap();
+        assert!(!String::from_utf8_lossy(&frame(None)).contains("\"actor\""));
+
+        let bytes = frame(Some(format!("\u{202e}{}", "ş".repeat(40))));
+        let Some(Msg::SyncState { actor, .. }) = read(&mut bytes.as_slice()).await.unwrap() else { panic!() };
+        assert_eq!(actor, Some("ş".repeat(super::MAX_NAME)));
+
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Legacy { SyncState { state: SyncState, by: Option<PeerId>, media_gen: Option<u64> } }
+        let Legacy::SyncState { state: received, by, media_gen } = serde_json::from_slice(&bytes[4..]).unwrap();
+        assert_eq!((received, by, media_gen), (state, None, None));
+    }
+
+    #[tokio::test]
     async fn messages_arrive_cleaned_and_bounded() {
         let state = SyncState { seq: 3, playing: true, pos_s: -4.0, sent_at_ms: 5, rate: 900.0, beat: false };
         let sent = Msg::LoadMedia { media: media("Dizi\u{202e}\n1", 2), state };
@@ -287,6 +350,12 @@ mod tests {
 
         let raw = |t: &str| [&u32::try_from(t.len()).unwrap().to_be_bytes()[..], t.as_bytes()].concat();
         assert_eq!(read(&mut raw(r#"{"v":1,"t":"leave"}"#).as_slice()).await.unwrap(), Some(Msg::Leave));
+        let old = raw(r#"{"v":1,"t":"join","display_name":"A","app_version":"1","secret":""}"#);
+        assert!(matches!(read(&mut old.as_slice()).await.unwrap(), Some(Msg::Join { capabilities: 0, .. })));
+        let old = raw(r#"{"v":1,"t":"ready","media_gen":1,"buffered":false}"#);
+        assert!(matches!(read(&mut old.as_slice()).await.unwrap(), Some(Msg::Ready { status:None, buffered:false, .. })));
+        let old = raw(r#"{"v":1,"t":"pong","t0_ms":11,"server_ms":40}"#);
+        assert!(matches!(read(&mut old.as_slice()).await.unwrap(), Some(Msg::Pong { sent_ms:None, .. })));
         // Unknown messages and versions are passed over, not fatal.
         for t in [r#"{"v":1,"t":"later"}"#, r#"{"v":2,"t":"leave"}"#, "[]"] {
             assert_eq!(read(&mut raw(t).as_slice()).await.unwrap(), None, "{t}");
@@ -296,6 +365,31 @@ mod tests {
         let Some(Msg::Chat { text, .. }) = read(&mut encode(Msg::Chat { from: None, text: "ş".repeat(9_000) }).unwrap().as_slice()).await.unwrap() else { panic!() };
         assert_eq!(text.chars().count(), MAX_CHAT);
         assert_eq!(clean_name(" \n\u{200b} "), "Misafir");
+    }
+
+    #[test]
+    fn metadata_never_carries_hidden_links_or_credentials() {
+        let state = SyncState { seq: 1, playing: false, pos_s: 0., sent_at_ms: 0, rate: 1., beat: false };
+        for raw in ["https://cdn.example/v", "https%3A%2F%2Fcdn.example", "Coo\u{200b}kie: test", "API-Key: test", "Bearer test"] {
+            assert_eq!(clean_name(raw), "Misafir");
+            let m = media(raw, 1).clean();
+            assert!(m.title.is_empty() && m.identity.title.is_empty());
+            for frame in [Msg::Chat { from: None, text: raw.into() },
+                Msg::SyncState { state, by: None, media_gen: None, actor: Some(raw.into()) }] {
+                let bytes = encode(frame).unwrap();
+                assert!(!String::from_utf8_lossy(&bytes).contains(raw));
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_ids_are_not_the_same_episode() {
+        let mut a = media("Film", 1);
+        a.identity.imdb_id = None;
+        a.identity.tmdb_id = Some("1".into());
+        let mut b = a.clone();
+        b.identity.tmdb_id = Some("2".into());
+        assert!(!a.same(&b));
     }
 
     #[test]

@@ -19,6 +19,8 @@ use crate::services::fusion::sync::{self, Pcm, Source, FRAME, RATE};
 use crate::services::subtitle_extract::SubDoc;
 
 mod steps;
+pub(crate) mod adapter;
+use adapter::PcmProvider;
 
 /// Standard cinema / PAL / NTSC subtitle speed ratios (reuses Fusion's set).
 pub const FPS_RATES: [f64; 7] = [
@@ -63,6 +65,8 @@ pub enum SyncPlan {
     Affine { rate: f64, offset_s: f64, matched: usize, max_error_s: f64 },
     /// Piecewise per-cut offsets (ALASS-style split-penalty alignment): `(sub_start_s, offset_s)`.
     Piecewise { segments: Vec<(f64, f64)> },
+    /// Cut positions and residual offsets are on the FPS-normalized clock.
+    RateCuts { rate: f64, segments: Vec<(f64, f64)> },
     /// Already aligned or insufficient evidence (fail-closed: untouched).
     Unchanged { reason: String, kind: UnverifiedReason },
 }
@@ -95,12 +99,13 @@ impl SyncPlan {
                 doc.apply_affine(*rate, *offset_s);
                 true
             }
-            Self::Piecewise { segments } => {
+            Self::Piecewise { segments } | Self::RateCuts { segments, .. } => {
+                let rate = match self { Self::RateCuts { rate, .. } => *rate, _ => 1.0 };
                 if segments.is_empty() {
                     return false;
                 }
                 doc.transform_times(|ms| {
-                    let s = ms as f64 / 1000.0;
+                    let s = rate * ms as f64 / 1000.0;
                     // Pick latest segment whose start <= s.
                     let off = segments
                         .iter()
@@ -128,6 +133,7 @@ impl SyncPlan {
                 format!("FPS ×{rate:.5} · {:+.2} sn ({matched} pencere)", offset_s)
             }
             Self::Piecewise { segments } => format!("Parçalı senkron ({} kesit)", segments.len()),
+            Self::RateCuts { rate, segments } => format!("FPS ×{rate:.5} · Parçalı senkron ({} kesit)", segments.len()),
             Self::Unchanged { reason, .. } => reason.clone(),
         }
     }
@@ -577,6 +583,7 @@ pub fn alass_piecewise_segments(observations: &[(f64, f64)], split_penalty_s: f6
 /// budget is shut, windows come from there instead of waiting for the network.
 /// `heard`: windows of the same audio read for an earlier candidate; they
 /// are judged first, and the ones read here are added.
+#[allow(clippy::too_many_arguments)]
 pub async fn sync_standalone_subtitle_with(
     doc: &SubDoc,
     video_source: &Source,
@@ -590,17 +597,49 @@ pub async fn sync_standalone_subtitle_with(
     cached_now: &(dyn Fn() -> Vec<(f64, f64)> + Send + Sync),
     heard: &mut Vec<(f64, Vec<f32>)>,
 ) -> SyncPlan {
+    let provider = adapter::Ffmpeg { source: video_source, reads, rendition: None, clusters: None };
+    sync_with_provider(doc, &provider, duration_s, avoid_ranges, may_continue, alive, reach, near, cached_now, heard, &mut |_| {}).await
+}
+
+#[allow(clippy::too_many_arguments, clippy::suboptimal_flops)]
+pub(crate) async fn sync_with_provider(
+    doc: &SubDoc,
+    provider: &impl PcmProvider,
+    duration_s: f64,
+    avoid_ranges: &[(f64, f64)],
+    may_continue: &(dyn Fn() -> bool + Send + Sync),
+    alive: &(dyn Fn() -> bool + Send + Sync),
+    reach: Reach,
+    near: Option<f64>,
+    cached_now: &(dyn Fn() -> Vec<(f64, f64)> + Send + Sync),
+    heard: &mut Vec<(f64, Vec<f32>)>,
+    preview: &mut (dyn FnMut(f64) + Send),
+) -> SyncPlan {
     let cues = dialogue_spans(doc);
     if cues.len() < 12 || duration_s < 60.0 {
         return SyncPlan::unchanged(UnverifiedReason::NoReference, "Yeterli diyalog veya süre yok");
     }
 
-    let win_s = if video_source.ctx.is_http() { REMOTE_WIN_S } else { WIN_S };
-    // Up to MAX_WINDOWS independent windows (45 s),
-    // preferring an already-buffered range for the first window when long enough.
+    let mut win_s = if provider.remote() { FIRST_WIN_S } else { WIN_S };
+    // Start close to playback, preferably entirely in mpv's buffer.
     let Some(mut probe) = Probe::new_with(&cues, duration_s, avoid_ranges, reach, win_s, &cached_now()) else {
         return SyncPlan::unchanged(UnverifiedReason::NoReference, "Sesle karşılaştırılacak diyalog bölgesi yok");
     };
+    if provider.remote() && heard.is_empty() {
+        let pos = near.unwrap_or_default();
+        let ranges: Vec<_> = cached_now().into_iter().map(|(a, b)| (a.max(pos - win_s), b.min(pos + 2.0 * win_s))).collect();
+        let local = pick_cached_first(&cues, duration_s, avoid_ranges, win_s, &ranges)
+            .or_else(|| pick_cached_first(&cues, duration_s, avoid_ranges, win_s, &cached_now()))
+            .or_else(|| pick_cached_first(&cues, duration_s, avoid_ranges, win_s, &[(pos - win_s, pos + 90.)]));
+        if let Some(t) = local.filter(|_| reach == Reach::Full || pos + 90. <= FROM_START_REACH_S) {
+            if probe.queue.iter().any(|q| (q - t).abs() >= win_s + 2.0 * PLAN_SLACK_S) {
+                probe.queue.retain(|q| (q - t).abs() >= win_s + 2.0 * PLAN_SLACK_S);
+                probe.queue.truncate(MAX_WINDOWS - 1);
+                probe.queue.push_front(t);
+                probe.evidence.planned = probe.queue.len();
+            }
+        }
+    }
     tracing::info!(?reach, win_s, starts = ?probe.planned(), "sub_sync: planned windows");
     let dump = crate::brand::env("TURKOSTREAM_DEMO_SUB_DUMP", &["KASMAYANSTREAM_DEMO_SUB_DUMP"]).map(std::path::PathBuf::from);
     if let Some(dir) = dump.as_ref() {
@@ -620,7 +659,7 @@ pub async fn sync_standalone_subtitle_with(
     }
     while result.is_none() {
         let mut next = None;
-        if video_source.ctx.is_http() && !may_continue() {
+        if provider.remote() && !may_continue() {
             // The line has nothing to spare: listen to what was played.
             while alive() && !may_continue() && std::time::Instant::now() < starved_until {
                 next = probe.next_cached(&cached_now());
@@ -630,6 +669,12 @@ pub async fn sync_standalone_subtitle_with(
         }
         let from_cache = next.is_some();
         let Some(t0) = next.or_else(|| probe.next()) else {
+            // Weak short windows need longer observations. Keep the same
+            // confidence thresholds and exclude all previously heard spans.
+            if provider.remote() && win_s < REMOTE_WIN_S && probe.evidence.voiced() > 0 {
+                win_s = REMOTE_WIN_S;
+                probe.win_s = win_s;
+            }
             if probe.narrow() {
                 tracing::info!(starts = ?probe.planned(), "sub_sync: shifts found, narrowing down a cut");
                 continue;
@@ -647,13 +692,18 @@ pub async fn sync_standalone_subtitle_with(
             break;
         };
         let read = if from_cache {
-            read_window(reads, video_source, t0, win_s, reach, may_continue, alive, dump.as_deref()).await
+            read_window(provider, t0, win_s, reach, may_continue, alive, dump.as_deref()).await
         } else {
-            read_window_yielding(&reads, video_source, t0, win_s, reach, may_continue, alive, dump.as_deref()).await
+            read_window_yielding(provider, t0, win_s, reach, may_continue, alive, dump.as_deref()).await
         };
         match read {
             // Buffered, but the player stalled just now: try another.
-            Err(()) if from_cache && alive() && std::time::Instant::now() < starved_until => probe.forget_last(),
+            Err(()) if from_cache && alive() && std::time::Instant::now() < starved_until => {
+                probe.forget_last();
+                // The buffered range can outlive the selected audio track.
+                // Avoid a tight retry loop while the network gate is shut.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
             Err(()) => {
                 let kind = if !alive() { UnverifiedReason::Cancelled } else { UnverifiedReason::InsufficientBuffer };
                 return SyncPlan::unchanged(kind, "İptal edildi veya oynatma önceliği");
@@ -674,7 +724,13 @@ pub async fn sync_standalone_subtitle_with(
                     }
                     WindowRead::Silent => None,
                 };
-                if let Some(plan) = probe.feed(w) {
+                let decision = probe.feed(w);
+                if provider.remote() && probe.evidence.voiced() == 1 && alive() {
+                    if let Some(offset) = provisional_offset(&probe.evidence.windows[0], near.unwrap_or_default()) {
+                        preview(offset);
+                    }
+                }
+                if let Some(plan) = decision {
                     tracing::info!(windows = probe.tried().len(), summary = %plan.summary(), "sub_sync: early exit");
                     result = Some(plan);
                     break;
@@ -704,7 +760,7 @@ pub async fn sync_standalone_subtitle_with(
             if cancelled || done.iter().any(|d| (d - t0).abs() < 1e-3) {
                 continue;
             }
-            match read_window_yielding(&reads, video_source, t0, win_s, reach, may_continue, alive, Some(dir)).await {
+            match read_window_yielding(provider, t0, win_s, reach, may_continue, alive, Some(dir)).await {
                 Ok(w) => {
                     seen.insert(key(t0), w.into_voiced());
                     done.push(t0);
@@ -721,20 +777,16 @@ pub async fn sync_standalone_subtitle_with(
             if let Some(mut p) = Probe::new_with(&v, duration_s, avoid_ranges, reach, win_s, &[]) {
                 let mut out = None;
                 while let Some(t0) = p.next() {
-                    let w = match seen.get(&key(t0)) {
-                        Some(w) => w.clone(),
-                        None => match read_window_yielding(&reads, video_source, t0, win_s, reach, may_continue, alive, Some(dir)).await {
-                            Ok(w) => {
-                                let voiced = w.into_voiced();
-                                seen.insert(key(t0), voiced.clone());
-                                done.push(t0);
-                                voiced
-                            }
-                            Err(()) => {
-                                cancelled = true;
-                                break;
-                            }
-                        },
+                    let w = if let Some(w) = seen.get(&key(t0)) {
+                        w.clone()
+                    } else if let Ok(w) = read_window_yielding(provider, t0, win_s, reach, may_continue, alive, Some(dir)).await {
+                        let voiced = w.into_voiced();
+                        seen.insert(key(t0), voiced.clone());
+                        done.push(t0);
+                        voiced
+                    } else {
+                        cancelled = true;
+                        break;
                     };
                     if let Some(plan) = p.feed(w) {
                         out = Some(plan);
@@ -804,8 +856,7 @@ const GATE_HYSTERESIS: Duration = Duration::from_millis(1500);
 /// the same window is read again once `may_continue` holds. `Err`: `alive`
 /// went false, or the budget stayed shut for `YIELD_WAIT`.
 async fn read_window_yielding(
-    reads: &sync::Reads,
-    video_source: &Source,
+    provider: &impl PcmProvider,
     t0: f64,
     win_s: f64,
     reach: Reach,
@@ -814,7 +865,7 @@ async fn read_window_yielding(
     dump: Option<&std::path::Path>,
 ) -> Result<WindowRead, ()> {
     if !alive() { return Err(()); }
-    retry_when_admitted(t0, || read_window(reads, video_source, t0, win_s, reach, may_continue, alive, dump), may_continue, alive, YIELD_WAIT, Duration::from_millis(250)).await
+    retry_when_admitted(t0, || read_window(provider, t0, win_s, reach, may_continue, alive, dump), may_continue, alive, YIELD_WAIT, Duration::from_millis(250)).await
 }
 
 /// The wait-and-read-again rule of `read_window_yielding`, on any read.
@@ -933,8 +984,7 @@ where
 /// One window's continuous speech envelope. `Err`: cancelled/yielded;
 /// `Ok(WindowRead::Voiced(..))` when the thresholded envelope has >= 150 voiced frames.
 async fn read_window(
-    reads: &sync::Reads,
-    video_source: &Source,
+    provider: &impl PcmProvider,
     t0: f64,
     win_s: f64,
     reach: Reach,
@@ -944,14 +994,14 @@ async fn read_window(
 ) -> Result<WindowRead, ()> {
     // Remote HTTP/HLS reads get a 35 s per-window limit (local stays 12 s);
     // a from-start host must stream everything before `t0` first.
-    let base_limit = if video_source.ctx.is_http() { 35.0 } else { 12.0 };
+    let base_limit = if provider.remote() { 35.0 } else { 12.0 };
     let limit = if reach == Reach::FromStart { (base_limit + t0 * 0.2).min(90.0) } else { base_limit };
     let end = std::time::Instant::now() + Duration::from_secs_f64(limit);
     let t = std::time::Instant::now();
     let result = read_pcm_cache_first(
-        video_source.ctx.is_http(),
-        || reads.pcm_near(video_source, t0, win_s, end),
-        || reads.pcm(video_source, t0, win_s, end),
+        provider.remote(),
+        || provider.pcm(true, t0, win_s, end),
+        || provider.pcm(false, t0, win_s, end),
         may_continue,
         alive,
     )
@@ -959,7 +1009,8 @@ async fn read_window(
     match result {
         Ok(pcm) => {
             use crate::services::smartskip::store::analysis;
-            let key = analysis::key(video_source.ctx.media_name(), &video_source.track(), t0 + pcm.lead, "silero5-v1", &[&pcm.mid, &pcm.side]);
+            let (media, track) = provider.identity();
+            let key = analysis::key(media, &track, t0 + pcm.lead, "silero5-v1", &[&pcm.mid, &pcm.side]);
             let frames = pcm.mid.len().saturating_sub(256) / 80 + 1;
             // About 0.2 s of one core per window.
             let audio = pcm.clone();
@@ -1008,6 +1059,7 @@ pub fn fixed_starts(duration_s: f64, avoid: &[(f64, f64)], reach: Reach) -> Vec<
 }
 
 pub(crate) const WIN_S: f64 = 45.0;
+pub(crate) const FIRST_WIN_S: f64 = 24.0;
 /// Window length for remote HTTP/HLS sources. At 30 s only half as many right
 /// subtitles could be proven as at 45 s (`vad_bench`).
 pub(crate) const REMOTE_WIN_S: f64 = 45.0;
@@ -1319,10 +1371,15 @@ impl<'a> Evidence<'a> {
     /// Window by window first (it also sees cuts), then all windows together:
     /// dense or noisy dialogue rarely gives one window a clear peak, but the
     /// right lag is the one all of them share.
+    #[allow(clippy::float_cmp)]
     fn solve_now(&self) -> SyncPlan {
         let steps = steps::solve(&self.windows);
         if let Some(steps) = steps.as_ref().filter(|s| s.clear()) {
-            return SyncPlan::Piecewise { segments: steps.segments(self.cues) };
+            if steps.rate == 1.0 {
+                return SyncPlan::Piecewise { segments: steps.segments(self.cues) };
+            }
+            let scaled = scale_cues(self.cues, steps.rate);
+            return SyncPlan::RateCuts { rate: steps.rate, segments: steps.segments(&scaled) };
         }
         let plan = self.solve_each();
         if self.windows.len() < 3 || matches!(plan, SyncPlan::Piecewise { .. }) {
@@ -1530,7 +1587,7 @@ impl<'a> Probe<'a> {
     /// Nothing more to gain from another window.
     pub fn decided(&self) -> bool {
         match self.solve_now() {
-            plan @ SyncPlan::Piecewise { .. } => plan.verified(),
+            SyncPlan::Piecewise { .. } | SyncPlan::RateCuts { .. } => true,
             plan => {
                 plan.verified()
                     && (self.evidence.voiced() < 3
@@ -1574,6 +1631,7 @@ impl<'a> Probe<'a> {
     /// The shifts are known, but a cut could lie anywhere in minutes of
     /// film: one more window inside the widest such stretch. `false`: every
     /// cut is close enough, or the reads for it are used up.
+    #[allow(clippy::suboptimal_flops)]
     pub fn narrow(&mut self) -> bool {
         if self.narrowed >= NARROW_WINDOWS {
             return false;
@@ -1584,7 +1642,7 @@ impl<'a> Probe<'a> {
                 break;
             }
             let shift = steps.parts.iter().rev().find(|p| p.from < to - 1.0).map_or(0.0, |p| p.shift_s);
-            let moved: Vec<(f64, f64)> = self.cues.iter().map(|&(a, b)| (a + shift, b + shift)).collect();
+            let moved: Vec<(f64, f64)> = self.cues.iter().map(|&(a, b)| (steps.rate * a + shift, steps.rate * b + shift)).collect();
             let (mid, half) = ((from + to - self.win_s) * 0.5, (to - from - self.win_s) * 0.5);
             let mut best: Option<(f64, f64)> = None;
             let mut t = from + 1.0;
@@ -1646,8 +1704,18 @@ fn plan_near(cues: &[(f64, f64)], duration_s: f64, avoid: &[(f64, f64)], reach: 
     out
 }
 
-/// A single window's clear mapping (`t_audio = rate * t_sub + shift`), at
-/// the candidate frame rate whose peak is strongest, if that peak is clear.
+/// One near-playback match can preview a delay, never verify the subtitle.
+#[allow(clippy::suboptimal_flops)]
+fn provisional_offset(window: &Measured, position: f64) -> Option<f64> {
+    if (window.at - position).abs() > 90.0 { return None; }
+    let hit = window.hits[0]?;
+    if hit.peak < 0.45 || hit.margin < 0.12 || !(0.12..=12.0).contains(&hit.shift_s.abs()) { return None; }
+    // Do not preview competing clocks that disagree at playback.
+    let (rate, shift) = strong_map(window)?;
+    (((rate - 1.) * position + shift - hit.shift_s).abs() <= AFFINE_TOLERANCE_S).then_some(hit.shift_s)
+}
+
+/// A single window's clear mapping at the rate with the strongest peak.
 fn strong_map(window: &Measured) -> Option<(f64, f64)> {
     FPS_RATES
         .iter()
@@ -1771,6 +1839,9 @@ pub fn sync_to_reference(cues: &[(f64, f64)], reference: &[(f64, f64)], duration
     if reference.len() < 40 || span < duration_s * 0.5 {
         return SyncPlan::unchanged(UnverifiedReason::NoReference, "Gömülü referans yetersiz");
     }
+    if let Some(plan) = fast_offset(cues, reference, duration_s, avoid_ranges) {
+        return plan;
+    }
     let frames = (WIN_S / FRAME).round() as usize;
     let windows: Vec<(f64, Vec<f32>)> = reference_starts(duration_s, avoid_ranges)
         .into_iter()
@@ -1797,12 +1868,68 @@ pub fn sync_to_reference(cues: &[(f64, f64)], reference: &[(f64, f64)], duration
     }
     match plan {
         SyncPlan::Piecewise { segments } => SyncPlan::Piecewise { segments: refine_cuts(cues, reference, &segments) },
+        SyncPlan::RateCuts { rate, segments } => SyncPlan::RateCuts {
+            rate, segments: refine_cuts(&scale_cues(cues, rate), reference, &segments),
+        },
         plan => plan,
     }
 }
 
 /// Windows of the second look at a whole reference.
 const DENSE_WINDOWS: usize = 32;
+
+fn scale_cues(cues: &[(f64, f64)], rate: f64) -> Vec<(f64, f64)> {
+    cues.iter().map(|&(a, b)| (a * rate, b * rate)).collect()
+}
+
+// Vote on onset differences with matching durations. Only take the shortcut
+// for a unique shift supported across the complete dialogue, including ends.
+fn fast_offset(cues: &[(f64, f64)], reference: &[(f64, f64)], duration: f64, avoid: &[(f64, f64)]) -> Option<SyncPlan> {
+    if cues.len() < 40 || cues.len().max(reference.len()) > 20_000
+        || [cues, reference].iter().any(|s| !s.windows(2).all(|w| w[0].0 < w[1].0)) {
+        return None;
+    }
+    let mut bins = vec![0usize; (MAX_LAG_S * 40.0) as usize + 1];
+    for &(a, b) in cues.iter().step_by(cues.len().div_ceil(96)) {
+        let start = reference.partition_point(|r| r.0 < a - MAX_LAG_S);
+        for &(x, y) in reference[start..].iter().take_while(|r| r.0 <= a + MAX_LAG_S).take(256) {
+            if ((y - x) - (b - a)).abs() <= 0.15 {
+                let i = ((x - a + MAX_LAG_S) * 20.0).round() as usize;
+                *bins.get_mut(i)? += 1;
+            }
+        }
+    }
+    let (best, &votes) = bins.iter().enumerate().max_by_key(|(_, n)| **n)?;
+    if votes < 20 || bins.iter().enumerate().any(|(i, &n)| i.abs_diff(best) > 3 && n * 2 >= votes) {
+        return None;
+    }
+    let shift = best as f64 / 20.0 - MAX_LAG_S;
+    let mut hits = Vec::new();
+    let mut last = None;
+    let mut eligible = 0;
+    let mut missed = 0;
+    for &(a, b) in cues {
+        let at = a + shift;
+        if avoid.iter().any(|&(x, y)| at < y && b + shift > x) { continue; }
+        eligible += 1;
+        let i = reference.partition_point(|r| r.0 < at - 0.08);
+        if let Some(&(x, y)) = reference.get(i).filter(|r| (r.0 - at).abs() <= 0.08
+            && (r.1 - b - shift).abs() <= 0.15 && last != Some(i)) {
+            hits.push((x, (x - a + y - b) * 0.5));
+            last = Some(i);
+            missed = 0;
+        } else {
+            missed += 1;
+            if missed >= 3 { return None; }
+        }
+    }
+    if hits.len() < 36 || hits.len() * 10 < eligible.max(reference.len()) * 9
+        || hits.last()?.0 - hits.first()?.0 < duration * 0.5 { return None; }
+    hits.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    let offset_s = hits[hits.len() / 2].1;
+    let max_error_s = hits.iter().map(|h| (h.1 - offset_s).abs()).fold(0.0, f64::max);
+    Some(SyncPlan::Offset { offset_s, matched: hits.len(), max_error_s })
+}
 
 /// The 8 spread windows a subtitle reference is compared in.
 pub fn reference_starts(duration_s: f64, avoid_ranges: &[(f64, f64)]) -> Vec<f64> {
@@ -1904,6 +2031,7 @@ fn refine_cuts(cues: &[(f64, f64)], reference: &[(f64, f64)], segs: &[(f64, f64)
 }
 
 /// Pure solver separated from FFmpeg I/O so it is 100% deterministically unit-testable.
+#[allow(clippy::float_cmp)]
 pub fn solve_from_envelopes(
     cues: &[(f64, f64)],
     windows: &[(f64, Vec<f32>)],
@@ -1913,6 +2041,13 @@ pub fn solve_from_envelopes(
     let windows: Vec<_> = windows.iter().map(|(at, env)| measure(cues, *at, env, max_lag_s)).collect();
     let plan = solve_measured(&windows, duration_s);
     if plan.verified() {
+        // A fit to one side of a cut can be valid in isolation. Give a
+        // strongly supported mixed clock a chance to explain both halves.
+        if windows.len() >= 6 {
+            if let Some(s) = steps::solve(&windows).filter(|s| s.rate != 1.0 && s.clear()) {
+                return SyncPlan::RateCuts { rate: s.rate, segments: s.segments(&scale_cues(cues, s.rate)) };
+            }
+        }
         return plan;
     }
     Evidence { cues, duration_s, planned: windows.len(), windows, failed: 0 }.solve_now()
@@ -2040,6 +2175,10 @@ fn mapped(plan: &SyncPlan, t: f64) -> f64 {
     match plan {
         SyncPlan::Offset { offset_s, .. } if offset_s.abs() >= 0.08 => t + offset_s,
         SyncPlan::Affine { rate, offset_s, .. } if (rate - 1.0).abs() >= 0.0003 || offset_s.abs() >= 0.08 => rate * t + offset_s,
+        SyncPlan::RateCuts { rate, segments } if !segments.is_empty() => {
+            let t = t * rate;
+            t + segments.iter().rev().find(|(s, _)| t >= *s).map_or(segments[0].1, |(_, o)| *o)
+        }
         SyncPlan::Piecewise { segments } if !segments.is_empty() => {
             t + segments.iter().rev().find(|(s, _)| t >= *s).map_or(segments[0].1, |(_, o)| *o)
         }
@@ -2382,6 +2521,46 @@ mod tests {
             t += dur + gap;
         }
         out
+    }
+
+    #[test]
+    fn preview_requires_a_strong_nearby_match() {
+        let mut window = Measured { at: 50., frames: 2400, hits: Default::default(), curves: Default::default() };
+        window.hits[0] = Some(LagMatch { shift_s: 2.5, peak: 0.6, margin: 0.15 });
+        assert_eq!(provisional_offset(&window, 45.), Some(2.5));
+        assert_eq!(provisional_offset(&window, 600.), None);
+        window.hits[0].as_mut().unwrap().margin = 0.03;
+        assert_eq!(provisional_offset(&window, 45.), None);
+    }
+
+    #[test]
+    fn fast_offset_accepts_clean_shift_but_rejects_a_cut() {
+        let cues = synthetic_dialogue(77, 500, 1800.0);
+        let mut reference: Vec<_> = cues.iter().map(|&(a, b)| (a + 4.32, b + 4.32)).collect();
+        assert!(matches!(fast_offset(&cues, &reference, 1800.0, &[]),
+            Some(SyncPlan::Offset { offset_s, .. }) if (offset_s - 4.32).abs() < 0.001));
+        for r in &mut reference[100..] { r.0 += 17.; r.1 += 17.; }
+        assert!(fast_offset(&cues, &reference, 1800.0, &[]).is_none());
+    }
+
+    #[test]
+    #[allow(clippy::suboptimal_flops)]
+    fn normalizes_fps_before_a_commercial_cut() {
+        let cues = synthetic_dialogue(91, 900, 3600.0);
+        let rate = 25.0 / 23.976;
+        let reference: Vec<_> = cues.iter().map(|&(a, b)| {
+            let shift = if a < 1700.0 { 3.0 } else { 15.0 };
+            (a * rate + shift, b * rate + shift)
+        }).collect();
+        let windows: Vec<_> = (0..20).map(|i| {
+            let t = 90.0 + f64::from(i) * 170.0;
+            (t, rasterize_sub_mask(&reference, 1.0, t, (WIN_S / FRAME) as usize))
+        }).collect();
+        let plan = solve_from_envelopes(&cues, &windows, 30.0, 3700.0);
+        assert!(matches!(plan, SyncPlan::RateCuts { .. }), "{plan:?}");
+        for (t, shift) in [(300., 3.), (1400., 3.), (2000., 15.), (3100., 15.)] {
+            assert!((mapped(&plan, t) - (t * rate + shift)).abs() < 0.1, "{plan:?}");
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Edge keyless JSON batch (primary, exact 1:1 alignment) with a Google
 //! `clients5`/`gtx` fallback and a circuit breaker. TLS verification is the
 //! `util::client()` default. Adapted from the pre-`ec0fe1f` `translate.rs`
-//! (project code); local/LLM engines, memory and dual-sub are intentionally absent.
+//! (project code). Phrase cache entries are scoped to the source language.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -63,7 +63,7 @@ fn client() -> &'static reqwest::Client {
 const EDGE_AUTH_URL: &str = "https://edge.microsoft.com/translate/auth";
 const EDGE_TRANSLATE_URL: &str = "https://edge.microsoft.com/translate/translatetext";
 const EDGE_TOKEN_FALLBACK_TTL_SECS: u64 = 8 * 60;
-const GOOGLE_CONCURRENCY: usize = 4;
+const GOOGLE_CONCURRENCY: usize = 3;
 
 struct EdgeToken {
     token: String,
@@ -108,12 +108,20 @@ fn jwt_exp(token: &str) -> Option<u64> {
     val.get("exp").and_then(Value::as_u64)
 }
 
-async fn fetch_edge_token(force_refresh: bool) -> Result<String, String> {
+pub(crate) async fn prefetch_token() {
+    if !edge_open() {
+        let _ = fetch_edge_token(None).await;
+    }
+}
+
+async fn fetch_edge_token(rejected: Option<&str>) -> Result<String, String> {
+    static AUTH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = AUTH.lock().await;
     let now = unix_now();
-    if !force_refresh {
+    {
         if let Ok(guard) = edge_token_cache().lock() {
             if let Some(cached) = guard.as_ref() {
-                if cached.expires_at > now {
+                if cached.expires_at > now && Some(cached.token.as_str()) != rejected {
                     return Ok(cached.token.clone());
                 }
             }
@@ -159,20 +167,26 @@ async fn fetch_edge_token(force_refresh: bool) -> Result<String, String> {
     Ok(token)
 }
 
+fn edge_request(client: &reqwest::Client, sl: &str, tl: &str) -> reqwest::RequestBuilder {
+    let req = client.post(EDGE_TRANSLATE_URL)
+        .header(reqwest::header::USER_AGENT, UA)
+        .query(&[("to", tl), ("isEnterpriseClient", "false")]);
+    // Edge auto-detects when "from" is absent.
+    if sl == "auto" { req } else { req.query(&[("from", sl)]) }
+}
+
 async fn translate_batch_edge_once(
     lines: &[String],
     tl: &str,
+    sl: &str,
     token: Option<&str>,
 ) -> Result<Vec<String>, (u16, String)> {
-    let mut req = client()
-        .post(EDGE_TRANSLATE_URL)
-        .header(reqwest::header::USER_AGENT, UA);
+    let mut req = edge_request(client(), sl, tl);
     if let Some(token) = token {
         req = req.bearer_auth(token);
     }
     let resp = req
         .timeout(Duration::from_secs(8))
-        .query(&[("to", tl), ("isEnterpriseClient", "false")])
         .json(lines)
         .send()
         .await
@@ -207,15 +221,15 @@ async fn translate_batch_edge_once(
         .collect()
 }
 
-async fn translate_batch_edge(lines: &[String], tl: &str) -> Result<Vec<String>, String> {
+async fn translate_batch_edge(lines: &[String], tl: &str, sl: &str) -> Result<Vec<String>, String> {
     // The auth endpoint is optional: it answered 404 on 2026-12-13 while
     // translatetext accepted unauthenticated requests. Bearer only when issued.
-    let token = fetch_edge_token(false).await.ok();
-    match translate_batch_edge_once(lines, tl, token.as_deref()).await {
+    let token = fetch_edge_token(None).await.ok();
+    match translate_batch_edge_once(lines, tl, sl, token.as_deref()).await {
         Ok(v) => Ok(v),
         Err((401, e)) => {
-            let refreshed = fetch_edge_token(true).await.map_err(|_| e)?;
-            translate_batch_edge_once(lines, tl, Some(&refreshed))
+            let refreshed = fetch_edge_token(token.as_deref()).await.map_err(|_| e)?;
+            translate_batch_edge_once(lines, tl, sl, Some(&refreshed))
                 .await
                 .map_err(|(_, e)| e)
         }
@@ -272,22 +286,22 @@ where
     ))
 }
 
-async fn google_single_endpoint(text: &str, tl: &str, client_id: &str) -> Result<String, String> {
-    let resp = with_backoff(|| {
-        client()
-            .get("https://translate.googleapis.com/translate_a/single")
-            .header(reqwest::header::USER_AGENT, UA)
-            .timeout(Duration::from_secs(6))
-            .query(&[
-                ("client", client_id),
-                ("sl", "auto"),
-                ("tl", tl),
-                ("dt", "t"),
-                ("q", text),
-            ])
-            .send()
-    })
-    .await?;
+fn google_request(client: &reqwest::Client, sl: &str, tl: &str, client_id: &str, text: &str) -> reqwest::RequestBuilder {
+    client
+        .get("https://translate.googleapis.com/translate_a/single")
+        .header(reqwest::header::USER_AGENT, UA)
+        .timeout(Duration::from_secs(6))
+        .query(&[
+            ("client", client_id),
+            ("sl", sl),
+            ("tl", tl),
+            ("dt", "t"),
+            ("q", text),
+        ])
+}
+
+async fn google_single_endpoint(text: &str, tl: &str, sl: &str, client_id: &str) -> Result<String, String> {
+    let resp = with_backoff(|| google_request(client(), sl, tl, client_id, text).send()).await?;
     let body: Value = resp.json().await.map_err(|e| e.without_url().to_string())?;
     let out: String = body
         .get(0)
@@ -303,20 +317,21 @@ async fn google_single_endpoint(text: &str, tl: &str, client_id: &str) -> Result
     Ok(out)
 }
 
-async fn google_one(text: &str, tl: &str) -> Result<String, String> {
+async fn google_one(text: &str, tl: &str, sl: &str) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(String::new());
     }
-    match google_single_endpoint(text, tl, "gtx").await {
+    match google_single_endpoint(text, tl, sl, "gtx").await {
         Ok(out) => Ok(out),
-        Err(_) => google_single_endpoint(text, tl, "clients5").await,
+        Err(_) => google_single_endpoint(text, tl, sl, "clients5").await,
     }
 }
 
 async fn translate_batch_google(
     lines: &[String],
     tl: &str,
+    sl: &str,
     singles: &AtomicU64,
 ) -> Result<Vec<String>, String> {
     if lines.is_empty() {
@@ -336,7 +351,12 @@ async fn translate_batch_google(
         for (offset, line) in chunk.iter().enumerate() {
             let line = line.clone();
             let tl = tl.to_string();
-            set.spawn(async move { (base + offset, google_one(&line, &tl).await) });
+            let sl = sl.to_owned();
+            set.spawn(async move {
+                static REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(GOOGLE_CONCURRENCY);
+                let _permit = REQUESTS.acquire().await;
+                (base + offset, google_one(&line, &tl, &sl).await)
+            });
         }
         while let Some(joined) = set.join_next().await {
             match joined {
@@ -394,17 +414,18 @@ where
 async fn translate_batch_free_mt(
     lines: &[String],
     tl: &str,
+    sl: &str,
     singles: &AtomicU64,
 ) -> Result<Vec<String>, String> {
     let (res, tripped) = translate_with_fallback(
         lines,
         edge_open(),
-        || translate_batch_edge(lines, tl),
-        || translate_batch_google(lines, tl, singles),
+        || translate_batch_edge(lines, tl, sl),
+        || translate_batch_google(lines, tl, sl, singles),
     )
     .await;
     if let Some(secs) = tripped {
-        EDGE_OFF_UNTIL.store(unix_now() + secs, Ordering::Relaxed);
+        EDGE_OFF_UNTIL.fetch_max(unix_now() + secs, Ordering::Relaxed);
         tracing::warn!(
             cooldown_s = secs,
             "translate: edge failed, using Google MT for a while"
@@ -449,7 +470,7 @@ where
     tokio::select! {
         biased;
         _=cancel.changed()=>Err(String::new()),
-        r=translate_group(doc,group,lang,send)=>r,
+        r=translate_groups(doc,group,lang,send,group.len() > 6)=>r,
     }
 }
 
@@ -528,11 +549,69 @@ fn over_limit(err: &str) -> bool {
 /// One cue can hold many phrases (line breaks, tags), so what is sent at once
 /// is bounded by the phrases, not by the cues. `doc` changes only when all of
 /// it is answered; after a failure the answered part comes from the cache.
+#[cfg(test)]
 pub(crate) async fn translate_group<F, Fut>(
     doc: &mut SubDoc,
     ids: &[usize],
     lang: &str,
+    send: F,
+) -> Result<(), String>
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<Vec<String>, String>>,
+{
+    translate_groups(doc, ids, lang, send, false).await
+}
+
+fn speaker(line: &str) -> bool {
+    line.starts_with(['-', '–', '—']) || line.split_once(':').is_some_and(|(name, _)|
+        !name.is_empty() && name.len() <= 32 && name.chars().all(|c| c.is_alphabetic() || c == ' '))
+}
+
+fn unfinished(text: &str) -> bool {
+    !text.ends_with(['.', '!', '?', '…', '"', '”', '。', '？', '！'])
+}
+
+fn join_cue(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !out.is_empty() {
+            let previous = out.rsplit('\n').next().unwrap_or_default();
+            let keep_break = speaker(line) || !unfinished(previous)
+                || (speaker(previous) && line.starts_with(char::is_uppercase))
+                || line.starts_with("<t") || previous.ends_with('>');
+            out.push(if keep_break { '\n' } else { ' ' });
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+// Split only at a word boundary. The original speaker and markup slots never
+// move between cues, even when the translator reorders the words.
+fn split_near(text: &str, ratio: f64) -> Option<(&str, &str)> {
+    let target = (text.chars().count() as f64 * ratio).round() as usize;
+    let (_, (i, _)) = text.char_indices().enumerate()
+        .filter(|(_, (_, c))| *c == ' ')
+        .min_by_key(|(n, _)| n.abs_diff(target))?;
+    Some((text[..i].trim_end(), text[i..].trim_start()))
+}
+
+fn balanced(text: String) -> String {
+    if text.chars().count() > 42 && !text.contains(['\n', '<']) && !speaker(&text) {
+        if let Some((left, right)) = split_near(&text, 0.5) {
+            return format!("{left}\n{right}");
+        }
+    }
+    text
+}
+
+async fn translate_groups<F, Fut>(
+    doc: &mut SubDoc,
+    ids: &[usize],
+    lang: &str,
     mut send: F,
+    parallel: bool,
 ) -> Result<(), String>
 where
     F: FnMut(Vec<String>) -> Fut,
@@ -541,9 +620,34 @@ where
     let mut parts = Vec::<String>::new();
     let mut slots = Vec::new();
     let mut ranges = Vec::new();
-    for &idx in ids {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut groups = Vec::new();
+    let mut remaining = ids.iter().copied().peekable();
+    while let Some(idx) = remaining.next() {
         let start = parts.len();
-        let mut rest = doc.cues[idx].anchor.translatable.as_str();
+        let cue = &doc.cues[idx];
+        let mut joined = join_cue(&cue.anchor.translatable);
+        let mut pair = None;
+        if let Some(&next) = remaining.peek().filter(|&&next| next == idx + 1) {
+            let other = &doc.cues[next];
+            let tail = join_cue(&other.anchor.translatable);
+            let plain = |s: &str| !s.is_empty() && !speaker(s) && !s.contains(['<', '\n', '\u{a0}'])
+                && s.chars().count() <= 48 && s.chars().any(char::is_alphabetic);
+            if plain(&joined) && plain(&tail) && unfinished(&joined)
+                && tail.starts_with(char::is_lowercase)
+                && (cue.end_ms..=cue.end_ms.saturating_add(750)).contains(&other.start_ms)
+            {
+                let ratio = joined.chars().count() as f64 / (joined.chars().count() + tail.chars().count()) as f64;
+                pair = Some((next, ratio));
+                remaining.next();
+                joined.push(' ');
+                joined.push_str(&tail);
+            }
+        }
+        groups.push((idx, pair));
+        let mut rest = joined.as_str();
         while !rest.is_empty() {
             if rest.starts_with(['<', '\n', '\u{a0}']) {
                 let n = if rest.starts_with('<') {
@@ -573,7 +677,7 @@ where
             }
             let at = phrase.as_ptr() as usize - raw.as_ptr() as usize;
             parts.push(raw[..at].into());
-            let key = (phrase.to_string(), format!("{lang}:tr:v2"));
+            let key = (phrase.to_string(), format!("{lang}:tr:v3"));
             if let Some(hit) = cache_get(&key) {
                 parts.push(hit);
             } else {
@@ -595,50 +699,139 @@ where
     });
     let lines: Vec<String> = slots.iter().map(|(_, k)| format!("{prefix}{}", k.0)).collect();
     let view: Vec<_> = lines.iter().map(String::as_str).enumerate().collect();
-    let mut queue: VecDeque<Vec<_>> = plan_batches(&view)
-        .into_iter()
-        .map(|b| b.into_iter().map(|i| slots[i].clone()).collect())
-        .collect();
-    let mut any = queue.is_empty();
-    while let Some(mut group) = queue.pop_front() {
-        let lines = group.iter().enumerate().map(|(i, (_, k))| format!("[{}] {}", i + 1, k.0)).collect();
-        let result = match send(lines).await {
-            Ok(v) => v,
-            Err(e) if group.len() > 1 && over_limit(&e) => {
-                let rest = group.split_off(group.len() / 2);
-                queue.push_front(rest);
-                queue.push_front(group);
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        let resolved = resolve_translated_lines(&result, group.len());
-        let good = resolved.iter().any(Option::is_some);
-        // A lone bad line stays as it was; a whole bad answer is a failure.
-        if !good && group.len() > 1 {
-            return Err("invalid translation".into());
+    let limit = if parallel { slots.len().div_ceil(3).clamp(6, BATCH_LINES) } else { BATCH_LINES };
+    let mut queue = VecDeque::new();
+    for batch in plan_batches(&view) {
+        for chunk in batch.chunks(limit) {
+            queue.push_back(chunk.iter().map(|&i| slots[i].clone()).collect::<Vec<_>>());
         }
-        any |= good;
-        for ((slot, key), maybe) in group.into_iter().zip(resolved) {
-            if let Some(text) = maybe {
-                parts[slot].clone_from(&text);
-                cache_put(key, text);
-            } else {
-                parts[slot] = key.0;
+    }
+    let mut any = queue.is_empty();
+    while !queue.is_empty() {
+        let count = queue.len().min(if parallel { 3 } else { 1 });
+        let requests = queue.drain(..count).map(|group| {
+            let lines = group.iter().enumerate().map(|(i, (_, k))| format!("[{}] {}", i + 1, k.0)).collect();
+            let reply = send(lines);
+            async move { (group, reply.await) }
+        }).collect();
+        for (mut group, reply) in crate::services::smartskip::online::join_all(requests).await {
+            let result = match reply {
+                Ok(v) => v,
+                Err(e) if group.len() > 1 && over_limit(&e) => {
+                    let rest = group.split_off(group.len() / 2);
+                    queue.push_front(rest);
+                    queue.push_front(group);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let resolved = resolve_translated_lines(&result, group.len());
+            let good = resolved.iter().any(Option::is_some);
+            if !good && group.len() > 1 {
+                return Err("invalid translation".into());
+            }
+            any |= good;
+            for ((slot, key), maybe) in group.into_iter().zip(resolved) {
+                if let Some(text) = maybe {
+                    parts[slot].clone_from(&text);
+                    cache_put(key, text);
+                } else {
+                    parts[slot] = key.0;
+                }
             }
         }
     }
     if !any {
         return Err("invalid translation".into());
     }
-    for (&idx, r) in ids.iter().zip(ranges) {
-        doc.cues[idx].text = parts[r].concat();
+    for ((idx, pair), r) in groups.into_iter().zip(ranges) {
+        let text = parts[r].concat();
+        if let Some((next, ratio)) = pair {
+            if let Some((left, right)) = split_near(&text, ratio) {
+                doc.cues[idx].text = balanced(left.to_owned());
+                doc.cues[next].text = balanced(right.to_owned());
+            } else {
+                // A single Turkish word can cover both fragments.
+                doc.cues[idx].text.clone_from(&text);
+                doc.cues[next].text = text;
+            }
+        } else {
+            doc.cues[idx].text = balanced(text);
+        }
     }
     Ok(())
 }
 
 pub(crate) async fn batch(lines: Vec<String>, singles: &AtomicU64) -> Result<Vec<String>, String> {
-    translate_batch_free_mt(&lines, "tr", singles).await
+    batch_from(lines, singles, "auto").await
+}
+
+pub(crate) fn source_language(lang: &str) -> String {
+    crate::util::lang_code(lang)
+        .filter(|code| code.bytes().all(|b| b.is_ascii_lowercase()))
+        .unwrap_or_else(|| "auto".into())
+}
+
+pub(crate) async fn batch_from(lines: Vec<String>, singles: &AtomicU64, lang: &str) -> Result<Vec<String>, String> {
+    let sl = source_language(lang);
+    if lines.iter().any(|line| parse_numbered_prefix(line).is_none()) {
+        return translate_batch_free_mt(&lines, "tr", &sl, singles).await;
+    }
+    let dir = crate::bridge::subfiles::cache_dir().join("auto_tr_trans");
+    let paths = lines.iter().map(|line| {
+        let text = parse_numbered_prefix(line).map_or(line.as_str(), |(_, t)| t);
+        phrase_path(&dir, &sl, text)
+    }).collect::<Vec<_>>();
+    let (paths, mut hits) = tokio::task::spawn_blocking(move || {
+        let hits = paths.iter().map(|p| read_phrase(p)).collect::<Vec<_>>();
+        (paths, hits)
+    }).await.map_err(|_| "cache read")?;
+    let mut missing = Vec::new();
+    let mut request = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if hits[i].is_none() {
+            missing.push(i);
+            let text = parse_numbered_prefix(line).map_or(line.as_str(), |(_, t)| t);
+            request.push(format!("[{}] {text}", missing.len()));
+        }
+    }
+    if !request.is_empty() {
+        let result = translate_batch_free_mt(&request, "tr", &sl, singles).await?;
+        let mut writes = Vec::new();
+        for (idx, value) in missing.into_iter().zip(resolve_translated_lines(&result, request.len())) {
+            if let Some(text) = value {
+                writes.push((paths[idx].clone(), text.clone()));
+                hits[idx] = Some(text);
+            }
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            for (path, text) in writes { write_phrase(&path, &text); }
+        }).await;
+    }
+    Ok(hits.into_iter().enumerate().map(|(i, text)|
+        format!("[{}] {}", i + 1, text.unwrap_or_default())).collect())
+}
+
+fn phrase_path(dir: &std::path::Path, sl: &str, text: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("mt3\0{sl}\0tr\0{text}").as_bytes());
+    dir.join(format!("{digest:x}.mt"))
+}
+
+fn read_phrase(path: &std::path::Path) -> Option<String> {
+    if path.metadata().ok()?.len() > 16_384 { return None; }
+    std::fs::read_to_string(path).ok().filter(|s| is_valid_translated_line(s))
+}
+
+fn write_phrase(path: &std::path::Path, text: &str) {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    if !is_valid_translated_line(text) { return; }
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() { return; }
+    let tmp = path.with_extension(format!("{}.{}.part", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed)));
+    if std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)).is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
 }
 
 #[cfg(test)]
@@ -695,6 +888,97 @@ mod tests {
         let r = rt.block_on(translate_doc_with(&mut doc, &[0, 2], "en", rx, fake));
         assert_eq!(r, Err(String::new()));
         assert!(!doc.render().contains("Merhaba"));
+    }
+
+    #[tokio::test]
+    async fn source_language_reaches_both_request_builders() {
+        let client = reqwest::Client::new();
+        for (lang, edge, google) in [("eng", Some("en"), "en"), ("und", None, "auto")] {
+            let sl = source_language(lang);
+            let a = edge_request(&client, &sl, "tr").build().unwrap();
+            let b = google_request(&client, &sl, "tr", "gtx", "No.").build().unwrap();
+            let query = |r: &reqwest::Request, key: &str| r.url().query_pairs()
+                .find(|(k, _)| k.as_ref() == key).map(|(_, v)| v.into_owned());
+            assert_eq!(query(&a, "from").as_deref(), edge);
+            assert_eq!(query(&b, "sl").as_deref(), Some(google));
+        }
+    }
+
+    #[test]
+    fn language_and_sentence_boundaries() {
+        assert_eq!(source_language("eng"), "en");
+        assert_eq!(source_language("en-US"), "en");
+        assert_eq!(source_language("und"), "auto");
+        assert_eq!(source_language(""), "auto");
+        assert_eq!(join_cue("If you really\nwant to leave."), "If you really want to leave.");
+        assert_eq!(join_cue("- No.\n  - Wait!"), "- No.\n- Wait!");
+        assert_eq!(join_cue("- I know\n- you do"), "- I know\n- you do");
+        assert_eq!(balanced("Bir iki üç dört beş altı yedi sekiz dokuz on".into()).lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn ass_and_srt_markup_survive_joined_lines() {
+        let ass = ASS.replace("Bye\\Nnow", "{\\an8}{\\i1}Stay\\Nwith me.{\\i0}");
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\n<i><b>Stay\nwith me.</b></i>\n";
+        for (fmt, body, idx, expected) in [
+            ("ass", ass.as_str(), 2, "{\\an8}{\\i1}Benimle kal.{\\i0}"),
+            ("srt", srt, 0, "<i><b>Benimle kal.</b></i>"),
+        ] {
+            let mut doc = SubDoc::parse_str(body, Some(fmt)).unwrap();
+            translate_group(&mut doc, &[idx], fmt, |lines| async move {
+                assert_eq!(lines, ["[1] Stay with me."]);
+                Ok(vec!["[1] Benimle kal.".into()])
+            }).await.unwrap();
+            assert!(doc.render().contains(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn connected_cues_keep_both_intervals_and_speakers() {
+        let mut doc = SubDoc::parse_str("1\n00:00:01,000 --> 00:00:02,000\nIf you\nwant\n\n2\n00:00:02,100 --> 00:00:03,000\nto go.\n\n3\n00:00:03,100 --> 00:00:04,000\n- No!\n- Wait!\n", None).unwrap();
+        translate_group(&mut doc, &[2, 0, 1], "context-test", |lines| async move {
+            assert_eq!(lines, ["[1] If you want to go.", "[2] No!", "[3] Wait!"]);
+            Ok(vec!["[1] Gitmek istiyorsan.".into(), "[2] Hayır!".into(), "[3] Bekle!".into()])
+        }).await.unwrap();
+        assert_eq!(doc.cues.len(), 3);
+        assert_eq!((doc.cues[0].end_ms, doc.cues[1].start_ms), (2000, 2100));
+        assert_eq!(doc.cues[0].text, "Gitmek");
+        assert_eq!(doc.cues[1].text, "istiyorsan.");
+        assert_eq!(doc.cues[2].text, "- Hayır!\n- Bekle!");
+    }
+
+    #[tokio::test]
+    async fn parallel_batches_commit_in_order_after_reverse_completion() {
+        let mut doc = many_lines("Parallel", false);
+        let mut calls = 0;
+        let (_tx, rx) = watch::channel(false);
+        let barrier = tokio::sync::Barrier::new(3);
+        translate_doc_with(&mut doc, &[0,1,2,3,4,5,6,7,8], "parallel-test", rx, |lines| {
+            calls += 1;
+            let (n, gate) = (calls, &barrier);
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), gate.wait()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(4-n)).await;
+                Ok(lines.into_iter().map(|s| s.replace("Parallel", "Sıra")).collect())
+            }
+        }).await.unwrap();
+        assert_eq!(calls, 3);
+        for i in 0..9 {
+            assert!(doc.cues[i].text.contains(&format!("Sıra one {i}")));
+        }
+    }
+
+    #[test]
+    fn persisted_phrases_are_content_and_language_scoped() {
+        let dir = std::env::temp_dir().join(format!("ts-mt3-{}-{}", std::process::id(), unix_now()));
+        let path = phrase_path(&dir, "en", "Wait.");
+        write_phrase(&path, "Bekle.");
+        assert_eq!(read_phrase(&path).as_deref(), Some("Bekle."));
+        assert!(read_phrase(&phrase_path(&dir, "de", "Wait.")).is_none());
+        assert!(read_phrase(&phrase_path(&dir, "en", "Stay.")).is_none());
+        std::fs::write(&path, "<b>bad</b>").unwrap();
+        assert!(read_phrase(&path).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -827,7 +1111,7 @@ mod tests {
             .build()
             .unwrap();
         let mut doc = SubDoc::parse_str(
-            "1\n00:00:01,000 --> 00:00:02,000\nAlpha line\nBeta line\n",
+            "1\n00:00:01,000 --> 00:00:02,000\nAlpha line.\nBeta line\n",
             None,
         )
         .unwrap();
@@ -898,7 +1182,7 @@ mod tests {
         let input = vec!["Hello world".to_string()];
 
         let edge_res = rt
-            .block_on(translate_batch_edge(&input, "tr"))
+            .block_on(translate_batch_edge(&input, "tr", "en"))
             .expect("Edge translate (Bearer when auth issues one) must succeed");
         assert_eq!(edge_res.len(), 1);
         let edge_tr = edge_res[0].to_lowercase();
@@ -909,7 +1193,7 @@ mod tests {
 
         let budget = AtomicU64::new(4);
         let google_res = rt
-            .block_on(translate_batch_google(&input, "tr", &budget))
+            .block_on(translate_batch_google(&input, "tr", "en", &budget))
             .expect("Google fallback must succeed");
         assert_eq!(google_res.len(), 1);
         let google_tr = google_res[0].to_lowercase();

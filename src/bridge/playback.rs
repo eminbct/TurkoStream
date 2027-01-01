@@ -814,11 +814,54 @@ fn issue_relative(ui: &MainWindow, mpv: &MpvPlayer, delta: f64) {
 }
 
 /// Volume ceiling: 200 % when boost is on, else 100 %.
+const fn volume_limit(enabled: bool) -> f32 {
+    if enabled { 200.0 } else { 100.0 }
+}
+
 pub(crate) fn max_volume(app_state: &Arc<AppState>) -> f32 {
-    if app_state.with(|s, _| s.volume_boost).unwrap_or(false) { 200.0 } else { 100.0 }
+    volume_limit(app_state.with(|s, _| s.volume_boost).unwrap_or(false))
+}
+
+pub(crate) fn bounded_volume(volume: f64, enabled: bool) -> f64 {
+    volume.clamp(0.0, f64::from(volume_limit(enabled)))
+}
+
+pub(crate) fn apply_volume_limit(mpv: &MpvPlayer, enabled: bool) {
+    mpv.set("volume-max", f64::from(volume_limit(enabled))).log_err("set volume-max");
+}
+
+// Muting sends zero to mpv. Limit the restore level without writing it to
+// the player until unmute, and never raise the level when enabling boost.
+fn boost_level(current: f32, muted: bool, enabled: bool) -> (f32, Option<f64>) {
+    let level = current.clamp(0.0, volume_limit(enabled));
+    (level, (!muted && level.total_cmp(&current).is_ne()).then_some(f64::from(level)))
+}
+
+pub(crate) fn set_volume_boost(ui: &MainWindow, mpv: &MpvState, app: &AppState, enabled: bool) {
+    let Ok(default) = app.with(|s, _| {
+        let default = bounded_volume(s.volume, enabled);
+        if s.volume_boost != enabled || s.volume.total_cmp(&default).is_ne() {
+            s.volume_boost = enabled;
+            s.volume = default;
+            s.save().log_err("save volume boost");
+        }
+        default
+    }) else { return };
+    let (level, write) = boost_level(ui.get_volume(), ui.get_muted(), enabled);
+    if let Ok(m) = mpv.get() {
+        if let Some(value) = write {
+            PlaybackService::set_volume(m, value).log_err("limit volume");
+        }
+        apply_volume_limit(m, enabled);
+    }
+    ui.set_volume(level);
+    ui.set_def_volume(default as f32);
+    ui.set_max_volume(volume_limit(enabled));
+    ui.set_volume_boost(enabled);
 }
 
 fn set_volume(ui: &MainWindow, mpv_state: &Arc<MpvState>, vol: f32) {
+    let vol = vol.clamp(0.0, ui.get_max_volume());
     ui.set_volume(vol);
     ui.set_muted(vol == 0.0);
     if let Ok(mpv) = mpv_state.get() {
@@ -951,6 +994,9 @@ pub(crate) fn toggle_pause(ui: &MainWindow, mpv: &MpvPlayer) {
 }
 
 pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>) {
+    if let Ok(enabled) = app_state.with(|s, _| s.volume_boost) {
+        set_volume_boost(ui, mpv_state, app_state, enabled);
+    }
     ui.on_toggle_pause({
         let (ui_w, mpv) = (ui.as_weak(), mpv_state.clone());
         move || { if let (Some(ui), Ok(m)) = (ui_w.upgrade(), mpv.get()) { toggle_pause(&ui, m); } }
@@ -1084,6 +1130,34 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
             if let Some(ui) = ui_w.upgrade() { ui.set_sleep_min(0); ui.set_sleep_remaining(String::new().into()); }
         }
     });
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+
+    #[test]
+    fn enabling_boost_preserves_the_level() {
+        for v in [0.0, 36.5, 100.0, 175.0] {
+            assert_eq!(bounded_volume(v, true), v);
+        }
+        assert_eq!(bounded_volume(205.0, true), 200.0);
+        assert_eq!(boost_level(78.0, false, true), (78.0, None));
+    }
+
+    #[test]
+    fn mute_stays_silent_while_the_restore_level_is_capped() {
+        assert_eq!(boost_level(180.0, true, false), (100.0, None));
+        assert_eq!(boost_level(180.0, false, false), (100.0, Some(100.0)));
+        assert_eq!(boost_level(66.0, true, true), (66.0, None));
+    }
+
+    #[test]
+    fn disabling_boost_caps_saved_and_live_levels() {
+        for (v, expected) in [(-5.0, 0.0), (0.0, 0.0), (71.0, 71.0), (175.0, 100.0)] {
+            assert_eq!(bounded_volume(v, false), expected);
+        }
+    }
 }
 
 #[cfg(test)]

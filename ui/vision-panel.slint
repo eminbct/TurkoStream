@@ -44,6 +44,7 @@ export global MotionState {
     // Status: target and measured kept apart.
     in-out property <bool> active;
     in-out property <bool> verified;
+    in-out property <string> rate-summary;
     in-out property <string> source: "—";
     in-out property <string> target: "Orijinal";
     in-out property <string> gpu: "—";
@@ -71,9 +72,9 @@ component VChip {
     ta := TouchArea { enabled: root.enabled; mouse-cursor: root.enabled ? pointer : default; clicked => { root.clicked(); } }
     Rectangle {
         border-radius: 14px;
-        background: root.active ? #ffffff29 : (ta.has-hover ? #ffffff17 : #ffffff0a);
+        background: root.active ? Theme.brand-soft : (ta.has-hover ? #ffffff17 : #ffffff0a);
         border-width: 1px;
-        border-color: root.active ? Theme.accent.with-alpha(0.55) : #ffffff12;
+        border-color: root.active ? Theme.brand.with-alpha(0.48) : #ffffff12;
         transform-scale: ta.pressed ? Ts.press-scale : 1;
         animate transform-scale { duration: Ts.d-press; }
         animate background, border-color { duration: Ts.d-selection; }
@@ -81,7 +82,7 @@ component VChip {
     FocusTarget { enabled: root.enabled; gap: 0px; hit => { root.clicked(); } }
     t := Text {
         text: root.label;
-        color: root.active ? #f2efea : #f2efeaa6;
+        color: root.active ? Theme.brand : #f2efeaa6;
         font-size: 11.5px;
         font-weight: 600;
         horizontal-alignment: center;
@@ -93,15 +94,20 @@ component Heading inherits Text {
     color: #f2efea73;
     font-size: 11px;
     font-weight: 600;
-    height: 22px;
+    height: 18px;
     vertical-alignment: center;
 }
 
 component Stat {
     in property <string> label;
     in property <string> value;
-    height: 19px;
+    in property <bool> live;
+    height: 17px;
     HorizontalLayout {
+        if root.live: VerticalLayout {
+            width: 11px; alignment: center;
+            Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: Theme.brand; }
+        }
         Text { text: root.label; color: #f2efea80; font-size: 11.5px; vertical-alignment: center; }
         Text {
             text: root.value;
@@ -119,24 +125,23 @@ component Hint inherits Text {
 }
 
 export component VisionPanel inherits SidePanel {
-    in property <length> max-body: 520px;
+    // SidePanel header, pinned master row and the scroll body's natural size.
+    property <length> master-height: 44px;
+    preferred-height: 40px + root.master-height + body.preferred-height;
     /// The player knows other sources of this video.
     in property <bool> has-sources;
     callback open-sources;
-    heading: "Vision ve Motion";
+    heading: "Vision & Motion";
     panel-width: 360px;
 
-    // Master switch is pinned ABOVE the scroll body and uses fixed-width Switch
-    // geometry so toggling Vision ON/OFF never shifts the button size, position,
-    // or hitbox under the pointer as status rows below appear or disappear.
     HorizontalLayout {
         padding-left: 14px; padding-right: 14px; padding-top: 2px; padding-bottom: 8px;
-        height: 44px;
+        height: root.master-height;
         spacing: 10px;
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 1;
-            Text { text: "Görüntü ve ses iyileştirme"; color: #f2efeae6; font-size: 13px; font-weight: 600; }
+            Text { text: "Görüntü ve Ses İyileştirme"; color: #f2efeae6; font-size: 13px; font-weight: 600; }
             Text { text: "E tuşu: orijinal ↔ iyileştirilmiş"; color: #f2efea73; font-size: 10.5px; }
         }
         VerticalLayout {
@@ -146,13 +151,11 @@ export component VisionPanel inherits SidePanel {
         }
     }
 
-    VScroll {
-        max-height: max(120px, root.max-body - 44px);
+    body := VScroll {
+        min-height: 0px;
         VerticalLayout {
             padding-left: 14px; padding-right: 14px; padding-bottom: 12px;
-            spacing: 6px;
-
-            Heading { text: "Profil"; }
+            spacing: Ts.space-1;
             HorizontalLayout {
                 spacing: 6px;
                 VChip { label: "Orijinal"; active: !VisionState.enabled || VisionState.profile == "original"; clicked => { VisionState.set("profile", "original"); } }
@@ -162,7 +165,7 @@ export component VisionPanel inherits SidePanel {
                 spacing: 6px;
                 VChip { label: "Performans"; active: VisionState.enabled && VisionState.profile == "performance"; clicked => { VisionState.set("profile", "performance"); } }
                 VChip { label: "Dengeli"; active: VisionState.enabled && VisionState.profile == "balanced"; clicked => { VisionState.set("profile", "balanced"); } }
-                VChip { label: "Yüksek kalite"; active: VisionState.enabled && VisionState.profile == "quality"; clicked => { VisionState.set("profile", "quality"); } }
+                VChip { label: "Yüksek Kalite"; active: VisionState.enabled && VisionState.profile == "quality"; clicked => { VisionState.set("profile", "quality"); } }
             }
 
             // What is actually running, and on what.
@@ -172,29 +175,15 @@ export component VisionPanel inherits SidePanel {
                 border-width: 1px;
                 border-color: #ffffff0f;
                 VerticalLayout {
-                    padding: 10px;
-                    spacing: 2px;
-                    Stat { label: "Etkin"; value: VisionState.active; }
+                    padding: Ts.space-2;
+                    spacing: 1px;
+                    Stat { label: "Etkin"; value: VisionState.active; live: VisionState.enabled && VisionState.active != "Orijinal"; }
                     if VisionState.tier != "": Stat { label: "Akıllı kademe"; value: VisionState.tier; }
                     Stat { label: "Kaynak"; value: VisionState.source; }
                     Stat { label: "Ekran alanı"; value: VisionState.output; }
-                    if VisionState.gpu != "" && VisionState.advanced: Stat { label: "İşleme"; value: VisionState.gpu; }
                     if VisionState.note != "": Hint { text: VisionState.note; }
                 }
             }
-
-            Heading { text: "Akıllı ses"; }
-            HorizontalLayout {
-                spacing: 6px;
-                VChip { label: "Orijinal"; active: !VisionState.enabled || VisionState.audio == "original"; clicked => { VisionState.set("audio", "original"); } }
-                VChip { label: "Diyalog"; active: VisionState.enabled && VisionState.audio == "dialog_light"; clicked => { VisionState.set("audio", "dialog_light"); } }
-            }
-            HorizontalLayout {
-                spacing: 6px;
-                VChip { label: "Güçlü diyalog"; active: VisionState.enabled && VisionState.audio == "dialog_strong"; clicked => { VisionState.set("audio", "dialog_strong"); } }
-                VChip { label: "Gece modu"; active: VisionState.enabled && VisionState.audio == "night"; clicked => { VisionState.set("audio", "night"); } }
-            }
-            if VisionState.audio-note != "": Hint { text: VisionState.audio-note; }
 
             Heading { text: "Motion · Ara kare üretimi"; }
             HorizontalLayout {
@@ -209,24 +198,20 @@ export component VisionPanel inherits SidePanel {
             if MotionState.other-source && root.has-sources: HorizontalLayout {
                 VChip { label: "Kaynak Değiştir"; clicked => { root.open-sources(); } }
             }
-            if MotionState.active && !VisionState.advanced: Hint { text: "\{MotionState.source} → \{MotionState.target}"; }
-            if VisionState.advanced: Rectangle {
-                border-radius: 10px;
-                background: #ffffff0a;
-                border-width: 1px;
-                border-color: #ffffff0f;
-                VerticalLayout {
-                    padding: 10px;
-                    spacing: 2px;
-                    Stat { label: "Kaynak FPS"; value: MotionState.source; }
-                    Stat { label: MotionState.spare ? "Hedef (ekran)" : "Hedef (2×)"; value: MotionState.target; }
-                    if !MotionState.spare: Stat { label: "Filtre çıkışı"; value: MotionState.measured; }
-                    Stat { label: "GPU"; value: MotionState.gpu; }
-                    Stat { label: "Motion"; value: MotionState.active ? MotionState.backend : "Kapalı"; }
-                    if MotionState.active && MotionState.verified: Stat { label: "Durum"; value: "Doğrulandı"; }
-                    if !MotionState.spare: Hint { text: "Filtre çıkışı mpv’nin kare zamanlarına dayanır. Ekranda sunulan kare sayısı ölçülmüyor."; }
-                }
+            if MotionState.active && MotionState.rate-summary != "": Hint { text: MotionState.rate-summary; }
+
+            Heading { text: "Akıllı Ses"; }
+            HorizontalLayout {
+                spacing: 6px;
+                VChip { label: "Orijinal"; active: !VisionState.enabled || VisionState.audio == "original"; clicked => { VisionState.set("audio", "original"); } }
+                VChip { label: "Diyalog"; active: VisionState.enabled && VisionState.audio == "dialog_light"; clicked => { VisionState.set("audio", "dialog_light"); } }
             }
+            HorizontalLayout {
+                spacing: 6px;
+                VChip { label: "Güçlü diyalog"; active: VisionState.enabled && VisionState.audio == "dialog_strong"; clicked => { VisionState.set("audio", "dialog_strong"); } }
+                VChip { label: "Gece modu"; active: VisionState.enabled && VisionState.audio == "night"; clicked => { VisionState.set("audio", "night"); } }
+            }
+            if VisionState.audio-note != "": Hint { text: VisionState.audio-note; }
 
             adv := TouchArea {
                 height: 30px;
@@ -238,6 +223,25 @@ export component VisionPanel inherits SidePanel {
                     Text { text: VisionState.advanced ? "−" : "+"; color: #f2efeac0; font-size: 15px; vertical-alignment: center; }
                 }
             }
+            if VisionState.advanced: Rectangle {
+                border-radius: 10px;
+                background: #ffffff0a;
+                border-width: 1px;
+                border-color: #ffffff0f;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 2px;
+                    if VisionState.gpu != "": Stat { label: "İşleme"; value: VisionState.gpu; }
+                    Stat { label: "Kaynak FPS"; value: MotionState.source; }
+                    Stat { label: MotionState.spare ? "Hedef (ekran)" : "Hedef (2×)"; value: MotionState.target; }
+                    if !MotionState.spare: Stat { label: "Filtre çıkışı"; value: MotionState.measured; }
+                    Stat { label: "GPU"; value: MotionState.gpu; }
+                    Stat { label: "Motion"; value: MotionState.active ? MotionState.backend : "Kapalı"; }
+                    if MotionState.active && MotionState.verified: Stat { label: "Durum"; value: "Doğrulandı"; live: true; }
+                    if !MotionState.spare: Hint { text: "Filtre çıkışı mpv’nin kare zamanlarına dayanır. Ekranda sunulan kare sayısı ölçülmüyor."; }
+                }
+            }
+
             if VisionState.advanced: VerticalLayout {
                 spacing: 6px;
                 Heading { text: "Büyütme algoritması"; }

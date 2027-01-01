@@ -22,6 +22,7 @@ const ONLINE: Duration = Duration::from_secs(12);
 /// How long a lost host is looked for.
 const LOST: Duration = Duration::from_secs(45);
 const PING: Duration = Duration::from_secs(10);
+const HEARTBEAT: Duration = Duration::from_secs(35);
 /// The first ones come close together, to know the clock soon.
 const FIRST_PINGS: u32 = 5;
 const FIRST_PING: Duration = Duration::from_millis(300);
@@ -73,7 +74,7 @@ pub fn check_relay(text: &str) -> Result<String, PartyError> {
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
     };
-    let ok = (url.scheme() == "https" || (url.scheme() == "http" && here)) && url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none();
+    let ok = (url.scheme() == "https" || (url.scheme() == "http" && here)) && url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none() && url.path() == "/";
     let url = String::from(url);
     if ok && url.len() < 200 { Ok(url) } else { Err(PartyError::BadRelay) }
 }
@@ -156,14 +157,15 @@ impl Door {
         let conn = timeout(DIAL, self.ep.connect(self.to.clone(), ALPN)).await.map_err(|_| gone)?.map_err(|_| gone)?;
         let hello = async {
             let (mut send, mut recv) = conn.open_bi().await.ok()?;
-            let join = Msg::Join { display_name: self.name.clone(), app_version: self.app.clone(), secret: self.secret.clone() };
+            let join = Msg::Join { display_name: self.name.clone(), app_version: self.app.clone(), secret: self.secret.clone(), capabilities: crate::proto::SCHEDULED };
             write(&mut send, join).await.ok()?;
             let first = read(&mut recv).await.ok()??;
             Some((send, recv, first))
         };
         let (send, recv, first) = timeout(HELLO, hello).await.ok().flatten().ok_or(gone)?;
         match first {
-            Msg::Welcome { .. } => Ok(Line { peer: PeerId(*conn.remote_id().as_bytes()), conn, send, recv, first }),
+            Msg::Welcome { host, ref members, .. } if host.0 == *conn.remote_id().as_bytes()
+                && members.iter().any(|m| m.id.0 == *self.ep.id().as_bytes()) => Ok(Line { peer: PeerId(*conn.remote_id().as_bytes()), conn, send, recv, first }),
             Msg::Refused { why } => Err(match why {
                 Refusal::Secret => PartyError::WrongCode,
                 Refusal::Full => PartyError::Full,
@@ -178,7 +180,7 @@ impl Door {
         let end = Instant::now() + LOST;
         let mut rest = Duration::from_secs(1);
         let r = loop {
-            match self.dial().await {
+            match tokio::time::timeout_at(end.into(), self.dial()).await.unwrap_or(Err(PartyError::Unreachable)) {
                 Err(PartyError::Unreachable) if Instant::now() + rest < end => {
                     tokio::time::sleep(rest).await;
                     rest = (rest * 2).min(Duration::from_secs(8));
@@ -206,7 +208,7 @@ async fn greet(inc: Incoming, back: UnboundedSender<Net>) {
 enum Net {
     Greeted(Option<Box<Line>>),
     Dialed(Result<Box<Line>, PartyError>),
-    Msg(PeerId, u64, Msg),
+    Msg(PeerId, u64, Msg, Instant),
     Gone(PeerId, u64),
     Placed(Place),
 }
@@ -214,13 +216,20 @@ enum Net {
 struct Link {
     id: u64,
     out: mpsc::Sender<Msg>,
+    heartbeat: Instant,
     writer: JoinHandle<()>,
     reader: JoinHandle<()>,
 }
 
-async fn send_all(conn: Connection, mut send: SendStream, mut rx: mpsc::Receiver<Msg>) {
-    while let Some(m) = rx.recv().await {
-        if write(&mut send, m).await.is_err() {
+async fn send_all(epoch: Instant, conn: Connection, mut send: SendStream, mut rx: mpsc::Receiver<Msg>) {
+    while let Some(mut m) = rx.recv().await {
+        let stamp = || u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &mut m {
+            Msg::Ping { t0_ms } => *t0_ms = stamp(),
+            Msg::Pong { sent_ms, .. } => *sent_ms = Some(stamp()),
+            _ => {}
+        }
+        if !matches!(timeout(HELLO, write(&mut send, m)).await, Ok(Ok(()))) {
             break;
         }
     }
@@ -240,7 +249,7 @@ async fn read_all(peer: PeerId, id: u64, mut recv: RecvStream, back: UnboundedSe
             break;
         }
         if let Some(m) = m {
-            if back.send(Net::Msg(peer, id, m)).is_err() {
+            if back.send(Net::Msg(peer, id, m, now)).is_err() {
                 return;
             }
         }
@@ -271,6 +280,7 @@ struct Actor {
     commands: UnboundedReceiver<Command>,
     events: UnboundedSender<Event>,
     net: (UnboundedSender<Net>, UnboundedReceiver<Net>),
+    redial: Option<JoinHandle<()>>,
     over: bool,
 }
 
@@ -307,6 +317,7 @@ impl Actor {
             commands: rx,
             events,
             net: mpsc::unbounded_channel(),
+            redial: None,
             over: false,
         };
         Ok((a, Party { commands }, out))
@@ -364,9 +375,9 @@ impl Actor {
         self.unlink(l.peer);
         self.next_link += 1;
         let (out, rx) = mpsc::channel(QUEUE);
-        let writer = tokio::spawn(send_all(l.conn, l.send, rx));
+        let writer = tokio::spawn(send_all(self.seat.epoch(), l.conn, l.send, rx));
         let reader = tokio::spawn(read_all(l.peer, self.next_link, l.recv, self.net.0.clone()));
-        self.links.insert(l.peer, Link { id: self.next_link, out, writer, reader });
+        self.links.insert(l.peer, Link { id: self.next_link, out, writer, reader, heartbeat: Instant::now() + HEARTBEAT });
     }
 
     /// Ends a link after it delivered what it holds.
@@ -419,7 +430,14 @@ impl Actor {
     }
 
     fn command(&mut self, c: Command) {
+        // A legacy host interprets *any* Ready frame as terminal.
+        if self.seat.host_capabilities & crate::proto::SCHEDULED == 0 &&
+            matches!(c, Command::Report { status: crate::ReadyStatus::Buffering, .. }) { return; }
         let leave = c == Command::Leave;
+        if !leave && self.room.is_none() && !self.links.contains_key(&self.seat.view.host) { return; }
+        if let Command::ActFor { gen, .. } = &c {
+            if self.seat.media.as_ref().is_none_or(|m| m.gen != *gen) { return; }
+        }
         let m = self.seat.message(c);
         let now = self.seat.now();
         if let Some(r) = &mut self.room {
@@ -434,26 +452,41 @@ impl Actor {
     }
 
     fn greeted(&mut self, l: Line) {
-        let Msg::Join { display_name, app_version, secret } = &l.first else { return };
+        let Msg::Join { display_name, secret, capabilities, .. } = &l.first else { return };
         let (peer, name, now) = (l.peer, display_name.clone(), self.seat.now());
         let Some(room) = &mut self.room else { return };
         let own = hex(&self.secret);
         let same = own.len() == secret.len() && own.bytes().zip(secret.bytes()).fold(0, |a, (x, y)| a | (x ^ y)) == 0;
-        let r = if same { room.join(peer, name, now) } else { Err(Refusal::Secret) };
-        tracing::info!(?peer, app = %app_version, ok = r.is_ok(), "party: join");
-        self.link(l);
-        match r {
-            Ok(out) => self.carry(out),
-            Err(why) => {
-                self.write(peer, Msg::Refused { why });
-                self.unlink(peer);
-            }
+        let r = if same { room.join_with(peer, name, now, *capabilities) } else { Err(Refusal::Secret) };
+        tracing::info!(?peer, ok = r.is_ok(), "party: join");
+        // A rejected duplicate handshake must not displace the live link.
+        if let Err(why) = r {
+            tokio::spawn(async move {
+                let mut send = l.send;
+                let _ = timeout(HELLO, write(&mut send, Msg::Refused { why })).await;
+                let _ = send.finish();
+                let _ = timeout(Duration::from_secs(1), send.stopped()).await;
+                l.conn.close(0_u32.into(), b"");
+            });
+            return;
         }
+        self.link(l);
+        if let Ok(out) = r { self.carry(out); }
     }
 
     /// The host said something.
-    fn heard(&mut self, m: Msg) {
+    fn heard(&mut self, m: Msg, received_ms: u64) {
+        // Welcome belongs only to the authenticated first frame.
+        if matches!(m, Msg::Welcome { .. }) { return; }
+        if let Msg::Members { host, ref members } = m {
+            if host != self.seat.view.host || !members.iter().any(|m| m.id == self.me) {
+                return self.finish(Why::Lost);
+            }
+        }
         if let Msg::TransferHost { peer_id, place } = m {
+            if place.id != peer_id || !self.seat.view.members.iter().any(|p| p.id == peer_id && p.can_control) {
+                return self.finish(Why::HostLeft);
+            }
             self.unlink(self.seat.view.host);
             if peer_id == self.me {
                 let state = self.seat.take_over();
@@ -464,17 +497,18 @@ impl Actor {
             }
             return;
         }
-        for e in self.seat.on(m) {
+        for e in self.seat.received(m, received_ms) {
             if let Event::Closed(why) = e { self.finish(why) } else { self.tell([e]) }
         }
     }
 
     fn seek_host(&mut self, at: &Place) {
         let Ok(door) = self.door(at) else { return self.finish(Why::Lost) };
+        self.seat.disconnected();
         self.seat.view.host = at.id;
         self.host_place = Some(at.clone());
         self.tell([Event::Online(false)]);
-        tokio::spawn(door.redial(self.net.0.clone()));
+        self.redial = Some(tokio::spawn(door.redial(self.net.0.clone())));
     }
 
     fn on_net(&mut self, n: Net) {
@@ -486,6 +520,10 @@ impl Actor {
                 }
             }
             Net::Dialed(Ok(l)) => {
+                if !matches!(&l.first, Msg::Welcome { room_id, media, state, .. } if self.seat.accepts_snapshot(room_id, media.as_ref(), state)) {
+                    return self.finish(Why::Lost);
+                }
+                self.redial = None;
                 self.seated(*l);
                 self.tell([Event::Online(true)]);
             }
@@ -502,15 +540,19 @@ impl Actor {
                 }
             }
             // From a link replaced by a newer one: no longer of interest.
-            Net::Msg(p, id, _) | Net::Gone(p, id) if self.links.get(&p).is_none_or(|l| l.id != id) => {}
-            Net::Msg(p, _, m) => {
-                let now = self.seat.now();
+            Net::Msg(p, id, _, _) | Net::Gone(p, id) if self.links.get(&p).is_none_or(|l| l.id != id) => {}
+            Net::Msg(p, _, m, received) => {
+                if matches!((&self.room, &m), (Some(_), Msg::Ping { .. }) | (None, Msg::Pong { .. })) {
+                    if let Some(link) = self.links.get_mut(&p) { link.heartbeat = received + HEARTBEAT; }
+                }
+                let stamp = u64::try_from(received.saturating_duration_since(self.seat.epoch()).as_millis()).unwrap_or(u64::MAX);
+                let now = if matches!(m, Msg::Ping { .. }) { stamp } else { self.seat.now() };
                 match &mut self.room {
                     Some(r) => {
                         let out = r.handle(p, m, now);
                         self.carry(out);
                     }
-                    None => self.heard(m),
+                    None => self.heard(m,stamp),
                 }
             }
             Net::Gone(p, _) => {
@@ -527,19 +569,26 @@ impl Actor {
     }
 
     fn due(&self) -> Option<Instant> {
-        match &self.room {
+        let regular = match &self.room {
             Some(r) => r.due().map(|ms| self.seat.instant(ms)),
-            None => Some(self.ping_at),
-        }
+            None => self.links.contains_key(&self.seat.view.host).then_some(self.ping_at),
+        };
+        regular.into_iter().chain(self.seat.due()).chain(self.links.values().map(|l| l.heartbeat)).min()
     }
 
     fn on_time(&mut self) {
+        let at = Instant::now();
+        if let Some((&p, link)) = self.links.iter().find(|(_, l)| l.heartbeat <= at) {
+            return self.on_net(Net::Gone(p, link.id));
+        }
+        let started = self.seat.start_due(at);
+        if !started.is_empty() { return self.tell(started); }
         let now = self.seat.now();
         if let Some(r) = &mut self.room {
             let out = r.tick(now);
             return self.carry(out);
         }
-        self.pings += 1;
+        self.pings = self.pings.saturating_add(1);
         self.ping_at = Instant::now() + if self.pings < FIRST_PINGS { FIRST_PING } else { PING };
         self.write(self.seat.view.host, Msg::Ping { t0_ms: now });
     }
@@ -562,11 +611,13 @@ impl Actor {
                 () = sleep_until(at.into()), if due.is_some() => self.on_time(),
             }
         }
+        if let Some(task) = self.redial.take() { task.abort(); }
         for p in self.links.keys().copied().collect::<Vec<_>>() {
             self.unlink(p);
         }
-        for t in self.closing {
-            let _ = timeout(Duration::from_secs(2), t).await;
+        let end = tokio::time::Instant::now() + Duration::from_secs(2);
+        for mut t in self.closing {
+            if tokio::time::timeout_at(end, &mut t).await.is_err() { t.abort(); }
         }
         let _ = timeout(Duration::from_secs(3), self.ep.close()).await;
     }

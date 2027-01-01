@@ -17,7 +17,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use super::home_cache::sensitive;
 use super::{
     begin_playing, candidate_ctx, dedupe_links, detail_from, discover, history_of, images, link_labels, link_ok, link_url, metadata, open_link, pipeline, play_episode, quality_of, query_for,
-    runtime, s, save_progress, short_ep, source_choice, sources, sub_hint, toast, ui_do, AppState, Arc, ComponentHandle, Ctx, Detail, DubLink, Duration, Ep, HashMap, Image, Item, Kind,
+    runtime, s, short_ep, source_choice, sources, sub_hint, toast, ui_do, AppState, Arc, ComponentHandle, Ctx, Detail, DubLink, Duration, Ep, HashMap, Image, Item, Kind,
     MainWindow, Model, ModelRc, MpvState, Mutex, OnceLock, Path, PathBuf, Playing, Rc, RefCell, SharedString, Shell, SubItem, Value, VecModel, Weak,
 };
 use crate::bridge::fusion::headless::{self as dubbing, DubFound};
@@ -219,6 +219,10 @@ impl Drop for Draft {
 thread_local! {
     static DRAFT: RefCell<Option<Draft>> = const { RefCell::new(None) };
     static ROWS: Rc<VecModel<DownloadItem>> = Rc::default();
+    /// Those of `ROWS` that can be watched: the home page's shelf offline.
+    static READY: Rc<VecModel<DownloadItem>> = Rc::default();
+    /// The file playing was opened from the home page.
+    static FROM_HOME: Cell<bool> = const { Cell::new(false) };
     static POSTERS: RefCell<HashMap<String, Option<Image>>> = RefCell::default();
     /// The title that was open before a file was played.
     static BEFORE: Cell<Option<Detail>> = const { Cell::new(None) };
@@ -930,9 +934,18 @@ fn row(e: &Entry) -> DownloadItem {
 
 fn show_one(ui: &MainWindow, e: &Arc<Entry>) {
     // Behind the player nobody sees them; they are filled again after it.
-    if ui.get_has_file() || ui.global::<Shell>().get_page() != "library" { return; }
-    ROWS.with(|rows| {
-        if let Some(i) = rows.iter().position(|r| r.id == e.id.as_str()) { rows.set_row_data(i, row(e)); }
+    if ui.get_has_file() || !matches!(ui.global::<Shell>().get_page().as_str(), "library" | "home") { return; }
+    let new = row(e);
+    // Not listed: another profile's, as `fill` decided.
+    let listed = ROWS.with(|rows| {
+        let at = rows.iter().position(|r| r.id == new.id);
+        if let Some(i) = at { rows.set_row_data(i, new.clone()); }
+        at.is_some()
+    });
+    if !listed || !new.done { return; }
+    READY.with(|ready| match ready.iter().position(|r| r.id == new.id) {
+        Some(i) => ready.set_row_data(i, new),
+        None => ready.insert(0, new),
     });
 }
 
@@ -943,6 +956,10 @@ fn fill(me: &Arc<Queue>, ui: &MainWindow) {
     ROWS.with(|rows| {
         rows.set_vec(list.iter().map(|e| row(e)).collect::<Vec<_>>());
         ui.global::<Shell>().set_downloads(ModelRc::from(rows.clone()));
+        READY.with(|ready| {
+            ready.set_vec(rows.iter().filter(|r| r.done).collect::<Vec<_>>());
+            ui.global::<Shell>().set_downloads_ready(ModelRc::from(ready.clone()));
+        });
     });
     let px = 2 * 48 * ui.window().scale_factor().ceil() as u32;
     for url in list.iter().filter_map(|e| e.st().rec.poster_url.clone()) {
@@ -964,6 +981,11 @@ pub(super) fn show(ctx: &Arc<Ctx>, ui: &MainWindow) {
     if let Some(me) = QUEUE.get() { fill(me, ui); }
 }
 
+/// The home page's shelf, of the profile that is in now.
+pub(super) fn shelf(ui: &MainWindow) {
+    if let Some(me) = QUEUE.get() { fill(me, ui); }
+}
+
 /// The title that was open before a file was played is the open one again.
 pub(super) fn restore(ctx: &Ctx) {
     let mut st = ctx.st();
@@ -980,9 +1002,9 @@ pub(super) fn stand_in(ctx: &Ctx, d: Detail) {
     if !before.offline && before.shared.is_none() { BEFORE.set(Some(before)); }
 }
 
-/// Back from the player.
+/// Back from the player, to the page the file was opened from.
 pub(super) fn left(ctx: &Arc<Ctx>, ui: &MainWindow) {
-    ui.global::<Shell>().set_page("library".into());
+    ui.global::<Shell>().set_page(if FROM_HOME.take() { "home" } else { "library" }.into());
     show(ctx, ui);
 }
 
@@ -1001,16 +1023,14 @@ fn open(me: &Arc<Queue>, ui: &MainWindow, e: &Arc<Entry>) {
     let idx = files.iter().position(|(r, _)| r.id == rec.id).unwrap_or(0);
     let d = detail_of(&me.ctx, &rec, &job, files.iter().map(|(r, _)| ep_of(r, &r.file_path)).collect());
     super::leave_playing(&me.ctx, &me.mpv);
+    FROM_HOME.set(ui.global::<Shell>().get_page() == "home");
     stand_in(&me.ctx, d);
     play_episode(&me.ctx, ui, &me.mpv, &me.app, idx);
 }
 
 /// `play_episode` for a title whose episodes are files.
 pub(super) fn play_file(ctx: &Arc<Ctx>, ui: &MainWindow, mpv: &Arc<MpvState>, app: &Arc<AppState>, idx: usize) {
-    if ctx.st().playing.is_some() {
-        save_progress(ctx, mpv, false);
-        super::refresh_history(ctx);
-    }
+    pipeline::save_switch(ctx, mpv, idx);
     let d = {
         let mut st = ctx.st();
         for t in [st.preload_task.take(), st.late_task.take()].into_iter().flatten() { t.abort(); }

@@ -210,7 +210,7 @@ export component SettingsPanel inherits Rectangle {
                             }
                             SettingSliderRow { icon: Ic.volume-on; title: @tr("Default Volume"); value: "\{round(PlayerState.def-volume)}%"; svalue: PlayerState.def-volume; minimum: 0; maximum: PlayerState.max-volume; changed(v) => { PlayerState.def-volume = round(v); root.set-def-volume(PlayerState.def-volume); } }
                             SettingNavRow { icon: Ic.audio; title: @tr("Preferred Audio Language"); value: PlayerState.pref-audio-lang == "" ? @tr("Auto") : PlayerState.pref-audio-name; clicked => { PlayerState.settings-dialog = "audioLang"; } }
-                            SettingToggleRow { icon: Ic.volume-on; title: @tr("Volume Boost"); on: PlayerState.volume-boost; toggled => { PlayerState.volume-boost = !PlayerState.volume-boost; root.toggle-volume-boost(); } }
+                            SettingToggleRow { icon: Ic.volume-on; title: @tr("Volume Boost"); on: PlayerState.volume-boost; toggled => { root.toggle-volume-boost(); } }
                             SettingToggleRow { icon: Ic.graphic-eq; title: @tr("Normalization"); on: PlayerState.normalization; toggled => { PlayerState.normalization = !PlayerState.normalization; root.toggle-normalization(); } }
                             // Equalizer — accent section header with an inline master toggle
                             // (consistent with "Output" above). The presets + bands reveal
@@ -228,11 +228,11 @@ export component SettingsPanel inherits Rectangle {
                                         clicked => { root.eq-preset = p; root.set-eq-preset(p); }
                                         FocusTarget { radius: Theme.radius-sm; hit => { root.eq-preset = p; root.set-eq-preset(p); } }
                                         Rectangle {
-                                            background: root.eq-preset == p ? Theme.accent : (parent.has-hover ? Theme.hover-strong : Theme.hover);
+                                            background: root.eq-preset == p ? Theme.brand-soft : (parent.has-hover ? Theme.hover-strong : Theme.hover);
                                             border-radius: Theme.radius-sm;
                                             Text {
                                                 text: p == "Flat" ? @tr("Flat") : p == "Bass" ? @tr("Bass") : p == "Treble" ? @tr("Treble") : p == "Vocal" ? @tr("Vocal") : @tr("Rock");
-                                                color: root.eq-preset == p ? Theme.on-accent : #ffffffb3;
+                                                color: root.eq-preset == p ? Theme.brand : #ffffffb3;
                                                 font-size: 12px; horizontal-alignment: center; vertical-alignment: center;
                                             }
                                         }

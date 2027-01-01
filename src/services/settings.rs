@@ -55,6 +55,12 @@ pub struct PlayerSettings {
     /// Current-user DPAPI ciphertext only. Empty disables TMDB.
     #[serde(default)]
     pub tmdb_sealed: Vec<u8>,
+    /// The user's own SubSource and SubDL keys (`sub_providers`), sealed the
+    /// same way (`secret_store::seal_key`). Empty: that source is not asked.
+    #[serde(default)]
+    pub subsource_sealed: Vec<u8>,
+    #[serde(default)]
+    pub subdl_sealed: Vec<u8>,
     pub volume: f64,
     pub speed: f64,
     pub remember_position: bool,
@@ -158,6 +164,13 @@ pub struct PlayerSettings {
     /// a newly installed provider is searched without another visit here.
     #[serde(default)]
     pub search_off: Vec<String>,
+    /// Providers whose answers come first in the search, in the order pinned.
+    #[serde(default)]
+    pub search_pins: Vec<String>,
+    /// Kind of source the search asks: 0 all, 1 Stremio/TorBox, 2 CloudStream.
+    /// Apart from `search_off`, so the user's own choice survives a switch.
+    #[serde(default)]
+    pub search_source: u8,
     /// Display profile id (see `services::video::PROFILES`); "original" = neutral.
     #[serde(default = "default_profile")]
     pub display_profile: String,
@@ -213,6 +226,8 @@ pub struct WindowPlacement {
 }
 
 const fn default_true() -> bool { true }
+/// Of a file that does not say: an older user keeps following Windows. A new
+/// user starts dark (`Default`).
 fn default_theme_mode() -> String { "system".into() }
 const fn default_hide_secs() -> u32 { 4 }
 fn default_lang() -> String { "tr".into() }
@@ -379,13 +394,15 @@ impl Default for PlayerSettings {
             subtitle_encoding: String::new(),
             equalizer_enabled: false,
             keybindings: std::collections::HashMap::new(),
-            theme_mode: default_theme_mode(),
+            theme_mode: "dark".into(),
             reduce_motion: false,
             low_effects: false,
             profile: ProfileSettings::default(),
             active_profile_id: String::new(),
             profile_prefs: std::collections::HashMap::new(),
             tmdb_sealed: Vec::new(),
+            subsource_sealed: Vec::new(),
+            subdl_sealed: Vec::new(),
             auto_next: false,
             seek_thumbs: true,
             update_check: true,
@@ -404,6 +421,8 @@ impl Default for PlayerSettings {
             sync_server: String::new(),
             sync_secrets: false,
             search_off: Vec::new(),
+            search_pins: Vec::new(),
+            search_source: 0,
             display_profile: default_profile(),
             custom_color: [0; 4],
             vision: Default::default(),
@@ -451,9 +470,18 @@ impl PlayerSettings {
         crate::brand::config_dir().join("config.json")
     }
 
+    /// Defaults for someone whose own file exists but could not be used: the
+    /// new user's dark theme is not forced on them.
+    fn unreadable() -> Self {
+        Self { theme_mode: default_theme_mode(), ..Self::default() }
+    }
+
     pub fn load() -> Self {
-        let path = Self::config_path();
-        match std::fs::read_to_string(&path) {
+        Self::load_from(&Self::config_path())
+    }
+
+    fn load_from(path: &std::path::Path) -> Self {
+        match std::fs::read_to_string(path) {
             Ok(data) => {
                 let mut s = match Self::parse(&data) {
                     Ok(s) => s,
@@ -461,9 +489,9 @@ impl PlayerSettings {
                         // Defaults now would be saved over the user's file at
                         // the next change: keep what was there.
                         let bad = path.with_extension("json.bad");
-                        let _ = std::fs::copy(&path, &bad);
+                        let _ = std::fs::copy(path, &bad);
                         tracing::warn!(error = %e, backup = %bad.display(), "settings: config.json unreadable, defaults used");
-                        Self::default()
+                        Self::unreadable()
                     }
                 };
                 // Older versions stored provider stream urls (with tokens) here.
@@ -472,7 +500,12 @@ impl PlayerSettings {
                 }
                 s
             }
-            Err(_) => Self::default(),
+            // Only a missing file is a new user.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                tracing::warn!(error = %e, "settings: config.json could not be read, defaults used");
+                Self::unreadable()
+            }
         }
     }
 
@@ -562,6 +595,27 @@ impl PlayerSettings {
 #[cfg(test)]
 mod tests {
     use super::{PlayerSettings, ProfileSettings};
+
+    #[test]
+    fn only_a_new_user_starts_in_the_dark_theme() {
+        let dir = std::env::temp_dir().join(format!("ts-theme-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        // No file: a new user.
+        assert_eq!(PlayerSettings::load_from(&path).theme_mode, "dark");
+        // An older file without the field keeps following Windows.
+        std::fs::write(&path, r#"{"volume":85.0,"speed":1.0,"remember_position":true,"auto_play":true}"#).unwrap();
+        assert_eq!(PlayerSettings::load_from(&path).theme_mode, "system");
+        // A broken file is not a new user, and is kept aside.
+        std::fs::write(&path, "{ broken").unwrap();
+        assert_eq!(PlayerSettings::load_from(&path).theme_mode, "system");
+        assert!(path.with_extension("json.bad").is_file());
+        // Neither is one that cannot be read (here: a folder in its place).
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(PlayerSettings::load_from(&path).theme_mode, "system");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn op13_search_migration() {

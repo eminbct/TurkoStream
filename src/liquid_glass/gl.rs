@@ -1,7 +1,7 @@
 //! Native OpenGL 3.3 / ES 3.0 Liquid Glass renderer built on `glow` and Slint's
 //! `BorrowedOpenGLTextureBuilder`.
 //!
-//! - Uses the verbatim lens shader from `bilalgursen/liquid-glass`
+//! - Adapts the lens shader from `bilalgursen/liquid-glass`
 //!   (`controls/glass/runtime.ts`, commit `240f035`, MIT).
 //! - Saves and restores all OpenGL state via `GlStateGuard` so Slint's `femtovg`
 //!   renderer never observes modified bindings.
@@ -32,7 +32,6 @@ struct GlStateGuard<'a> {
     ubo0: u32,
     active_tex: u32,
     tex0: u32,
-    tex1: u32,
     viewport: [i32; 4],
     scissor_box: [i32; 4],
     blend: bool,
@@ -54,8 +53,6 @@ impl<'a> GlStateGuard<'a> {
             let active_tex = geti(glow::ACTIVE_TEXTURE) as u32;
             gl.active_texture(glow::TEXTURE0);
             let tex0 = geti(glow::TEXTURE_BINDING_2D) as u32;
-            gl.active_texture(glow::TEXTURE1);
-            let tex1 = geti(glow::TEXTURE_BINDING_2D) as u32;
             gl.active_texture(active_tex);
             let mut viewport = [0i32; 4];
             gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
@@ -74,7 +71,6 @@ impl<'a> GlStateGuard<'a> {
                 ubo0: gl.get_parameter_indexed_i32(glow::UNIFORM_BUFFER_BINDING, 0) as u32,
                 active_tex,
                 tex0,
-                tex1,
                 viewport,
                 scissor_box,
                 blend: gl.is_enabled(glow::BLEND),
@@ -118,8 +114,6 @@ impl Drop for GlStateGuard<'_> {
             gl.bind_buffer(glow::UNIFORM_BUFFER, buf(self.ubo));
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, tex(self.tex0));
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, tex(self.tex1));
             gl.active_texture(self.active_tex);
             set(glow::BLEND, self.blend);
             let [s_rgb, d_rgb, s_a, d_a] = self.blend_func.map(|v| v as u32);
@@ -180,6 +174,8 @@ pub struct PingPongTarget {
     w: u32,
     h: u32,
     phase: usize,
+    // Same dimensions and lifetime as the target. Never borrowed by Slint.
+    back: Option<(glow::Texture, Backdrop)>,
 }
 
 impl PingPongTarget {
@@ -207,7 +203,7 @@ impl PingPongTarget {
                     glow::PixelUnpackData::Slice(None),
                 );
             }
-            Ok(Self { fbo, tex, w, h, phase: 0 })
+            Ok(Self { fbo, tex, w, h, phase: 0, back: None })
         }
     }
 
@@ -224,6 +220,9 @@ impl PingPongTarget {
             return Ok(());
         }
         unsafe {
+            if let Some((tex, _)) = self.back.take() {
+                gl.delete_texture(tex);
+            }
             for slot in &mut self.tex {
                 let old = *slot;
                 let fresh = gl.create_texture()?;
@@ -268,6 +267,9 @@ impl PingPongTarget {
 
     unsafe fn destroy(self, gl: &glow::Context) {
         unsafe {
+            if let Some((tex, _)) = self.back {
+                gl.delete_texture(tex);
+            }
             gl.delete_framebuffer(self.fbo);
             gl.delete_texture(self.tex[0]);
             gl.delete_texture(self.tex[1]);
@@ -275,7 +277,25 @@ impl PingPongTarget {
     }
 }
 
-/// Parameters for one `controls/glass/runtime.ts` control lens draw (Slider, Switch, Tabs).
+/// Static raster inputs only. Animated position, press and fill never invalidate the cache.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Backdrop {
+    Tabs { pad: f32, count: usize, well: [f32; 4], tick: [f32; 4] },
+    Switch { rect: [f32; 4], color: [f32; 4] },
+}
+
+impl Backdrop {
+    fn rasterize(self, buf: &mut Vec<u8>, w: u32, h: u32) {
+        match self {
+            Self::Tabs { pad, count, well, tick } => {
+                rasterize_tabs_well_bottom_up(buf, w, h, pad, count, well, tick);
+            }
+            Self::Switch { rect, color } => rasterize_switch_bottom_up(buf, w, h, rect, color),
+        }
+    }
+}
+
+/// Parameters for one control lens draw (slider, switch, tabs).
 #[derive(Debug, Clone)]
 pub struct ControlDrawParams {
     pub width: u32,
@@ -305,7 +325,12 @@ pub struct ControlDrawParams {
     pub caustic: f32,
     pub pointer_light: [f32; 4],
     pub lens_on: f32,
-    pub fg_hide: f32,
+    pub backdrop: Option<Backdrop>,
+    pub fill: f32,
+    pub fill_color: [f32; 4],
+    pub track_color: [f32; 4],
+    /// Slider left, width and height in physical pixels.
+    pub track: [f32; 3],
     pub sh_soft: f32,
     pub sh_off: f32,
     pub sh_op: f32,
@@ -319,14 +344,13 @@ struct ControlProgram {
     offsets: HashMap<String, usize>,
     block: Vec<f32>,
     u_back: Option<glow::UniformLocation>,
-    u_front: Option<glow::UniformLocation>,
 }
 
 pub struct LiquidGlassGl {
     gl: glow::Context,
     ctrl: ControlProgram,
     empty_tex: glow::Texture,
-    scratch_back: glow::Texture,
+    scratch: Vec<u8>,
     targets: HashMap<&'static str, PingPongTarget>,
     graveyard: Vec<glow::Texture>,
     prev_graveyard: Vec<glow::Texture>,
@@ -338,20 +362,19 @@ impl LiquidGlassGl {
         F: FnMut(&std::ffi::CStr) -> *const std::ffi::c_void,
     {
         let gl = unsafe { glow::Context::from_loader_function_cstr(loader) };
-        let (ctrl, empty_tex, scratch_back) = {
+        let (ctrl, empty_tex) = {
             let _guard = unsafe { GlStateGuard::capture(&gl) };
             let is_es = gl.version().is_embedded;
             let ctrl = unsafe { Self::build_control_program(&gl, is_es)? };
             let empty_tex = unsafe { Self::make_rgba_tex(&gl, 2, 2, &[0u8; 16], false)? };
-            let scratch_back = unsafe { Self::make_rgba_tex(&gl, 2, 2, &[0u8; 16], true)? };
-            (ctrl, empty_tex, scratch_back)
+            (ctrl, empty_tex)
         };
 
         Ok(Self {
             gl,
             ctrl,
             empty_tex,
-            scratch_back,
+            scratch: Vec::new(),
             targets: HashMap::new(),
             graveyard: Vec::new(),
             prev_graveyard: Vec::new(),
@@ -408,7 +431,6 @@ impl LiquidGlassGl {
             gl.buffer_data_size(glow::UNIFORM_BUFFER, (float_len * 4) as i32, glow::DYNAMIC_DRAW);
 
             let u_back = gl.get_uniform_location(prog, "uBack");
-            let u_front = gl.get_uniform_location(prog, "uFront");
 
             Ok(ControlProgram {
                 prog,
@@ -418,7 +440,6 @@ impl LiquidGlassGl {
                 offsets,
                 block: vec![0.0; float_len],
                 u_back,
-                u_front,
             })
         }
     }
@@ -431,6 +452,8 @@ impl LiquidGlassGl {
         mipmapped: bool,
     ) -> Result<glow::Texture, String> {
         unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
             let tex = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
@@ -471,30 +494,28 @@ impl LiquidGlassGl {
     }
 
     /// Free every lens target (low-effects): Slint must already have dropped
-    /// its references; textures go through the graveyard, framebuffers now.
+    /// its references. Only borrowed outputs need deferred deletion.
     pub fn release_targets(&mut self) {
         let _guard = unsafe { GlStateGuard::capture(&self.gl) };
         unsafe {
             for (_, t) in self.targets.drain() {
                 self.graveyard.push(t.tex[0]);
                 self.graveyard.push(t.tex[1]);
+                if let Some((tex, _)) = t.back {
+                    self.gl.delete_texture(tex);
+                }
                 self.gl.delete_framebuffer(t.fbo);
             }
         }
     }
 
-    /// Render a `controls/glass/runtime.ts` control lens (RangeSlider, Switch, Tabs)
-    /// over a premultiplied bottom-up RGBA backdrop (`back_rgba`, `w × h`).
-    pub fn render_control(
-        &mut self,
-        slot: &'static str,
-        p: &ControlDrawParams,
-        back_rgba_bottom_up: &[u8],
-    ) -> Option<Image> {
+    /// Only changed static content needs an upload. The slider is fully procedural.
+    pub fn render_control(&mut self, slot: &'static str, p: &ControlDrawParams) -> Option<Image> {
         let _guard = unsafe { GlStateGuard::capture(&self.gl) };
         let w = p.width.max(2);
         let h = p.height.max(2);
         unsafe {
+            self.gl.active_texture(glow::TEXTURE0);
             let target = match self.targets.get_mut(slot) {
                 Some(t) => {
                     t.resize_if_needed(&self.gl, w, h, &mut self.graveyard).ok()?;
@@ -508,26 +529,27 @@ impl LiquidGlassGl {
             };
             let out_tex = target.next_draw_texture();
 
-            // Upload backdrop layer with mipmaps (for textureLod chromatic blur)
-            self.gl.active_texture(glow::TEXTURE0);
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.scratch_back));
-            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            self.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
-            self.gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                w as i32,
-                h as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(back_rgba_bottom_up)),
-            );
-            self.gl.generate_mipmap(glow::TEXTURE_2D);
-
-            self.gl.active_texture(glow::TEXTURE1);
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.empty_tex));
+            let cached = target.back.map(|(_, key)| key);
+            if let Some(key) = p.backdrop.filter(|key| Some(*key) != cached) {
+                key.rasterize(&mut self.scratch, w, h);
+                let tex = if let Some((tex, _)) = target.back {
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                    self.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+                    self.gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D, 0, 0, 0, w as i32, h as i32,
+                        glow::RGBA, glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&self.scratch)),
+                    );
+                    self.gl.generate_mipmap(glow::TEXTURE_2D);
+                    tex
+                } else {
+                    Self::make_rgba_tex(&self.gl, w, h, &self.scratch, true).ok()?
+                };
+                target.back = Some((tex, key));
+            }
+            let back = target.back.map_or(self.empty_tex, |(tex, _)| tex);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(back));
 
             // Pack Lens std140 UBO block
             self.ctrl.block.fill(0.0);
@@ -598,7 +620,10 @@ impl LiquidGlassGl {
             set1(b, o, "uCaustic", p.caustic);
             set4(b, o, "uLight", p.pointer_light);
             set1(b, o, "uLensOn", p.lens_on);
-            set1(b, o, "uFgHide", p.fg_hide);
+            set1(b, o, "u_fill", saturate(p.fill));
+            set4(b, o, "u_fill_color", p.fill_color);
+            set4(b, o, "u_track_color", p.track_color);
+            set3(b, o, "u_track", p.track);
             set1(b, o, "uShSoft", p.sh_soft);
             set1(b, o, "uShOff", p.sh_off);
             set1(b, o, "uShOp", p.sh_op);
@@ -621,7 +646,6 @@ impl LiquidGlassGl {
 
             self.gl.use_program(Some(self.ctrl.prog));
             self.gl.uniform_1_i32(self.ctrl.u_back.as_ref(), 0);
-            self.gl.uniform_1_i32(self.ctrl.u_front.as_ref(), 1);
             self.gl.bind_buffer_base(glow::UNIFORM_BUFFER, 0, Some(self.ctrl.ubo));
             let ubo_bytes = std::slice::from_raw_parts(
                 self.ctrl.block.as_ptr() as *const u8,
@@ -645,7 +669,6 @@ impl LiquidGlassGl {
                 t.destroy(&self.gl);
             }
             self.gl.delete_texture(self.empty_tex);
-            self.gl.delete_texture(self.scratch_back);
             self.gl.delete_program(self.ctrl.prog);
             self.gl.delete_vertex_array(self.ctrl.vao);
             self.gl.delete_buffer(self.ctrl.vbo);
@@ -654,22 +677,13 @@ impl LiquidGlassGl {
     }
 }
 
-/// CPU-side premultiplied RGBA rasterizer of `drawTrack` from `controls/glass/draw.ts`
-/// into a bottom-up buffer ready for `uBack` with mipmaps.
-/// Draws an anti-aliased pill track + active accent fill so the GLSL lens shader
-/// bends, magnifies, and disperses the real track geometry underneath.
-pub fn rasterize_track_bottom_up(
+/// Static switch track. The shader blends the active colour using the cached alpha.
+fn rasterize_switch_bottom_up(
     buf: &mut Vec<u8>,
     w: u32,
     h: u32,
-    track_x: f32,
-    track_cy: f32,
-    track_len: f32,
-    track_h: f32,
-    fill_end: f32,
-    fill_opacity: f32,
+    [track_x, track_cy, track_len, track_h]: [f32; 4],
     track_rgba: [f32; 4],
-    accent_rgba: [f32; 4],
 ) {
     let needed = (w * h * 4) as usize;
     buf.clear();
@@ -679,11 +693,6 @@ pub fn rasterize_track_bottom_up(
     let hx = (track_len * 0.5).max(r);
     let hy = r.max(1.0);
     let tcx = track_x + hx;
-
-    let fill_w = (fill_end - track_x).max(track_h).min(track_len);
-    let has_fill = fill_end > track_x && fill_opacity > 0.001;
-    let fhx = (fill_w * 0.5).max(r);
-    let fcx = track_x + fhx;
 
     for y in 0..h {
         // Output row `y` is OpenGL bottom-up; logical top-down coordinate is `py`.
@@ -700,22 +709,8 @@ pub fn rasterize_track_bottom_up(
             if a_track <= 0.0 {
                 continue;
             }
-            let mut r_c = track_rgba[0] * track_rgba[3] * a_track;
-            let mut g_c = track_rgba[1] * track_rgba[3] * a_track;
-            let mut b_c = track_rgba[2] * track_rgba[3] * a_track;
-            let mut a_c = track_rgba[3] * a_track;
-
-            if has_fill {
-                let d_fill = sd_box(px - fcx, dy, (fhx - r).max(0.0), (hy - r).max(0.0)) - r;
-                let a_fill = (1.0 - smoothstep(-0.75, 0.75, d_fill)) * saturate(fill_opacity) * accent_rgba[3];
-                if a_fill > 0.0 {
-                    let inv = 1.0 - a_fill;
-                    r_c = accent_rgba[0] * a_fill + r_c * inv;
-                    g_c = accent_rgba[1] * a_fill + g_c * inv;
-                    b_c = accent_rgba[2] * a_fill + b_c * inv;
-                    a_c = a_fill + a_c * inv;
-                }
-            }
+            let a_c = track_rgba[3] * a_track;
+            let [r_c, g_c, b_c] = [track_rgba[0] * a_c, track_rgba[1] * a_c, track_rgba[2] * a_c];
             let i = row_off + (x * 4) as usize;
             buf[i] = (saturate(r_c) * 255.0 + 0.5) as u8;
             buf[i + 1] = (saturate(g_c) * 255.0 + 0.5) as u8;
@@ -727,7 +722,7 @@ pub fn rasterize_track_bottom_up(
 
 /// Rasterize subtle segmented tab pill well & markers beneath the sliding glass lens
 /// so the lens visibly bends & magnifies the tab bar divider geometry as it glides.
-pub fn rasterize_tabs_well_bottom_up(
+fn rasterize_tabs_well_bottom_up(
     buf: &mut Vec<u8>,
     w: u32,
     h: u32,
@@ -784,5 +779,35 @@ pub fn rasterize_tabs_well_bottom_up(
             buf[i + 2] = (saturate(bc) * 255.0 + 0.5) as u8;
             buf[i + 3] = (saturate(ac) * 255.0 + 0.5) as u8;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_backdrops_track_content_and_preserve_transparent_margins() {
+        let mut pixels = Vec::new();
+        let switch = |color| Backdrop::Switch { rect: [8.0, 12.0, 48.0, 6.0], color };
+        let dark = switch([0.22, 0.23, 0.26, 1.0]);
+        dark.rasterize(&mut pixels, 64, 24);
+        assert_eq!(pixels.len(), 64 * 24 * 4);
+        assert_eq!(pixels[3], 0);
+        assert_eq!(pixels[(12 * 64 + 32) * 4 + 3], 255);
+        assert_ne!(dark, switch([0.78, 0.78, 0.80, 1.0]));
+
+        let tabs = |count| Backdrop::Tabs {
+            pad: 4.0,
+            count,
+            well: [1.0, 1.0, 1.0, 0.08],
+            tick: [1.0, 1.0, 1.0, 0.18],
+        };
+        assert_ne!(tabs(2), tabs(3));
+        tabs(2).rasterize(&mut pixels, 64, 24);
+        let divider = (12 * 64 + 32) * 4 + 3;
+        let before = pixels[divider];
+        tabs(3).rasterize(&mut pixels, 64, 24);
+        assert!(pixels[divider] < before);
     }
 }

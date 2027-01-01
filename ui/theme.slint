@@ -4,8 +4,11 @@ import { Ts } from "ts.slint";
 // One source of truth for colours/shape/motion so components don't hardcode hex.
 export global Theme {
     // Local contrast over the independent video HWND. No backdrop reads.
-    out property <brush> crystal: Ts.low-effects ? panel-solid : @linear-gradient(167deg, #505967c4 0%, #242933b8 34%, #10131bbd 78%, #282d36bf 100%);
-    out property <brush> rim: Ts.low-effects ? menu-border : @linear-gradient(146deg, #ffffff99 0%, #ffffff3b 22%, #ffffff16 55%, #ffffff54 100%);
+    out property <color> glass: #14161ad1;
+    out property <color> glass-inner-shadow: #00000040;
+    out property <brush> glass-rim-145: @linear-gradient(145deg, #ffffff52 0%, #ffffff1f 35%, #ffffff0d 70%, #ffffff2e 100%);
+    out property <brush> crystal: Ts.low-effects ? panel-solid : glass;
+    out property <brush> rim: Ts.low-effects ? menu-border : glass-rim-145;
     out property <brush> glint: @linear-gradient(90deg, transparent 0%, #ffffff70 23%, #ffffff0a 68%, transparent 100%);
     out property <brush> sheet: Ts.low-effects ? panel-solid : @linear-gradient(158deg, panel-top 0%, menu-top 38%, menu-bottom 92%, #22252beb 100%);
     out property <length> panel-gap: 118px;
@@ -18,14 +21,19 @@ export global Theme {
     out property <brush> bottom-shade: @linear-gradient(0deg, #040610bd 0%, #040610b8 12.5%, #040610ad 25%, #04061092 37.5%, #00000076 50%, #0000004a 62.5%, #00000025 75%, #0000000a 87.5%, transparent 100%);
 
     // Brand
-    out property <color> accent: #f2f4f7;
+    out property <color> text: #f2efea;
+    out property <color> text-3: #8f8d88;
+    out property <color> brand: #8fdcb4;
+    out property <color> brand-soft: #8fdcb424;
+    out property <color> brand-deep: #0a3d2e;
+    out property <color> accent: text;
     out property <color> on-accent: #111214;
 
     // Surfaces (M3 hierarchy)
     out property <color> surface-container-highest: #2e2e2e; // slider tracks
 
     // Outlines
-    out property <color> outline: #8e8e8e;
+    out property <color> outline: text-3;
 
     // Floating surfaces (menus, dropdowns, pickers): a subtle tonal gradient
     // (lighter at the top), a hairline border + a 1px highlight along the top

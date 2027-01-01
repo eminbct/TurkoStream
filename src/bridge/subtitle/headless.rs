@@ -1,6 +1,7 @@
 //! A Turkish subtitle for a file on the disk, without a player: what the
-//! source or OpenSubtitles offers, timed against the file itself, else the
-//! file's own subtitle translated. Used by offline downloads.
+//! source, OpenSubtitles or the user's own providers offer, timed against the
+//! file itself, else the file's own subtitle translated: people's words come
+//! before a machine's, as in `flow`. Used by offline downloads.
 
 use super::{build_fit, fusion, is_text_sub_codec, services, subfiles, sub_sync, sync_source, Arc, Duration, PathBuf, SubHint};
 use services::downloader::Info;
@@ -94,9 +95,11 @@ async fn found_online(ask: &Ask<'_>) -> Vec<(SubDoc, bool)> {
         Err(e) => { tracing::info!(error = %e, "download: subtitle search failed"); return Vec::new(); }
     };
     let Some(pick) = os::pick_auto_tr_with_alternates(&list, &fit) else { return Vec::new() };
-    let mut out = Vec::new();
+    let (mut out, mut seen) = (Vec::new(), os::SeenContent::default());
     for r in std::iter::once(pick.best).chain(pick.alternates) {
         if let Ok(path) = os::download_result(r, ask.dir, &fit).await {
+            // The same subtitle under another name has the same timing.
+            if !seen.is_new(&path) { continue; }
             if let Some(doc) = read(&path) { out.push((doc, !pick.relaxed && r.matched_by == "moviehash")); }
         }
     }

@@ -1295,7 +1295,7 @@ impl VttTimestampMap {
 }
 
 /// `KEY=VALUE,KEY="quoted, value"` attribute list of an HLS tag.
-fn hls_attrs(s: &str) -> Vec<(String, String)> {
+pub(crate) fn hls_attrs(s: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut rest = s;
     while !rest.is_empty() {
