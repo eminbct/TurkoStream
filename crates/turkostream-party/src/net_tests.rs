@@ -294,3 +294,50 @@ async fn heartbeat_loss_redials_with_the_same_identity_and_no_ghost_seat() {
     lead.room(1).await;
     lead.party.send(Command::Leave);
 }
+
+#[tokio::test]
+async fn subtitle_sync_is_host_only_and_never_sent_to_legacy_peers() {
+    use crate::proto::{self, Msg, CAP_SUBTITLE_SYNC, SCHEDULED};
+    use crate::room::Out;
+    let (host, old, new) = (PeerId([1; 32]), PeerId([2; 32]), PeerId([3; 32]));
+    let mut room = crate::Room::new("test".into(), host, "Host");
+    room.join_with(old, "Old".into(), 0, SCHEDULED).unwrap();
+    room.join_with(new, "New".into(), 0, SCHEDULED | CAP_SUBTITLE_SYNC).unwrap();
+    let Msg::Welcome { state, capabilities, .. } = room.welcome(0) else { panic!() };
+    assert_ne!(capabilities & CAP_SUBTITLE_SYNC, 0);
+    room.handle(host, Msg::LoadMedia { media: episode(1, "https://cdn.example.com/a.m3u8"), state }, 0);
+    let make = |media_gen, source_hint| Msg::SubtitleSync {
+        media_gen, source_hint, lang: "en".into(), translated: false, delay_ms: -1250,
+    };
+    let message = make(1, "a".repeat(64));
+    assert!(room.handle(new, message.clone(), 1).is_empty());
+    assert!(room.handle(host, make(2, "a".repeat(64)), 2).is_empty());
+    assert_eq!(room.handle(host, message.clone(), 3), [Out::To(new, message.clone())]);
+    let bytes = proto::encode(message.clone()).unwrap();
+    assert_eq!(proto::read(&mut bytes.as_slice()).await.unwrap(), Some(message.clone()));
+    let invalid = make(1, "https://private.invalid/path".into());
+    assert!(room.handle(host, invalid.clone(), 4).is_empty());
+    assert!(!String::from_utf8_lossy(&proto::encode(invalid).unwrap()).contains("private.invalid"));
+    room.join_with(new, "Old now".into(), 5, 0).unwrap();
+    assert!(room.handle(host, message, 6).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subtitle_sync_survives_the_v1_handshake() {
+    let (mut lead, code) = open("Host").await;
+    let mut member = enter("Member", &code).await;
+    lead.room(2).await;
+    member.room(2).await;
+    lead.party.send(Command::Load(episode(1, "https://cdn.example.com/b.m3u8")));
+    let (m, _) = lead.load().await;
+    member.load().await;
+    lead.party.send(Command::SubtitleSync {
+        media_gen: m.gen, source_hint: "f".repeat(64), lang: "tr".into(), translated: true, delay_ms: 350,
+    });
+    let result = member.until("subtitle", |event| match event {
+        Event::SubtitleSync { media_gen, source_hint, lang, translated, delay_ms } =>
+            Some((media_gen, source_hint, lang, translated, delay_ms)),
+        _ => None,
+    }).await;
+    assert_eq!(result, (m.gen, "f".repeat(64), "tr".into(), true, 350));
+}

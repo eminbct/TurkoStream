@@ -2,7 +2,7 @@ import { Shell } from "shell.slint";
 import { ContentTransition, Ts, FocusTarget } from "ts.slint";
 import { Theme } from "theme.slint";
 import { Ic, AppIcon } from "icons.slint";
-import { CtrlButton, MenuItem, SidePanel, Stepper, SettingNavRow, SettingToggleRow, SettingSliderRow, VScroll, RowHover, ColorPicker, UnderlineInput } from "widgets.slint";
+import { CtrlButton, MenuItem, SidePanel, Stepper, SettingNavRow, SettingToggleRow, SettingSliderRow, VScroll, RowHover, ColorPicker, UnderlineInput, TextButton } from "widgets.slint";
 import { PlayerState, NamedLang } from "state.slint";
 
 component SubtitleGroup inherits Rectangle {
@@ -16,6 +16,42 @@ component SubtitleGroup inherits Rectangle {
         padding-top: Ts.space-1; padding-bottom: Ts.space-1;
         @children
     }
+}
+
+// "文A" at the end of a track row: translate this very track into Turkish.
+// While it is being translated, its line count takes the glyph's place.
+component TranslateButton inherits Rectangle {
+    in property <string> track;
+    in property <bool> busy;
+    callback clicked;
+    width: root.busy ? max(44px, count.preferred-width + Ts.space-3) : 36px;
+    height: Theme.row-h;
+    accessible-role: button;
+    accessible-label: root.busy ? "Çevriliyor: " + root.track : "Türkçeye çevir: " + root.track;
+    accessible-action-default => { if (!root.busy) { root.clicked(); } }
+    ta := TouchArea {
+        enabled: !root.busy;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: 26px;
+        border-radius: Ts.r-sm;
+        background: root.busy ? transparent : ta.pressed ? Theme.hover-strong : ta.has-hover ? Theme.hover : #ffffff12;
+        animate background { duration: Ts.d-hover; }
+        if !root.busy: AppIcon {
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            data: Ic.translate; size: 16px; color: #ffffffe6;
+        }
+        count := Text {
+            visible: root.busy;
+            width: 100%; height: 100%;
+            text: PlayerState.sub-tr-total > 0 ? "\{PlayerState.sub-tr-done}/\{PlayerState.sub-tr-total}" : "…";
+            color: Theme.brand; font-size: 12px; horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+    FocusTarget { radius: Ts.r-sm; gap: 0px; hit => { if (!root.busy) { root.clicked(); } } }
 }
 
 // The multi-page subtitle side panel (tracks · style · online search).
@@ -42,6 +78,15 @@ export component SubtitlePanel inherits SidePanel {
     callback set-sub-delay(float);
     callback download-sub(int);
     callback sync-sub();
+    callback sub-sync-stop();
+    callback sub-sync-reset();
+    callback sub-translate-track(int);
+
+    // A delay set by hand is no longer the one the check found.
+    function delay-edited() {
+        if (PlayerState.sub-sync-phase == "synced") { PlayerState.sub-sync-phase = ""; }
+        root.set-sub-delay(PlayerState.sub-delay);
+    }
 
     property <[NamedLang]> search-langs: [
         { code: "", name: "All" }, { code: "por", name: "Português" }, { code: "pob", name: "Português (BR)" },
@@ -81,6 +126,55 @@ export component SubtitlePanel inherits SidePanel {
             opacity: 0.25 + 0.75 * section.progress;
             padding-left: Ts.space-2; padding-right: Ts.space-2; padding-bottom: Ts.space-2;
             spacing: Ts.space-2;
+            // Live timing check. Nothing here moves on its own: it changes
+            // only when the check reports something.
+            SubtitleGroup {
+                primary: PlayerState.sub-sync-phase == "listening" || PlayerState.sub-sync-phase == "provisional";
+                if PlayerState.sub-sync-phase == "": MenuItem { icon: Ic.refresh; label: "Sesle Eşitle"; clicked => { root.sync-sub(); } }
+                if PlayerState.sub-sync-phase != "": VerticalLayout {
+                    padding-left: Theme.pad; padding-right: Ts.space-2;
+                    padding-top: Ts.space-2; padding-bottom: Ts.space-1;
+                    spacing: Ts.space-1;
+                    HorizontalLayout {
+                        spacing: Ts.space-2; padding-right: Ts.space-2;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle { width: 8px; height: 8px; border-radius: 4px; background: PlayerState.sub-sync-phase == "error" ? #ffffff80 : Theme.brand; }
+                        }
+                        Text {
+                            text: PlayerState.sub-sync-phase == "listening"
+                                    ? (PlayerState.sub-sync-heard != "" ? "Ses dinleniyor · " + PlayerState.sub-sync-heard : "Ses dinleniyor…")
+                                : PlayerState.sub-sync-phase == "provisional"
+                                    ? (PlayerState.sub-sync-offset != "" ? PlayerState.sub-sync-offset + " · Doğrulanıyor…" : "Doğrulanıyor…")
+                                : PlayerState.sub-sync-phase == "synced"
+                                    ? (PlayerState.sub-sync-offset != "" ? PlayerState.sub-sync-offset + " · Eşitlendi" : "Eşitlendi")
+                                : PlayerState.sub-sync-msg;
+                            color: #ffffffe6; font-size: 13px; wrap: word-wrap;
+                            vertical-alignment: center; horizontal-stretch: 1;
+                        }
+                    }
+                    if PlayerState.sub-sync-phase == "listening" && PlayerState.sub-sync-progress > 0: HorizontalLayout {
+                        padding-right: Ts.space-2; padding-top: Ts.space-1;
+                        Rectangle {
+                            height: 3px; border-radius: 1.5px; background: #ffffff1f;
+                            Rectangle {
+                                x: 0px; height: 100%; border-radius: 1.5px; background: Theme.brand;
+                                width: parent.width * max(0, min(1, PlayerState.sub-sync-progress));
+                                animate width { duration: Ts.d-selection; }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        if PlayerState.sub-sync-phase == "listening" || PlayerState.sub-sync-phase == "provisional":
+                            TextButton { text: "Durdur"; clicked => { root.sub-sync-stop(); } }
+                        if PlayerState.sub-sync-phase == "synced" && PlayerState.sub-delay != 0:
+                            TextButton { text: "Sıfırla"; clicked => { root.sub-sync-reset(); } }
+                        if PlayerState.sub-sync-phase == "synced" || PlayerState.sub-sync-phase == "error":
+                            TextButton { text: "Yeniden eşitle"; clicked => { root.sync-sub(); } }
+                    }
+                }
+            }
             SubtitleGroup {
                 primary: true;
                 MenuItem { icon: Ic.search; label: "Türkçe Bul ve Eşitle"; clicked => { Shell.sub-set-flag("find-now", true); } }
@@ -107,7 +201,6 @@ export component SubtitlePanel inherits SidePanel {
                 }
             }
             SubtitleGroup {
-                MenuItem { icon: Ic.refresh; label: "Sesle Senkronize Et"; clicked => { root.sync-sub(); } }
                 MenuItem { icon: Ic.search; label: "Çevrimiçi Ara"; arrow: true; clicked => { PlayerState.sub-page = "search"; root.do-search(); } }
             }
             SubtitleGroup {
@@ -124,7 +217,21 @@ export component SubtitlePanel inherits SidePanel {
                         padding-left: Theme.pad; height: Ts.space-5;
                         Text { text: t.lang; color: #ffffff99; font-size: 11px; font-weight: 700; vertical-alignment: center; }
                     }
-                    MenuItem { show-check: true; checked: t.selected; active: t.selected; label: t.label; clicked => { root.select-sub(t.id); } }
+                    HorizontalLayout {
+                        padding-right: t.lang == "Türkçe" ? 0px : Theme.hover-inset;
+                        MenuItem {
+                            horizontal-stretch: 1;
+                            show-check: true; checked: t.selected; active: t.selected;
+                            // Our own translation says what it was made from.
+                            label: t.label == "Türkçe · Çeviri" && PlayerState.sub-tr-label != "" ? PlayerState.sub-tr-label : t.label;
+                            clicked => { root.select-sub(t.id); }
+                        }
+                        if t.lang != "Türkçe": TranslateButton {
+                            track: t.label;
+                            busy: PlayerState.sub-tr-active && PlayerState.sub-tr-track == t.id;
+                            clicked => { root.sub-translate-track(t.id); }
+                        }
+                    }
                 }
             }
             SubtitleGroup {
@@ -132,9 +239,9 @@ export component SubtitlePanel inherits SidePanel {
                 Stepper {
                     label: "Gecikme · 0,1 sn"; value: "\{round(PlayerState.sub-delay * 10) / 10}s";
                     active: PlayerState.sub-delay != 0;
-                    dec => { PlayerState.sub-delay = round((PlayerState.sub-delay - 0.1) * 10) / 10; root.set-sub-delay(PlayerState.sub-delay); }
-                    inc => { PlayerState.sub-delay = round((PlayerState.sub-delay + 0.1) * 10) / 10; root.set-sub-delay(PlayerState.sub-delay); }
-                    reset => { PlayerState.sub-delay = 0; root.set-sub-delay(0); }
+                    dec => { PlayerState.sub-delay = round((PlayerState.sub-delay - 0.1) * 10) / 10; root.delay-edited(); }
+                    inc => { PlayerState.sub-delay = round((PlayerState.sub-delay + 0.1) * 10) / 10; root.delay-edited(); }
+                    reset => { PlayerState.sub-delay = 0; root.delay-edited(); }
                 }
             }
         }
@@ -242,6 +349,10 @@ export component SubtitlePanel inherits SidePanel {
                 }
             }
             MenuItem { icon: Ic.globe; label: PlayerState.search-lang-name; arrow: true; clicked => { PlayerState.sub-page = "searchLang"; } }
+            if !PlayerState.searching && PlayerState.sub-lang-counts != "": HorizontalLayout {
+                padding-left: Theme.pad; padding-right: Theme.pad;
+                Text { text: PlayerState.sub-lang-counts; wrap: word-wrap; color: #ffffffb3; font-size: 12px; }
+            }
             VerticalLayout {
                 VerticalLayout {
                     if PlayerState.searching: Text { text: "Altyazı aranıyor…"; color: #ffffffb3; font-size: 12px; height: 60px; horizontal-alignment: center; vertical-alignment: center; }

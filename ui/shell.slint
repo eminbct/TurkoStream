@@ -430,6 +430,7 @@ export global Shell {
     // Optional subtitle sources (bridge::settings): only whether a key is saved.
     in-out property <bool> sub-source-key;
     in-out property <bool> sub-dl-key;
+    in-out property <bool> sub-wyzie-key;
     in-out property <string> sub-key-status;
     callback sub-key-save(string, string);   // provider, key ("" removes it)
     in-out property <string> cache-size;
@@ -4595,7 +4596,8 @@ component SettingsPage inherits Rectangle {
                             text: "Yedek Altyazı Kaynakları (İsteğe Bağlı)";
                             note: Shell.sub-key-status != "" ? Shell.sub-key-status : "Anahtar yoksa bu kaynaklara istek gönderilmez. Anahtar Windows DPAPI ile şifrelenir ve yalnızca kendi kaynağına gider.";
                             SubKeyRow { provider: "SubSource"; saved: Shell.sub-source-key; desc: self.saved ? "Kayıtlı. OpenSubtitles ile birlikte aranır." : "Ücretsiz anahtar subsource.net hesabınızda."; }
-                            SubKeyRow { last: true; provider: "SubDL"; saved: Shell.sub-dl-key; desc: self.saved ? "Kayıtlı. OpenSubtitles ile birlikte aranır." : "Ücretsiz anahtar subdl.com hesabınızda."; }
+                            SubKeyRow { provider: "SubDL"; saved: Shell.sub-dl-key; desc: self.saved ? "Kayıtlı. OpenSubtitles ile birlikte aranır." : "Ücretsiz anahtar subdl.com hesabınızda."; }
+                            SubKeyRow { last: true; provider: "Wyzie"; saved: Shell.sub-wyzie-key; desc: self.saved ? "Kayıtlı. OpenSubtitles ile birlikte aranır." : "Ücretsiz anahtar sub.wyzie.io/redeem sayfasında. Günde 1000 istek."; }
                         }
                         if Shell.settings-tab == 7: SettingGroup {
                             text: "SmartSkip";

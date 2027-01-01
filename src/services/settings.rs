@@ -55,12 +55,14 @@ pub struct PlayerSettings {
     /// Current-user DPAPI ciphertext only. Empty disables TMDB.
     #[serde(default)]
     pub tmdb_sealed: Vec<u8>,
-    /// The user's own SubSource and SubDL keys (`sub_providers`), sealed the
+    /// The user's own SubSource, SubDL and Wyzie keys (`sub_providers`), sealed the
     /// same way (`secret_store::seal_key`). Empty: that source is not asked.
     #[serde(default)]
     pub subsource_sealed: Vec<u8>,
     #[serde(default)]
     pub subdl_sealed: Vec<u8>,
+    #[serde(default)]
+    pub wyzie_sealed: Vec<u8>,
     pub volume: f64,
     pub speed: f64,
     pub remember_position: bool,
@@ -403,6 +405,7 @@ impl Default for PlayerSettings {
             tmdb_sealed: Vec::new(),
             subsource_sealed: Vec::new(),
             subdl_sealed: Vec::new(),
+            wyzie_sealed: Vec::new(),
             auto_next: false,
             seek_thumbs: true,
             update_check: true,

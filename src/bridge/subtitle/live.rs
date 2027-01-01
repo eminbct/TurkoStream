@@ -1,4 +1,5 @@
 use super::*;
+use crate::bridge::tracks as timing;
 use crate::services::tracks::user_secondary;
 use services::{
     opensubtitles as os,
@@ -17,6 +18,8 @@ pub(super) struct Owner {
     epoch: u64,
     generation: Option<u64>,
     delay: f64,
+    translation_source: Option<(i64, timing::TimingKey)>,
+    baked: bool,
 }
 
 impl Owner {
@@ -33,6 +36,8 @@ impl Owner {
             app: app.clone(),
             path: m.get_property_string("path").unwrap_or_default(),
             delay: m.get::<f64>("sub-delay").unwrap_or_default(),
+            translation_source: None,
+            baked: false,
             m,
             edit,
             epoch: crate::mpv::events::analysis_epoch(),
@@ -57,7 +62,6 @@ impl Owner {
                 .m
                 .get_property_string("path")
                 .is_ok_and(|v| v == self.path)
-            && (self.m.get::<f64>("sub-delay").unwrap_or_default() - self.delay).abs() < 1e-3
     }
     pub fn post(&self, f: impl FnOnce(&MainWindow, &Self) + Send + 'static) {
         let owner = self.clone();
@@ -170,6 +174,8 @@ impl Owner {
                 continue;
             };
             if requested != Some(id) {
+                let output = tracks.iter().find(|t| reload && t.track_type == "sub" && t.id == id)
+                    .map(|t| timing::timing_key(&self.path, t));
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 self.post(move |_, owner| {
                     if replace && owner.m.get::<i64>("sid").ok() != old {
@@ -182,7 +188,25 @@ impl Owner {
                     {
                         return;
                     }
-                    let _ = tx.send(TracksService::select_subtitle(&owner.m, id).is_ok());
+                    // Read the source delay at commit, not when the job was
+                    // started. A reload keeps any newer edit on the translation.
+                    let inherit = owner.translation_source.as_ref().zip(output)
+                        .filter(|((_, key), out)| old != Some(id)
+                            || timing::translation_source(out).as_ref() != Some(&key.1))
+                        .map(|((source, key), out)| {
+                            let saved = timing::saved_timing(key).unwrap_or_default();
+                            let current = (old == Some(*source)).then(|| timing::current_timing(&owner.m, saved.verified));
+                            let value = translation_timing(saved, current, owner.baked);
+                            if !owner.baked { timing::remember_timing(key.clone(), value); }
+                            (out, key.1.clone(), value)
+                        });
+                    let ok = TracksService::select_subtitle(&owner.m, id).is_ok();
+                    if let Some((out, source, value)) = inherit.filter(|_| ok) {
+                        timing::apply_timing(&owner.m, value);
+                        timing::remember_timing(out.clone(), value);
+                        timing::bind_translation(out, source);
+                    }
+                    let _ = tx.send(ok);
                 });
                 if !rx.await.unwrap_or(false) {
                     return false;
@@ -225,6 +249,15 @@ impl Owner {
     }
 }
 
+fn translation_timing(saved: timing::SavedTiming, current: Option<timing::SavedTiming>, baked: bool) -> timing::SavedTiming {
+    if baked {
+        return timing::SavedTiming { verified: true, ..Default::default() };
+    }
+    let mut value = current.unwrap_or(saved);
+    value.verified |= saved.verified || value.delay_secs.abs() >= 1e-3 || (value.fps_ratio - 1.).abs() >= 1e-6;
+    value
+}
+
 fn matches_file(t: &TrackInfo, key: &str) -> bool {
     !key.is_empty()
         && t.track_type == "sub"
@@ -253,6 +286,8 @@ pub(super) fn visible(
 static RETRY_COUNT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static PREVIOUS_TEXT: Mutex<Option<(String, SubDoc)>> = Mutex::new(None);
 static ACCUM: Mutex<Option<(String, SubDoc)>> = Mutex::new(None);
+// A verified rate/cut correction lives in the aligned copy, not in sub-delay.
+static ALIGNED_SOURCES: Mutex<Vec<(timing::TimingKey, PathBuf)>> = Mutex::new(Vec::new());
 
 /// The playing video, its subtitle files whose timing could not be proven,
 /// and the note given for each (`Io::judged`).
@@ -322,7 +357,7 @@ pub(super) fn pinned_source() -> Option<i64> {
 pub(super) fn restore_secondary_pin() {
     let pin = SECONDARY_PIN
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
     if let Some(pin) = pin {
         restore_pin_record(pin);
@@ -351,12 +386,12 @@ static REFERENCE_PIN: Mutex<Option<ReferencePin>> = Mutex::new(None);
 static REFERENCE_WANTED: Mutex<Option<(String, i64, u64)>> = Mutex::new(None);
 
 pub(super) fn want_reference(path: &str, id: i64, generation: u64) {
-    *REFERENCE_WANTED.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.to_owned(), id, generation));
+    *REFERENCE_WANTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((path.to_owned(), id, generation));
 }
 
 /// Pins the wanted track of `path` now.
 pub(super) fn pin_wanted_reference(m: &Arc<MpvPlayer>, path: &str) {
-    let wanted = REFERENCE_WANTED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let wanted = REFERENCE_WANTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     if let Some((_, id, generation)) = wanted.filter(|w| w.0 == path) {
         if let Some(since) = pin_reference_sub(m, path, id, generation) {
             tracing::debug!(id, since, "subtitle: sync reference cached");
@@ -365,7 +400,7 @@ pub(super) fn pin_wanted_reference(m: &Arc<MpvPlayer>, path: &str) {
 }
 
 fn forget_wanted_reference(generation: Option<u64>) {
-    let mut w = REFERENCE_WANTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = REFERENCE_WANTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if generation.is_none_or(|g| w.as_ref().is_some_and(|w| w.2 == g)) {
         w.take();
     }
@@ -373,7 +408,7 @@ fn forget_wanted_reference(generation: Option<u64>) {
 
 pub(super) fn restore_reference_pin() {
     forget_wanted_reference(None);
-    let pin = REFERENCE_PIN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let pin = REFERENCE_PIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     if let Some(p) = pin {
         restore_pin_record(p.pin);
     }
@@ -383,7 +418,7 @@ pub(super) fn restore_reference_pin() {
 fn restore_reference_pin_of(generation: u64) {
     forget_wanted_reference(Some(generation));
     let pin = {
-        let mut guard = REFERENCE_PIN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = REFERENCE_PIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.as_ref().is_some_and(|p| p.generation == generation) {
             guard.take()
         } else {
@@ -436,8 +471,8 @@ pub(super) fn pin_reference_sub(m: &Arc<MpvPlayer>, path: &str, id: i64, generat
     }
     let borrow = borrow_slot(m, path, id);
     if user_secondary().is_some() && !borrow && !secondary_borrowed() { return None; }
-    let translation_pinned = SECONDARY_PIN.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    let mut guard = REFERENCE_PIN.lock().unwrap_or_else(|e| e.into_inner());
+    let translation_pinned = SECONDARY_PIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+    let mut guard = REFERENCE_PIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ours = guard.as_ref().is_some_and(|p| p.pin.path == path && p.pin.source_id == id);
     match reference_pin_action(m.get::<i64>("sid").ok(), if borrow { "no" } else { &secondary }, id, ours, translation_pinned) {
         ReferencePinAction::Skip => return None,
@@ -487,7 +522,7 @@ pub(super) fn pin_reference_sub(m: &Arc<MpvPlayer>, path: &str, id: i64, generat
 pub(super) fn reference_pin_since(path: &str, id: i64) -> Option<f64> {
     REFERENCE_PIN
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .filter(|p| p.pin.path == path && p.pin.source_id == id)
         .map(|p| p.since)
@@ -509,7 +544,7 @@ pub(super) fn pin_secondary_sub(m: &Arc<MpvPlayer>, path: &str, source_id: i64) 
     // saves is the user's, not a reference pin's.
     restore_reference_pin();
     let old = {
-        let mut guard = SECONDARY_PIN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = SECONDARY_PIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = guard.as_ref() {
             if existing.path == path && existing.source_id == source_id {
                 if m.get::<i64>("secondary-sid").ok() == Some(source_id) {
@@ -547,7 +582,7 @@ pub(super) fn pin_secondary_sub(m: &Arc<MpvPlayer>, path: &str, source_id: i64) 
         let _ = m.set::<&str>("secondary-sub-visibility", &prev_secondary_vis);
         return;
     }
-    *SECONDARY_PIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(SecondaryPin {
+    *SECONDARY_PIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(SecondaryPin {
         mpv: m.clone(),
         path: path.to_owned(),
         source_id,
@@ -568,7 +603,7 @@ pub(super) fn pin_secondary_sub(m: &Arc<MpvPlayer>, path: &str, source_id: i64) 
             let keep = done.await.unwrap_or(false)
                 && SECONDARY_PIN
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_ref()
                     .is_some_and(|p| {
                         p.path == expected_path
@@ -661,11 +696,11 @@ pub(super) fn shown_cue(m: &MpvPlayer, id: i64) -> Option<(String, f64)> {
 
 /// Whether an HTTP subtitle window of this link already failed.
 pub(super) fn http_window_failed(path: &str) -> bool {
-    EXTRACT_FAILED.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(path)
+    EXTRACT_FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_deref() == Some(path)
 }
 
 pub(super) fn note_http_window_failed(path: &str) {
-    *EXTRACT_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_owned());
+    *EXTRACT_FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path.to_owned());
 }
 
 fn overlap_offset(prev: &SubDoc, next: &SubDoc) -> Option<f64> {
@@ -701,9 +736,11 @@ fn op13_overlap_requires_unique_agreeing_cues() {
 }
 
 pub(super) fn reset_accumulated() {
+    services::translate::report_progress(0, 0);
+    ALIGNED_SOURCES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     RETRY_COUNT.store(0, Ordering::Relaxed);
-    *PREVIOUS_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *ACCUM.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PREVIOUS_TEXT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *ACCUM.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     restore_secondary_pin();
     restore_reference_pin();
 }
@@ -720,6 +757,8 @@ pub(super) struct Live {
     content_cache: Option<PathBuf>,
     source_lang: String,
     source_key: Option<String>,
+    whole: bool,
+    first_batch: bool,
     dir: Option<Arc<stream::TempDir>>,
     singles: Arc<AtomicU64>,
     cancel: tokio::sync::watch::Receiver<bool>,
@@ -740,6 +779,7 @@ pub(super) struct Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
+        if self.whole { self.owner.whole_file(false); }
         if (!self.scheduled_next.load(Ordering::Relaxed) || secondary_borrowed())
             && self.embedded_source.is_some()
             && self.owner.generation.is_some_and(coord_current)
@@ -815,6 +855,8 @@ impl Live {
             content_cache: None,
             source_lang: String::new(),
             source_key: None,
+            whole: false,
+            first_batch: true,
             dir,
             singles: SINGLE_BUDGET.with_borrow(Clone::clone),
             cancel: coord_cancel_rx(),
@@ -851,18 +893,11 @@ impl Live {
     }
 
     pub fn position(&self) -> f64 {
-        (self.owner.m.get::<f64>("time-pos").unwrap_or_default() - self.owner.delay).max(0.)
+        (self.owner.m.get::<f64>("time-pos").unwrap_or_default() - self.owner.m.get::<f64>("sub-delay").unwrap_or(self.owner.delay)).max(0.)
     }
 
     fn track_accum_key(&self, t: &TrackInfo) -> String {
-        crate::bridge::sources::digest((
-            &self.owner.path,
-            t.ff_index,
-            &t.external_filename,
-            &t.codec,
-            &t.lang,
-            self.owner.delay.to_bits(),
-        ))
+        crate::bridge::sources::digest(timing::timing_key(&self.owner.path, t))
     }
 
     async fn buffered(
@@ -923,8 +958,9 @@ impl Live {
             return;
         };
         let (text_p, start_p) = (format!("{prefix}-text"), format!("{prefix}-start"));
+        let delay_p = format!("{prefix}-delay");
         for _ in 0..8 {
-            if !self.current() {
+            if !self.current() || m.get::<f64>(&delay_p).is_ok_and(|d| d.abs() >= 1e-3) {
                 return;
             }
             let text = m.get_property_string(&text_p).unwrap_or_default();
@@ -936,6 +972,7 @@ impl Live {
                 }
                 return;
             }
+            if self.whole { break; }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
@@ -1227,6 +1264,43 @@ impl Io for Live {
         ok
     }
     fn near(&self) -> Option<f64> { Some(self.position()) }
+    fn whole_file(&self) -> bool { self.whole }
+    fn progress(&self, done: usize, total: usize) {
+        if self.current() { services::translate::report_progress(done, total); }
+    }
+    fn verified_source(&mut self, t: &TrackInfo) -> bool {
+        self.owner.baked = false;
+        let key = timing::timing_key(&self.owner.path, t);
+        if timing::saved_timing(&key).is_some_and(|v| v.verified) { return true; }
+        let copy = ALIGNED_SOURCES.lock().ok().and_then(|known|
+            known.iter().find(|(k, _)| k == &key).map(|(_, p)| p.clone()));
+        if let Some(copy) = copy.filter(|p| p.is_file()) {
+            self.owner.baked = true;
+            self.aligned = Some((t.external_filename.clone(), copy));
+            return true;
+        }
+        if self.owner.m.get::<i64>("sid").ok() != Some(t.id) { return false; }
+        let value = timing::current_timing(&self.owner.m, true);
+        let aligned = t.external && is_under_dir(&t.external_filename, &subfiles::cache_dir())
+            && std::path::Path::new(&t.external_filename)
+            .file_name().is_some_and(|v| v.to_string_lossy().starts_with("synced_"));
+        if aligned || value.delay_secs.abs() >= 1e-3 || (value.fps_ratio - 1.).abs() >= 1e-6 {
+            timing::remember_timing(key, value);
+            return true;
+        }
+        false
+    }
+    fn source_verified(&mut self, t: &TrackInfo, aligned: Option<&std::path::Path>) {
+        let key = timing::timing_key(&self.owner.path, t);
+        self.owner.baked = aligned.is_some();
+        if let Some(copy) = aligned {
+            let mut known = ALIGNED_SOURCES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            known.retain(|(k, _)| k != &key);
+            known.push((key, copy.to_owned()));
+        } else {
+            timing::remember_timing(key, timing::SavedTiming { verified: true, ..Default::default() });
+        }
+    }
     fn read_deferred(&self) -> bool { self.deferred }
     async fn wait_for_read(&mut self) -> Option<f64> {
         if !self.need_cache_ahead {
@@ -1275,12 +1349,18 @@ impl Io for Live {
         self.current().then(|| self.position())
     }
     async fn window(&mut self, t: &TrackInfo) -> Option<flow::Window> {
+        if self.whole {
+            self.owner.whole_file(false);
+            self.whole = false;
+        }
         self.deferred = false;
         self.need_cache_ahead = false;
         self.cache = None;
         self.content_cache = None;
         self.source_lang = util::lang_code(&t.lang).or_else(|| util::lang_code(&t.title)).unwrap_or_default();
         self.source_key = Some(self.track_accum_key(t));
+        self.owner.translation_source = Some((t.id, timing::timing_key(&self.owner.path, t)));
+        self.first_batch = true;
         self.embedded_source = (!t.external).then_some(t.id);
         let all_tracks = TracksService::get_all(&self.owner.m);
         if !all_tracks.iter().any(|now| {
@@ -1321,6 +1401,13 @@ impl Io for Live {
             _ => "srt",
         };
         let remote = path.contains("://");
+        self.whole = !remote || t.external;
+        let window_until = until;
+        if self.whole {
+            if !self.current() { return None; }
+            until = f64::INFINITY;
+            self.owner.whole_file(true);
+        }
         let ctx = sync_source(&path, self.hint.stream_http.as_ref(), None).ctx;
         let gate = || playback::may_read(&m, Helper::Thumb) && !fusion::sync::analysis_active();
         let mut buffered = None;
@@ -1372,13 +1459,13 @@ impl Io for Live {
         };
         if !version.is_empty() {
             let key = crate::bridge::sources::digest((
-                "window-v5",
+                if self.whole { "whole-v6" } else { "window-v6" },
                 t.ff_index,
                 &t.lang,
                 &t.title,
                 &t.codec,
-                start,
-                end,
+                if self.whole { 0. } else { start },
+                if self.whole { 0. } else { end },
             ));
             let p = translated_cache_path(&version, &key, fmt);
             if let Some(doc) = parsed(&p) {
@@ -1406,7 +1493,7 @@ impl Io for Live {
             self.duration > 0. && size > 0. && size / self.duration * (end - from) > HEAVY_WINDOW_BYTES
         };
         let http_failed = remote && !t.external
-            && EXTRACT_FAILED.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(path.as_str());
+            && EXTRACT_FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_deref() == Some(path.as_str());
         let cache_read = remote && !t.external
             && (seek_cap == Some(services::stream_caps::Seek::CacheOnly) || bounded || heavy || http_failed
                 || !gate() || self.embedded_source == Some(t.id));
@@ -1480,28 +1567,35 @@ impl Io for Live {
                     {
                         return None;
                     }
-                    segments.retain(|seg| {
-                        seg.end_ms >= (from * 1000.) as u64 && seg.start_ms < (end * 1000.) as u64
-                    });
-                    if segments.len() > 32 {
-                        return None;
+                    // A bounded VOD playlist can be materialized completely.
+                    // Large playlists still use the window budget until the
+                    // full text has been downloaded by the provider.
+                    if segments.len() > HLS_REF_MAX_SEGMENTS {
+                        self.whole = false;
+                        self.owner.whole_file(false);
+                        until = window_until;
+                        segments.retain(|seg| {
+                            seg.end_ms >= (from * 1000.) as u64 && seg.start_ms < (end * 1000.) as u64
+                        });
+                        if segments.len() > 32 { return None; }
                     }
                     if let Some(first) = segments.first_mut() {
                         first.reset = true;
                     }
                     let mut texts = Vec::new();
                     let mut total = 0;
-                    for seg in &segments {
-                        if !gate() || !self.current() {
-                            return None;
+                    for chunk in segments.chunks(4) {
+                        if !gate() || !self.current() { return None; }
+                        let reads = chunk.iter().map(|seg| {
+                            let headers = sub_request_headers(&seg.url, self.hint.stream_http.as_ref());
+                            async move { subfiles::get_bytes(&seg.url, &headers, &seg.url).await.ok() }
+                        }).collect();
+                        for bytes in services::smartskip::online::join_all(reads).await {
+                            let bytes = bytes?;
+                            total += bytes.len();
+                            if total > HLS_REF_MAX_BYTES { return None; }
+                            texts.push(extract::decode_subtitle_bytes(&bytes, "", false));
                         }
-                        let seg_hdrs = sub_request_headers(&seg.url, self.hint.stream_http.as_ref());
-                        let b = subfiles::get_bytes(&seg.url, &seg_hdrs, &seg.url).await.ok()?;
-                        total += b.len();
-                        if total > HLS_REF_MAX_BYTES {
-                            return None;
-                        }
-                        texts.push(extract::decode_subtitle_bytes(&b, "", false));
                     }
                     extract::join_hls_vtt_segments(&segments, &texts)?
                 } else {
@@ -1513,6 +1607,9 @@ impl Io for Live {
                 }
                 extract::extract_doc_from_file(&path, "", false).ok()?
             }
+        } else if !remote {
+            extract::extract_doc_from_video(&path, t.id, t.ff_index, fmt == "ass", None,
+                Some(self.cancel.clone())).await.ok()?
         } else {
             if remote {
                 if cache_read {
@@ -1545,7 +1642,7 @@ impl Io for Live {
                 },
             };
             if extracted.is_none() && remote && !*self.cancel.borrow() {
-                *EXTRACT_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
+                *EXTRACT_FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path.clone());
                 tracing::info!("subtitle window: HTTP read failed, next reads use mpv's cache");
                 if !can_dump && !fusion::sync::analysis_active() && self.current() {
                     pin_secondary_sub(&m, &self.owner.path, t.id);
@@ -1579,8 +1676,9 @@ impl Io for Live {
                 return None;
             }
         };
-        let mut doc =
-            doc.subset(|c| c.end_ms >= (from * 1000.) as u64 && c.start_ms < (end * 1000.) as u64);
+        let mut doc = if self.whole { doc } else {
+            doc.subset(|c| c.end_ms >= (from * 1000.) as u64 && c.start_ms < (end * 1000.) as u64)
+        };
         if !t.external {
             if remote && !doc.cues.is_empty() && self.current() {
                 let key = self.track_accum_key(t);
@@ -1594,14 +1692,14 @@ impl Io for Live {
                     self.calibrate(t, &mut doc).await;
                 }
                 if self.current() {
-                    *PREVIOUS_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, doc.clone()));
+                    *PREVIOUS_TEXT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, doc.clone()));
                 }
-            } else {
+            } else if !self.whole || !self.verified_source(t) {
                 self.calibrate(t, &mut doc).await;
             }
         }
         if self.current() && secondary_borrowed() { restore_secondary_pin(); }
-        let file = partial::window_path(&subfiles::cache_dir().join("auto_tr_trans"), &doc, &self.source_lang);
+        let file = partial::window_path(&subfiles::cache_dir().join("auto_tr_trans").join("v6"), &doc, &self.source_lang);
         if let Some(hit) = parsed(&file).filter(|hit| hit.cues.len() == doc.cues.len()
             && hit.cues.iter().zip(&doc.cues).all(|(a,b)| (a.start_ms,a.end_ms) == (b.start_ms,b.end_ms))) {
             return Some(flow::Window { doc: hit, cached: true, until });
@@ -1614,13 +1712,26 @@ impl Io for Live {
         })
     }
     async fn translate(&mut self, doc: &mut SubDoc, group: &[usize], lang: &str) -> bool {
-        let singles = &self.singles;
-        let lang = if self.source_lang.is_empty() { lang } else { &self.source_lang };
-        services::translate::translate_doc_with(doc, group, lang, self.cancel.clone(), |v| {
-            services::translate::batch_from(v, singles, lang)
-        })
-        .await
-        .is_ok()
+        let singles = self.singles.clone();
+        let lang = if self.source_lang.is_empty() { lang.to_owned() } else { self.source_lang.clone() };
+        if std::mem::take(&mut self.first_batch) || !self.whole {
+            return services::translate::translate_doc_with(doc, group, &lang, self.cancel.clone(), |v| {
+                services::translate::batch_from(v, &singles, &lang)
+            }).await.is_ok();
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let work = services::translate::translate_remaining(doc, group, &lang, self.cancel.clone(), &singles, tx);
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut work => return result.is_ok(),
+                Some(snapshot) = rx.recv() => {
+                    let Some(path) = self.publish(&snapshot, false) else { return false };
+                    if !self.show(Target::Translation(path)).await { return false; }
+                }
+            }
+        }
     }
     fn publish(&mut self, doc: &SubDoc, complete: bool) -> Option<PathBuf> {
         if !self.current() { return None; }
@@ -1635,8 +1746,8 @@ impl Io for Live {
         // Merge into a copy; the session store changes only after this writer
         // is still current and its file is in place, so a stale run cannot
         // leave its lines behind.
-        let merged = match (&self.source_key, ACCUM.lock().unwrap_or_else(|e| e.into_inner()).as_ref()) {
-            (Some(key), Some((k, acc))) if k == key => {
+        let merged = match (&self.source_key, ACCUM.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()) {
+            (Some(key), Some((k, acc))) if !self.whole && k == key => {
                 let mut acc = acc.clone();
                 acc.merge_window(doc);
                 acc
@@ -1656,7 +1767,7 @@ impl Io for Live {
             return None;
         }
         if let Some(key) = &self.source_key {
-            *ACCUM.lock().unwrap_or_else(|e| e.into_inner()) = Some((key.clone(), merged));
+            *ACCUM.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key.clone(), merged));
         }
         Some(path)
     }
@@ -1669,8 +1780,12 @@ impl Io for Live {
             self.scheduled_next.store(false, Ordering::Relaxed);
             restore_secondary_pin();
         }
-        self.owner.post(move |_, _| {
+        let whole = self.whole;
+        let mut owner = self.owner.clone();
+        if whole { owner.epoch = crate::mpv::events::analysis_epoch(); }
+        owner.post(move |_, _| {
             if let Some(mut s) = AUTO_SESSION.get() {
+                if whole && !time.is_finite() { s.settled = true; }
                 s.resume = time;
                 AUTO_SESSION.set(Some(s));
             }
@@ -1743,7 +1858,7 @@ impl Io for Live {
             _ => None,
         };
         if result.is_some() {
-            let mut judged = JUDGED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut judged = JUDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if judged.0 != self.owner.path {
                 *judged = (self.owner.path.clone(), Vec::new());
             }
@@ -1761,7 +1876,7 @@ impl Io for Live {
         result
     }
     fn judged(&self, path: &std::path::Path) -> Option<&'static str> {
-        let judged = JUDGED.lock().unwrap_or_else(|e| e.into_inner());
+        let judged = JUDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = normalized(&path.to_string_lossy());
         judged.1.iter().find(|(k, _)| judged.0 == self.owner.path && *k == key).map(|(_, n)| *n)
     }
@@ -1905,7 +2020,7 @@ impl Io for Live {
         let key = self.track_accum_key(t);
         ACCUM
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .is_some_and(|(k, doc)| k == &key && !doc.cues.is_empty())
     }
@@ -1959,6 +2074,32 @@ fn demo_shift(path: PathBuf, dur: f64) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_inherits_the_latest_verified_timing_once() {
+        let saved = timing::SavedTiming { delay_secs: 1.25, fps_ratio: 25. / 24., verified: true };
+        let now = timing::SavedTiming { delay_secs: -0.75, ..saved };
+        assert_eq!(translation_timing(saved, None, false), saved);
+        assert_eq!(translation_timing(saved, Some(now), false), now);
+        assert_eq!(translation_timing(saved, Some(now), true),
+            timing::SavedTiming { verified: true, ..Default::default() });
+    }
+
+    #[test]
+    fn timing_is_scoped_to_video_and_track_and_not_the_delay() {
+        let track = sub_track(10, Some(3), true, false);
+        let key = timing::timing_key("timing-test-video", &track);
+        let value = timing::SavedTiming { delay_secs: 0.8, fps_ratio: 1., verified: true };
+        timing::remember_timing(key.clone(), value);
+        assert_eq!(timing::saved_timing(&key), Some(value));
+        assert_eq!(timing::saved_timing(&timing::timing_key("another-test-video", &track)), None);
+        let other = sub_track(11, Some(4), false, false);
+        assert_eq!(timing::saved_timing(&timing::timing_key("timing-test-video", &other)), None);
+        let new = timing::SavedTiming { delay_secs: -0.5, ..value };
+        timing::remember_timing(key.clone(), new);
+        assert_eq!(timing::timing_key("timing-test-video", &track), key);
+        assert_eq!(timing::saved_timing(&key), Some(new));
+    }
 
     #[test]
     fn cache_windows_are_reusable_across_sessions() {

@@ -157,6 +157,50 @@ impl Track {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Subtitle {
+    media_gen: u64,
+    source_hint: String,
+    lang: String,
+    translated: bool,
+    delay_ms: i32,
+}
+
+fn matches_subtitle(enabled: bool, local: &Subtitle, host: &Subtitle) -> bool {
+    enabled && host.media_gen != 0 && host.media_gen == local.media_gen
+        && !local.source_hint.is_empty() && local.source_hint == host.source_hint
+        && local.lang == host.lang && local.translated == host.translated
+        && (-600_000..=600_000).contains(&host.delay_ms)
+}
+
+fn subtitle_sample(m: &crate::mpv::player::MpvPlayer) -> Option<(i64, i32)> {
+    let delay = m.get::<f64>("sub-delay").ok()?;
+    if !delay.is_finite() || delay.abs() > 600. || !m.get::<bool>("sub-visibility").ok()? { return None; }
+    Some((m.get::<i64>("sid").ok()?, (delay * 1000.).round() as i32))
+}
+
+fn subtitle_identity(m: &crate::mpv::player::MpvPlayer, media_gen: u64) -> Option<(i64, Subtitle)> {
+    let (sid, delay_ms) = subtitle_sample(m)?;
+    let path = m.get_property_string("path").ok()?;
+    // An episode or provider alone does not identify a particular cut.
+    // Compare digests of the actual resource and subtitle. Fail closed on
+    // local proxies and different signatures. Never put the URL on the wire.
+    let url = reqwest::Url::parse(&path).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || matches!(url.host_str()?, "localhost" | "127.0.0.1" | "[::1]") {
+        return None;
+    }
+    let track = crate::services::tracks::TracksService::get_all(m).into_iter()
+        .find(|t| t.track_type == "sub" && t.id == sid && t.selected)?;
+    let lang = crate::util::lang_code(&track.lang).or_else(|| crate::util::lang_code(&track.title))?;
+    let key = super::tracks::timing_key(&path, &track);
+    let original = super::tracks::translation_source(&key);
+    let translated = original.is_some();
+    if !translated && super::tracks::is_translation_output(&track.external_filename) { return None; }
+    let fingerprint = original.unwrap_or(key.1);
+    let source_hint = super::sources::digest((key.0, fingerprint, m.get::<i64>("file-size").ok()));
+    Some((sid, Subtitle { media_gen, source_hint, lang, translated, delay_ms }))
+}
+
 struct Lobby {
     party: Party,
     code: String,
@@ -183,6 +227,9 @@ struct Lobby {
     act_due: bool,
     last_notice: Option<(Action, Instant)>,
     awaiting_start: bool,
+    subtitle_enabled: bool,
+    subtitle_sample: Option<(i64, i32)>,
+    subtitle_pending: Option<Subtitle>,
 }
 
 impl Lobby {
@@ -361,6 +408,7 @@ fn away(ui: &MainWindow) {
         l.last_notice = None;
         l.looked = None;
         l.looking = false;
+        l.subtitle_sample = None;
         l.later = false;
         if !std::mem::take(&mut l.live) { return None; }
         let hosting = l.hosting();
@@ -535,6 +583,7 @@ fn arrived(ui: &MainWindow, pos: f64) {
         (r, restore)
     }) else { return };
     tracing::info!("party: with the lobby");
+    sync_subtitle();
     if let Some(rate) = restore { at_speed(rate); }
     if let Some(r) = r { apply(ui, r); }
     push(ui);
@@ -554,6 +603,57 @@ pub(super) fn unopened(ui: &MainWindow, why: &str) {
 /// Where the lobby is now.
 pub(super) fn position() -> Option<f64> {
     lobby(|l| l.track.reference.map(|r| r.pos_at(Instant::now()))).flatten()
+}
+
+/// Per-lobby member preference. A local manual adjustment also opts out.
+pub(crate) fn set_subtitle_sync_enabled(enabled: bool) {
+    lobby(|l| {
+        l.subtitle_enabled = enabled;
+        if !enabled { l.subtitle_pending = None; }
+    });
+}
+
+pub(crate) fn subtitle_delay_changed() {
+    if lobby(|l| l.hosting()) == Some(false) {
+        set_subtitle_sync_enabled(false);
+        return;
+    }
+    sync_subtitle();
+}
+
+fn sync_subtitle() {
+    let Some((run, gen)) = session().filter(|(_, gen)| *gen != 0) else { return };
+    let Some(hosting) = lobby(|l| {
+        (l.live && l.online && (l.hosting() || l.subtitle_enabled && l.subtitle_pending.is_some()))
+            .then(|| l.hosting())
+    }).flatten() else { return };
+    let Some(ms) = mpv() else { return };
+    let entry = crate::mpv::events::current_entry();
+    let state = ms.clone();
+    crate::mpv::io::call(&ms, move |m| subtitle_identity(m, gen), move |sample| {
+        if session() != Some((run, gen)) || crate::mpv::events::stale(entry) { return; }
+        let Some((sid, local)) = sample else { return };
+        let sampled_delay = local.delay_ms;
+        let change = lobby(|l| {
+            if !l.live || !l.online || l.hosting() != hosting { return None; }
+            if hosting {
+                l.subtitle_sample = Some((sid, local.delay_ms));
+                l.party.send(Command::SubtitleSync { media_gen: gen, source_hint: local.source_hint,
+                    lang: local.lang, translated: local.translated, delay_ms: local.delay_ms });
+                return None;
+            }
+            let host = l.subtitle_pending.take()?;
+            matches_subtitle(l.subtitle_enabled, &local, &host).then_some(host.delay_ms)
+        }).flatten();
+        if let (Some(delay), Ok(m)) = (change, state.get()) {
+            // A local selection or slider edit while the worker was sampling wins.
+            if subtitle_sample(m) == Some((sid, sampled_delay))
+                && crate::services::tracks::TracksService::set_subtitle_delay(m, f64::from(delay) / 1000.).is_ok()
+            {
+                super::tracks::remember_active_timing(m, true);
+            }
+        }
+    });
 }
 
 /// The clock moved.
@@ -583,16 +683,31 @@ fn look() {
         l.looked = Some(Instant::now());
         Some((h.mpv.clone(), h.w.clone(), l.media.as_ref().map(|m| m.gen),h.run,l.looked))
     }) else { return };
-    crate::mpv::io::call(&mpv, |m| {
+    let watch_subtitle = lobby(|l| l.hosting() || l.subtitle_pending.is_some()) == Some(true);
+    crate::mpv::io::call(&mpv, move |m| {
         let on = |p: &str| m.get::<bool>(p).unwrap_or(false);
         let (paused, stalled, seeking, eof) = (on("pause"), on("paused-for-cache"), on("seeking"), on("eof-reached"));
         let dur = m.get::<f64>("duration").unwrap_or(0.0);
-        m.get::<f64>("time-pos").ok().map(|pos| Here { pos, dur, paused, stalled, seeking, eof, at: Instant::now() })
-    }, move |here| {
+        let here = m.get::<f64>("time-pos").ok().map(|pos| Here { pos, dur, paused, stalled, seeking, eof, at: Instant::now() });
+        let sub = if watch_subtitle && !crate::services::fusion::sync::analysis_active() { subtitle_sample(m) } else { None };
+        (here, sub)
+    }, move |(here, sub)| {
         if HUB.with_borrow(|h| h.as_ref().is_none_or(|h| h.run != run)) { return; }
         let looking = lobby(|l| l.looked == sample && std::mem::take(&mut l.looking)
             && l.media.as_ref().map(|m| m.gen) == gen && !crate::mpv::events::stale(entry));
-        if let (Some(here), Some(ui), Some(true)) = (here, w.upgrade(), looking) { seen(&ui, &here); }
+        if let (Some(here), Some(ui), Some(true)) = (here, w.upgrade(), looking) {
+            seen(&ui, &here);
+            if let Some(sample) = sub {
+                let changed = lobby(|l| {
+                    let previous = l.subtitle_sample.replace(sample);
+                    if !l.hosting() { return previous != Some(sample) && l.subtitle_pending.is_some(); }
+                    // A fresh zero is just mpv's default. Do not overwrite a
+                    // member's own calibration when the host opens a track.
+                    previous != Some(sample) && (sample.1 != 0 || previous.is_some_and(|p| p.0 == sample.0))
+                });
+                if changed == Some(true) { sync_subtitle(); }
+            }
+        }
     });
 }
 
@@ -732,7 +847,20 @@ fn on_event(ui: &MainWindow, run: u64, e: Event) {
             }) else { return };
             if promoted { inherited(ui); }
         }
-        Event::Load(m, r) => to_title(ui, &m, r),
+        Event::Load(m, r) => {
+            lobby(|l| { l.subtitle_pending = None; l.subtitle_sample = None; });
+            to_title(ui, &m, r);
+        }
+        Event::SubtitleSync { media_gen, source_hint, lang, translated, delay_ms } => {
+            let apply = lobby(|l| {
+                if !l.online || l.hosting() || !l.subtitle_enabled
+                    || l.media.as_ref().is_none_or(|m| m.gen != media_gen) { return false; }
+                l.subtitle_sample = None;
+                l.subtitle_pending = Some(Subtitle { media_gen, source_hint, lang, translated, delay_ms });
+                l.live
+            });
+            if apply == Some(true) { sync_subtitle(); }
+        }
         // The start is held back until this one comes.
         Event::State { reference: r, actor, automatic } => {
             if lobby(|l| l.act_due && l.live && l.online && l.may()) == Some(true) { return; }
@@ -908,6 +1036,7 @@ fn entered(ui: &MainWindow, run: u64, made: Result<Party, String>) {
                     party, code: String::new(), view: None, online: true, waiting: 0, media: None, unopened: false, preparing:false, buffered_ms:0, buffering:false, refused: None, track: Track::default(), live: false, was: true,
                     looked: None, looking: false, later: false, act_at: None, act_due: false,
                     last_notice: None, awaiting_start: false,
+                    subtitle_enabled: true, subtitle_sample: None, subtitle_pending: None,
                 });
                 None
             }
@@ -1135,6 +1264,25 @@ pub(crate) fn wire(ui: &MainWindow, mpv: &Arc<MpvState>, app: &Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtitle_sync_requires_the_same_resource_generation_track_and_consent() {
+        let local = Subtitle { media_gen: 3, source_hint: "a".repeat(64), lang: "en".into(), translated: false, delay_ms: 0 };
+        let mut host = Subtitle { delay_ms: -1250, ..local.clone() };
+        assert!(matches_subtitle(true, &local, &host));
+        assert!(!matches_subtitle(false, &local, &host));
+        host.source_hint = "b".repeat(64);
+        assert!(!matches_subtitle(true, &local, &host));
+        host.source_hint.clone_from(&local.source_hint);
+        host.translated = true;
+        assert!(!matches_subtitle(true, &local, &host));
+        host.translated = false;
+        host.lang = "de".into();
+        assert!(!matches_subtitle(true, &local, &host));
+        host.lang = "en".into();
+        host.media_gen = 2;
+        assert!(!matches_subtitle(true, &local, &host));
+    }
 
     #[test]
     fn party_avatars_cap_at_three_and_count_the_rest() {

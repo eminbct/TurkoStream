@@ -61,7 +61,7 @@ mod tests {
     fn a_settings_key_is_sealed_and_comes_back() {
         let sealed = seal_key(&format!("  {KEY}\n")).unwrap();
         assert!(!sealed.windows(KEY.len()).any(|w| w == KEY.as_bytes()));
-        let s = crate::services::settings::PlayerSettings { subsource_sealed: sealed.clone(), ..Default::default() };
+        let s = crate::services::settings::PlayerSettings { subsource_sealed: sealed.clone(), wyzie_sealed: sealed.clone(), ..Default::default() };
         assert!(!serde_json::to_string(&s).unwrap().contains(KEY));
         assert_eq!(open_key(&sealed).expose(), KEY);
         assert_eq!(seal_key("  "), Some(Vec::new()));

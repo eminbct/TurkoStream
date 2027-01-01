@@ -9,10 +9,103 @@ use slint::ComponentHandle;
 use crate::bridge::panels::refresh_panel;
 use crate::error::LogErr;
 use crate::mpv::player::MpvPlayer;
-use crate::services::tracks::TracksService;
+use crate::services::tracks::{TrackInfo, TracksService};
 use crate::state::{AppState, MpvState};
 use crate::util;
 use crate::{MainWindow, TrackRow};
+
+/// Runtime corrections only. A rate or shift already baked into a synced
+/// file has identity timing here, so it is never applied a second time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SavedTiming {
+    pub delay_secs: f64,
+    pub fps_ratio: f64,
+    pub verified: bool,
+}
+
+impl Default for SavedTiming {
+    fn default() -> Self {
+        Self { delay_secs: 0., fps_ratio: 1., verified: false }
+    }
+}
+
+pub(super) type TimingKey = (String, String);
+// The generated file name is local to this process. Identify it by the
+// source that produced it instead of sharing a temp path or a track number.
+static TRANSLATION: std::sync::Mutex<Option<(TimingKey, String)>> = std::sync::Mutex::new(None);
+
+pub(super) fn bind_translation(key: TimingKey, source: String) {
+    *TRANSLATION.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, source));
+}
+
+pub(super) fn translation_source(key: &TimingKey) -> Option<String> {
+    TRANSLATION.lock().ok()?.as_ref().filter(|(k, _)| k == key).map(|(_, s)| s.clone())
+}
+
+type Timings = std::collections::VecDeque<(TimingKey, SavedTiming)>;
+static TIMINGS: std::sync::Mutex<Timings> = std::sync::Mutex::new(Timings::new());
+
+pub(super) fn timing_key(video: &str, t: &TrackInfo) -> TimingKey {
+    let fingerprint = if t.external && !t.external_filename.is_empty() {
+        super::sources::digest(("file", &t.external_filename))
+    } else {
+        super::sources::digest(("stream", t.ff_index.unwrap_or(t.id), &t.lang, &t.codec, &t.title))
+    };
+    (super::sources::digest(video), fingerprint)
+}
+
+pub(super) fn saved_timing(key: &TimingKey) -> Option<SavedTiming> {
+    TIMINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter()
+        .find(|(k, _)| k == key).map(|(_, t)| *t)
+}
+
+pub(super) fn remember_timing(key: TimingKey, timing: SavedTiming) {
+    if !timing.delay_secs.is_finite() || !timing.fps_ratio.is_finite() || timing.fps_ratio <= 0. { return; }
+    let mut map = TIMINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.retain(|(k, _)| k != &key);
+    if map.len() >= 256 { map.pop_front(); }
+    map.push_back((key, timing));
+}
+
+pub(super) fn current_timing(m: &MpvPlayer, verified: bool) -> SavedTiming {
+    SavedTiming {
+        delay_secs: m.get::<f64>("sub-delay").unwrap_or_default(),
+        fps_ratio: m.get::<f64>("sub-speed").unwrap_or(1.),
+        verified,
+    }
+}
+
+pub(super) fn apply_timing(m: &MpvPlayer, timing: SavedTiming) {
+    if m.get::<f64>("sub-speed").is_ok_and(|v| (v - timing.fps_ratio).abs() > 1e-6) {
+        m.set::<f64>("sub-speed", timing.fps_ratio).log_err("restore subtitle speed");
+    }
+    TracksService::set_subtitle_delay(m, timing.delay_secs).log_err("restore subtitle delay");
+}
+
+/// Called on the UI thread after a successful manual sync (including zero).
+pub(crate) fn remember_active_timing(m: &MpvPlayer, verified: bool) {
+    let Ok(path) = m.get_property_string("path") else { return };
+    let Some(t) = TracksService::get_all(m).into_iter().find(|t| t.track_type == "sub" && t.selected) else { return };
+    let key = timing_key(&path, &t);
+    let verified = verified || saved_timing(&key).is_some_and(|v| v.verified);
+    let mut timing = current_timing(m, verified);
+    timing.verified |= timing.delay_secs.abs() >= 1e-3 || (timing.fps_ratio - 1.).abs() >= 1e-6;
+    remember_timing(key, timing);
+}
+
+/// Commit a final sync result or a manual adjustment, never a preview.
+pub(crate) fn subtitle_timing_changed(m: &MpvPlayer) {
+    remember_active_timing(m, true);
+    super::party::subtitle_delay_changed();
+}
+
+fn restore_track(m: &MpvPlayer, id: i64) {
+    let timing = m.get_property_string("path").ok().and_then(|path| {
+        let t = TracksService::get_all(m).into_iter().find(|t| t.track_type == "sub" && t.id == id)?;
+        saved_timing(&timing_key(&path, &t))
+    });
+    apply_timing(m, timing.unwrap_or_default());
+}
 
 /// Set when the user picks a track by hand for the stream now playing, so the
 /// language preference applied as late subtitles arrive never overrides them.
@@ -34,6 +127,7 @@ pub(super) fn mark_sub_pick() {
 
 /// A new stream starts: preferences may apply again.
 pub(crate) fn reset_user_picks() {
+    *TRANSLATION.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     USER_PICKED_SUB.store(false, Ordering::SeqCst);
     USER_PICKED_AUDIO.store(false, Ordering::SeqCst);
 }
@@ -214,7 +308,10 @@ pub(crate) fn cycle_track(mpv_state: &Arc<MpvState>, kind: &str) {
     if kind == "sub" {
         USER_PICKED_SUB.store(true, Ordering::SeqCst);
         super::subtitle::user_edit();
-        TracksService::select_subtitle(mpv, id).log_err("cycle subtitle track");
+        remember_active_timing(mpv, false);
+        if TracksService::select_subtitle(mpv, id).is_ok() {
+            restore_track(mpv, id);
+        }
     } else {
         crate::bridge::fusion::before_aid(mpv, id);
         TracksService::select_audio(mpv, id).log_err("cycle audio track");
@@ -228,13 +325,14 @@ fn select_track(mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>, kind: &str
     if kind == "sub" {
         let previous = mpv.get::<i64>("sid").ok();
         super::subtitle::user_edit();
+        remember_active_timing(mpv, false);
         if TracksService::select_subtitle(mpv, id).is_err()
             || (id >= 0 && (mpv.get::<i64>("sid").ok() != Some(id)
                 || !mpv.get::<bool>("sub-visibility").unwrap_or(false))) {
             return false;
         }
         if previous != Some(id) {
-            TracksService::set_subtitle_delay(mpv, 0.).log_err("reset subtitle track delay");
+            restore_track(mpv, id);
         }
     } else {
         crate::bridge::fusion::before_aid(mpv, id);
@@ -292,9 +390,12 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
         let weak = ui.as_weak();
         let mpv = mpv_state.clone();
         move |v| {
-            super::subtitle::user_edit();
             if let Some(ui) = weak.upgrade() { ui.set_sub_note("Elle ayarlanan gecikme korunuyor.".into()); }
-            if let Ok(m) = mpv.get() { TracksService::set_subtitle_delay(m, f64::from(v)).log_err("set subtitle delay"); }
+            if let Ok(m) = mpv.get() {
+                if TracksService::set_subtitle_delay(m, f64::from(v)).is_ok() {
+                    subtitle_timing_changed(m);
+                }
+            }
         }
     });
     ui.on_set_audio_delay({

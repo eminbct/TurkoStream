@@ -6,8 +6,8 @@
 //! - **Constant offset** (different studio logos, recaps)
 //! - **FPS / PAL-NTSC tempo scaling** (`23.976 ↔ 25 ↔ 24` — lossless for subtitles!)
 //! - **Piecewise cut / edition mismatches** (commercial breaks, trimmed scenes)
-//! - **Zero-ML Center-Dominant Speech-Band VAD** exploiting stereo `mid` (L+R
-//!   centre dialogue) vs `side` (L-R music & SFX) from `fusion::sync::Pcm`!
+//! - **Silero VAD** on native 16 kHz cache audio or the Fusion adapter,
+//!   with a mid/side energy fallback for legacy PCM.
 //! - **Fail-closed safety**: low-confidence matches leave subtitle timing untouched.
 
 use std::time::Duration;
@@ -286,37 +286,26 @@ fn speech_pairs(pcm: &Pcm) -> Vec<[f32; 2]> {
     continuous_envelope(&scores).into_iter().zip(threshold_envelope(&scores)).map(|(c, b)| [c, b]).collect()
 }
 
-/// Duration (seconds) after which a long subtitle cue's tail is attenuated in
-/// the mask, because reading time extends past actual speech.
-const CUE_TAIL_START_S: f64 = 3.5;
-const CUE_TAIL_WEIGHT: f32 = 0.3;
+const CUE_TAIL_WEIGHT: f32 = 0.5;
 
-/// Rasterizes subtitle cues (scaled by `rate`) onto a 10 ms track over `[t0_s, t0_s + len*FRAME]`.
-/// Portions of a cue beyond `CUE_TAIL_START_S` (3.5 s) decay to `CUE_TAIL_WEIGHT` (0.3).
+/// A 10 ms subtitle mask. Reduce reading time at the end of each cue,
+/// preserving overlapping dialogue.
 pub fn rasterize_sub_mask(cues: &[(f64, f64)], rate: f64, t0_s: f64, frames: usize) -> Vec<f32> {
     let mut mask = vec![0.0f32; frames];
     let t1_s = t0_s + frames as f64 * FRAME;
     for &(cs, ce) in cues {
         let s = cs * rate;
         let e = ce * rate;
-        if e < t0_s || s > t1_s {
+        if e <= s || e <= t0_s || s >= t1_s {
             continue;
         }
         let a = (((s - t0_s) / FRAME).floor().max(0.0) as usize).min(frames);
         let b = (((e - t0_s) / FRAME).ceil().max(0.0) as usize).min(frames);
-        let tail_s = s + CUE_TAIL_START_S;
-        if e <= tail_s {
-            for v in &mut mask[a..b] {
-                *v = 1.0;
-            }
-        } else {
-            let mid = (((tail_s - t0_s) / FRAME).ceil().max(0.0) as usize).clamp(a, b);
-            for v in &mut mask[a..mid] {
-                *v = 1.0;
-            }
-            for v in &mut mask[mid..b] {
-                *v = v.max(CUE_TAIL_WEIGHT);
-            }
+        let tail_s = e - (0.3 * (e - s)).min(0.6);
+        let mid = (((tail_s - t0_s) / FRAME).round() as usize).clamp(a, b);
+        mask[a..mid].fill(1.0);
+        for v in &mut mask[mid..b] {
+            *v = v.max(CUE_TAIL_WEIGHT);
         }
     }
     mask
@@ -382,7 +371,7 @@ fn correlate_mask(audio: &Spectrum, sub_mask: &[f32], max_lag_frames: usize) -> 
 }
 
 /// The best lag and the score of every lag (index `max_lag_frames` = no shift).
-fn correlate_curve(audio: &Spectrum, sub_mask: &[f32], max_lag_frames: usize) -> Option<(LagMatch, Vec<f32>)> {
+fn correlation_scores(audio: &Spectrum, sub_mask: &[f32], max_lag_frames: usize) -> Vec<f32> {
     let (na, ns, nfft) = (audio.frames, sub_mask.len(), audio.bins.len());
     let mut fs = vec![Complex::new(0.0f32, 0.0); nfft];
     for (i, &v) in sub_mask.iter().enumerate() {
@@ -422,6 +411,11 @@ fn correlate_curve(audio: &Spectrum, sub_mask: &[f32], max_lag_frames: usize) ->
         scores.push(score);
     }
 
+    scores
+}
+
+fn correlate_curve(audio: &Spectrum, sub_mask: &[f32], max_lag_frames: usize) -> Option<(LagMatch, Vec<f32>)> {
+    let scores = correlation_scores(audio, sub_mask, max_lag_frames);
     let (best_idx, &best_peak) = scores
         .iter()
         .enumerate()
@@ -1016,7 +1010,7 @@ async fn read_window(
             let audio = pcm.clone();
             let pairs = tokio::task::spawn_blocking(move || analysis::cached(key, frames, || speech_pairs(&audio))).await.map_err(|_| ())?;
             let voiced = pairs.iter().filter(|p| p[1] > 0.5).count();
-            let env: Vec<f32> = pairs.into_iter().map(|p| p[0]).collect();
+            let env: Vec<f32> = pairs.into_iter().map(|p| p[0].clamp(0., 1.).sqrt()).collect();
             tracing::info!(t0, lead = pcm.lead, frames = env.len(), voiced, ms = t.elapsed().as_millis() as u64, "sub_sync: window read");
             if let Some(dir) = dump {
                 let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
@@ -1704,12 +1698,154 @@ fn plan_near(cues: &[(f64, f64)], duration_s: f64, avoid: &[(f64, f64)], reach: 
     out
 }
 
+/// Cache-only results describe the current scene, never the whole release.
+/// Only the multi-window solver can verify an FPS change or an edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncPhase {
+    Listening,
+    Matching,
+    Preview,
+    Locked,
+    Unverified,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SyncProgress {
+    pub phase: SyncPhase,
+    pub analyzed_secs: f64,
+    pub progress: f32,
+    pub offset_secs: Option<f64>,
+    pub locked: bool,
+}
+
+/// Choose a dense first listen inside a single buffered interval. Keep
+/// the surrounding contiguous extent for expansion without a second dump
+/// of the same bytes. Intro/credits and cache discontinuities are barriers.
+#[allow(clippy::similar_names, clippy::suboptimal_flops)]
+pub(crate) fn live_window(
+    cues: &[(f64, f64)], ranges: &[(f64, f64)], avoid: &[(f64, f64)], pos: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let mut best = None;
+    for &(a, b) in ranges {
+        let mut lo = a.max(pos - 90.).max(0.);
+        let hi = b.min(pos + 90.);
+        if hi - lo < FIRST_WIN_S { continue; }
+        let mut cuts: Vec<_> = avoid.iter().copied().filter(|&(x, y)| x < hi && y > lo && x < y).collect();
+        cuts.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
+        for (start, end) in cuts.into_iter().chain([(hi, hi)]) {
+            let stop = start.min(hi);
+            if stop - lo >= FIRST_WIN_S {
+                let len = (stop - lo).min(30.);
+                let mut t = lo;
+                loop {
+                    let (covered, _, variation) = rhythm(cues, t, t + len);
+                    let distance = (t + len * 0.5 - pos).abs();
+                    let score = (1. + covered) * (1. + variation.min(1.)) / (1. + distance / 30.);
+                    if best.is_none_or(|(s, _)| score > s) {
+                        let extent = (stop - lo).min(90.);
+                        let left = (t - (extent - len) * 0.5).clamp(lo, (stop - extent).max(lo));
+                        best = Some((score, (t, len, left, left + extent)));
+                    }
+                    if t >= stop - len { break; }
+                    t = (t + 2.).min(stop - len);
+                }
+            }
+            lo = lo.max(end);
+        }
+    }
+    best.map(|(_, window)| window)
+}
+
+/// Average 10 ms blocks before decimating, on both sides of the FFT.
+fn coarse_grid(values: &[f32]) -> Vec<f32> {
+    values.as_chunks::<10>().0.iter().map(|v| v.iter().sum::<f32>() * 0.1).collect()
+}
+
+fn cache_match(cues: &[(f64, f64)], at: f64, position: f64, prob: &[f32]) -> Option<(f64, bool)> {
+    const LAG: usize = 3000; // ±300 s at 100 ms
+    const FINE: usize = 200; // ±2 s at 10 ms
+    if prob.iter().filter(|&&p| p >= 0.5).count() < 150 { return None; }
+    let env: Vec<_> = prob.iter().map(|p| p.clamp(0., 1.).sqrt()).collect();
+    let coarse = coarse_grid(&env);
+    let n = coarse.len() + 2 * LAG;
+    let spectrum = audio_spectrum(&coarse, n, LAG)?;
+    let mut center = 0.;
+    let mut unit_peak = 0.;
+    for (r, rate) in FPS_RATES.into_iter().enumerate() {
+        let mask = rasterize_sub_mask(cues, rate, at - 300., n * 10);
+        let scores = correlation_scores(&spectrum, &coarse_grid(&mask), LAG);
+        let (idx, &peak) = scores.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
+        let shift = (LAG as f64 - idx as f64) * 0.1;
+        if r == 0 {
+            // The distant runner-up must lose before searching a small
+            // neighbourhood. A fine-only margin would hide distant aliases.
+            if peak < 0.45 || scores.iter().enumerate().any(|(i, &p)| i.abs_diff(idx) >= 15 && peak - p < 0.12) {
+                return None;
+            }
+            center = shift;
+            unit_peak = peak;
+        } else if peak >= unit_peak - MIN_MARGIN {
+            // Compare clocks at playback, not their intercepts at time zero.
+            let projected = (position - shift) / rate;
+            if (position - projected - center).abs() > AFFINE_TOLERANCE_S {
+                return None;
+            }
+        }
+    }
+    let frames = env.len() + 2 * FINE;
+    let mask = rasterize_sub_mask(cues, 1., at - center - 2., frames);
+    let spectrum = audio_spectrum(&env, frames, FINE)?;
+    let (hit, scores) = correlate_curve(&spectrum, &mask, FINE)?;
+    if hit.peak < 0.45 || hit.margin < 0.12 { return None; }
+    let mut shift = ((center + hit.shift_s) / FRAME).round() * FRAME;
+    let mut support = 0;
+    if let Some((mean, count)) = steps::onset_cluster(cues, &steps::speech_onsets(prob), at, shift) {
+        let idx = (FINE as f64 - (mean - center) / FRAME).round() as usize;
+        if scores.get(idx).is_some_and(|&v| v >= hit.peak * ONSET_KEEP) {
+            shift = (mean / FRAME).round() * FRAME;
+            support = count;
+        }
+    }
+    if !(0.03..=300.).contains(&shift.abs()) { return None; }
+    // Count independent spoken lines, not overlapping ASS layers or SDH.
+    let mut lines = 0;
+    let mut last = f64::NEG_INFINITY;
+    for &(a, b) in cues {
+        let start = a + shift - at;
+        if start < 0. || start < last || start >= prob.len() as f64 * FRAME { continue; }
+        let i = (start / FRAME) as usize;
+        let j = (((b + shift - at) / FRAME).ceil() as usize).min(prob.len());
+        if i < j && prob[i..j].iter().filter(|&&p| p >= 0.5).take(8).count() >= 8 {
+            lines += 1;
+            last = b + shift - at;
+        }
+    }
+    if lines < 6 { return None; }
+    let strong_onsets = support >= 5 && support * 2 >= lines;
+    let locked = strong_onsets || (lines >= 8 && (support >= 3 || hit.peak >= 0.7));
+    // A large single-scene jump needs independent onset and overlap evidence.
+    if shift.abs() > 12. && (!strong_onsets || lines < 8) { return None; }
+    Some((shift, locked))
+}
+
+pub(crate) async fn match_cache_pcm(
+    cues: std::sync::Arc<Vec<(f64, f64)>>,
+    at: f64,
+    position: f64,
+    pcm: Vec<f32>,
+) -> Option<(f64, bool)> {
+    tokio::task::spawn_blocking(move || {
+        let prob = crate::services::silero::speech_frames_16k(&pcm)?;
+        cache_match(&cues, at, position, &prob)
+    }).await.ok().flatten()
+}
+
 /// One near-playback match can preview a delay, never verify the subtitle.
 #[allow(clippy::suboptimal_flops)]
 fn provisional_offset(window: &Measured, position: f64) -> Option<f64> {
     if (window.at - position).abs() > 90.0 { return None; }
     let hit = window.hits[0]?;
-    if hit.peak < 0.45 || hit.margin < 0.12 || !(0.12..=12.0).contains(&hit.shift_s.abs()) { return None; }
+    if hit.peak < 0.45 || hit.margin < 0.12 || !(0.03..=12.0).contains(&hit.shift_s.abs()) { return None; }
     // Do not preview competing clocks that disagree at playback.
     let (rate, shift) = strong_map(window)?;
     (((rate - 1.) * position + shift - hit.shift_s).abs() <= AFFINE_TOLERANCE_S).then_some(hit.shift_s)
@@ -1795,36 +1931,66 @@ fn strong_pair(windows: &[Measured]) -> bool {
     })
 }
 
-/// Cue text that is speech: not empty, not only an SDH/effect note
-/// (`[kapı çarpar]`, `(GÜLER)`), not lyrics (`♪ ... ♪`).
-pub fn is_dialogue_text(text: &str) -> bool {
-    let t = text.trim();
-    if t.starts_with(['♪', '♫', '#']) {
-        return false;
-    }
-    let mut depth = 0u32;
-    let mut letters = 0usize;
-    for ch in t.chars() {
-        match ch {
-            '[' | '(' | '{' => depth += 1,
-            ']' | ')' | '}' => depth = depth.saturating_sub(1),
-            c if depth == 0 && c.is_alphabetic() => letters += 1,
-            _ => {}
+/// Normalize only the evidence. Never rewrite the user's display text.
+fn dialogue_key(text: &str) -> Option<String> {
+    let plain = crate::services::subtitle_extract::anchor_markup(text, true).plain;
+    let mut key = String::new();
+    for line in plain.lines() {
+        let mut depth = 0u32;
+        let mut words = String::new();
+        for ch in line.chars() {
+            match ch {
+                '[' | '(' | '{' | '<' => depth += 1,
+                ']' | ')' | '}' | '>' => depth = depth.saturating_sub(1),
+                'İ' | 'ı' if depth == 0 => words.push('i'),
+                c if depth == 0 => words.extend(c.to_lowercase()),
+                _ => {}
+            }
         }
+        let line = words.trim_start_matches(|c: char| c.is_whitespace() || "-–—".contains(c));
+        if line.starts_with('#') || line.contains(['♪', '♫', '♬']) || line.chars().filter(|c| c.is_alphabetic()).take(2).count() < 2 {
+            continue;
+        }
+        let compact: String = line.split_whitespace().collect();
+        if ["turkcealtyazi", "türkçealtyazi", "opensubtitles", "subscene", "yify", "addic7ed", "www.", "http://", "https://"]
+            .iter().any(|s| compact.contains(*s))
+            || ["altyazi:", "çeviri:", "ceviri:", "senkron:", "senkronizasyon:", "altyaziçeviri:", "çeviren:",
+                "subtitles:", "translation:", "sync:", "syncedby", "translatedby", "subtitlesby", "subtitleby", "syncby"]
+                .iter().any(|s| compact.starts_with(*s))
+        {
+            continue;
+        }
+        key.push_str(&compact);
     }
-    letters >= 2
+    (!key.is_empty()).then_some(key)
 }
 
-/// Dialogue cue spans in seconds, the alignment evidence: SDH/music cues,
-/// overlong (≥ 12 s, karaoke/signs) and blink (< 0.2 s) cues say nothing
-/// about when someone speaks.
+#[cfg(test)]
+pub fn is_dialogue_text(text: &str) -> bool {
+    dialogue_key(text).is_some()
+}
+
+/// One timing vote per overlapping copy, even across ASS layers.
 pub fn dialogue_spans(doc: &SubDoc) -> Vec<(f64, f64)> {
-    doc.cues
-        .iter()
-        .filter(|c| is_dialogue_text(&c.text))
-        .map(|c| (c.start_ms as f64 / 1000.0, c.end_ms as f64 / 1000.0))
-        .filter(|(s, e)| (0.2..12.0).contains(&(e - s)))
-        .collect()
+    let mut rows: Vec<_> = doc.cues.iter().filter_map(|c| {
+        if !(80..=15_000).contains(&c.end_ms.saturating_sub(c.start_ms)) { return None; }
+        Some((c.start_ms, c.end_ms, dialogue_key(&c.text)?))
+    }).collect();
+    rows.sort_unstable_by_key(|r| r.0);
+    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(rows.len());
+    let mut last = std::collections::HashMap::<String, usize>::new();
+    for (a, b, key) in rows {
+        if let Some(&i) = last.get(&key) {
+            if a < spans[i].1 {
+                spans[i].1 = spans[i].1.max(b);
+                continue;
+            }
+        }
+        last.insert(key, spans.len());
+        spans.push((a, b));
+    }
+    spans.into_iter().filter(|&(a, b)| b - a <= 15_000)
+        .map(|(a, b)| (a as f64 / 1000., b as f64 / 1000.)).collect()
 }
 
 /// Aligns `cues` to another subtitle of the same file (an embedded text
@@ -2380,6 +2546,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cache_lock_finds_ninety_ms_and_rejects_repeated_rhythm() {
+        let cues = [(1., 2.25), (3.6, 5.5), (6.2, 7.), (9., 10.9),
+            (13.2, 14.1), (15., 17.7), (20., 21.8), (24.6, 26.)];
+        let mut prob = vec![0.; 3000];
+        for &(start, stop) in &cues {
+            // First high bin at +80 ms. Crossing halfway between bins
+            // plus the 16 ms Silero centre gives a +91 ms onset.
+            let i = (start * 100.) as usize + 8;
+            let j = (stop * 100.) as usize + 8;
+            prob[i..j].fill(1.);
+        }
+        let onsets = steps::speech_onsets(&prob);
+        let (mean, n) = steps::onset_cluster(&cues, &onsets, 0., 0.1).unwrap();
+        assert_eq!(n, 8);
+        assert!((mean - 0.091).abs() < 0.002);
+        let (shift, locked) = cache_match(&cues, 0., 10., &prob).unwrap();
+        assert!(locked && (shift - 0.09).abs() < 1e-6);
+        let mut repeated = cues.to_vec();
+        repeated.extend(cues.iter().map(|&(a, b)| (a + 230., b + 230.)));
+        assert!(cache_match(&repeated, 0., 10., &prob).is_none());
+        assert!(cache_match(&cues, 0., 10., &[0.; 3000]).is_none());
+
+        // Raise the quiet floor so the overlap is still strong but there
+        // are no clean starts. Six lines may preview, five cannot.
+        let mut noisy: Vec<_> = prob.iter().map(|&p| p.max(0.31)).collect();
+        noisy[1800..].fill(0.31);
+        assert!(cache_match(&cues[..6], 0., 10., &noisy[..2400]).is_some_and(|(_, locked)| !locked));
+        assert!(cache_match(&cues[..5], 0., 10., &noisy[..2400]).is_none());
+    }
+
+    #[test]
+    fn cache_onset_votes_require_clean_starts_and_ignore_outliers() {
+        let cues = [(1., 2.), (2.1, 3.), (4., 5.), (6., 7.), (9., 10.)];
+        let audio = [1.04, 2.18, 4.09, 6.14, 9.34];
+        let (mean, n) = steps::onset_cluster(&cues, &audio, 0., 0.1).unwrap();
+        assert_eq!(n, 3);
+        assert!((mean - 0.09).abs() < 1e-6);
+        let mut prob = vec![0.; 19];
+        prob.extend([0.6, 0.7]);
+        assert!(steps::speech_onsets(&prob).is_empty());
+    }
+
+    #[test]
+    fn live_window_cannot_cross_a_hole_or_intro() {
+        let cues = [(71., 73.), (74., 76.), (78., 81.), (87., 92.)];
+        assert!(live_window(&cues, &[(0., 15.), (16., 36.)], &[], 10.).is_none());
+        let (start, len, left, right) = live_window(&cues, &[(0., 160.)], &[(10., 65.)], 72.).unwrap();
+        assert!(left >= 65. && start >= left && start + len <= right);
+        assert_eq!((len, right - left), (30., 90.));
+    }
+
+    #[test]
+    fn dialogue_filters_credits_and_merges_tagged_copies() {
+        for line in [r"{\an8}<i>[müzik]</i>", "(iç çeker)", "♪ şarkı", "ALTYAZI : kişi",
+            "ÇEVİRİ: kişi", "Senkron: ekip", "turkcealtyazi.org", "OpenSubtitles",
+            "Synced by Jane", "Subtitles by Jane", "YIFY", "Subscene"] {
+            assert!(!is_dialogue_text(line), "{line}");
+        }
+        assert!(is_dialogue_text("<i>[kapı]</i> Neredesin?"));
+        let doc = SubDoc::parse_bytes(b"1\n00:00:00,000 --> 00:00:00,079\nNo\n\n2\n00:00:01,000 --> 00:00:01,080\nYes\n\n3\n00:00:02,000 --> 00:00:03,000\n<i>Hello</i>\n\n4\n00:00:02,900 --> 00:00:04,000\nHello\n\n5\n00:00:05,000 --> 00:00:20,000\nLong\n\n6\n00:00:21,000 --> 00:00:36,001\nSkip\n", Some("srt"), "", true).unwrap();
+        assert_eq!(dialogue_spans(&doc), vec![(1., 1.08), (2., 4.), (5., 20.)]);
+    }
+
+    #[test]
     fn a_starved_run_follows_the_played_part() {
         let cues: Vec<(f64, f64)> = (0..600).map(|i| (i as f64 * 5.0 + (i % 7) as f64 * 0.3, i as f64 * 5.0 + 2.5 + (i % 7) as f64 * 0.3)).collect();
         let mut p = Probe::new_with(&cues, 3000.0, &[], Reach::Full, WIN_S, &[]).unwrap();
@@ -2529,6 +2759,10 @@ mod tests {
         window.hits[0] = Some(LagMatch { shift_s: 2.5, peak: 0.6, margin: 0.15 });
         assert_eq!(provisional_offset(&window, 45.), Some(2.5));
         assert_eq!(provisional_offset(&window, 600.), None);
+        window.hits[0].as_mut().unwrap().shift_s = 0.02;
+        assert_eq!(provisional_offset(&window, 45.), None);
+        window.hits[0].as_mut().unwrap().shift_s = 0.09;
+        assert_eq!(provisional_offset(&window, 45.), Some(0.09));
         window.hits[0].as_mut().unwrap().margin = 0.03;
         assert_eq!(provisional_offset(&window, 45.), None);
     }
@@ -3176,7 +3410,9 @@ mod tests {
                         let (plan, _) = run_plan(&truth, &subs, &starts, seed);
                         let err = subs.iter().step_by(5).map(|&(s, _)| (mapped(&plan, s) - want(s)).abs()).fold(0.0, f64::max);
                         let changed = subs.iter().take(50).any(|&(s, _)| (mapped(&plan, s) - s).abs() > 1e-6);
-                        if (changed && err > 0.5) || (name == "in-sync" && changed) {
+                        // The synthetic sound fills each cue to its end; the mask
+                        // trims that reading tail, which may read as ~0.1 s.
+                        if (changed && err > 0.5) || (name == "in-sync" && changed && err > 0.15) {
                             wrong += 1;
                         }
                         if plan.verified() && err <= 0.3 {
@@ -3400,11 +3636,13 @@ mod tests {
 
     #[test]
     fn continuous_envelope_and_tail_attenuation_recover_and_reject_wrong() {
-        // Long cue (> 3.5 s) has full weight 1.0 for first 3.5 s and 0.3 for its tail.
+        // Long cues taper for 600 ms, short cues for 30% of their duration.
         let mask = rasterize_sub_mask(&[(1.0, 7.0)], 1.0, 0.0, 800);
         assert!((mask[150] - 1.0).abs() < 1e-6);
         assert!((mask[440] - 1.0).abs() < 1e-6);
-        assert!((mask[500] - CUE_TAIL_WEIGHT).abs() < 1e-6);
+        assert_eq!((mask[639], mask[640]), (1.0, 0.5));
+        let short = rasterize_sub_mask(&[(0., 1.), (0.9, 1.5)], 1., 0., 160);
+        assert_eq!((short[69], short[70], short[90]), (1., 0.5, 1.));
         assert!((mask[750] - 0.0).abs() < 1e-6);
 
         // Continuous speech score envelope recovers shift and rejects mirrored/wrong cues.

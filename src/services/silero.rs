@@ -187,13 +187,15 @@ fn upsample(pcm: &[f32]) -> Vec<f32> {
 /// 8 kHz audio, each centred 16 ms after its start. `None`: unusable weights
 /// or too little audio.
 pub fn speech_frames(pcm_8k: &[f32]) -> Option<Vec<f32>> {
-    frames_16k(&upsample(pcm_8k))
+    speech_frames_16k(&upsample(pcm_8k))
 }
 
-fn frames_16k(pcm: &[f32]) -> Option<Vec<f32>> {
-    let probs = run(net()?, pcm);
+/// Native mono input. One recurrent pass over consecutive 512-sample
+/// chunks, interpolated onto the same 10 ms grid as the legacy adapter.
+pub fn speech_frames_16k(pcm_16k: &[f32]) -> Option<Vec<f32>> {
+    let probs = run(net()?, pcm_16k);
     let last = probs.len().checked_sub(1)?;
-    let frames = (pcm.len() / 2).checked_sub(256)? / 80 + 1;
+    let frames = pcm_16k.len().checked_sub(CHUNK)? / 160 + 1;
     Some(
         (0..frames)
             .map(|f| {
@@ -209,6 +211,18 @@ fn frames_16k(pcm: &[f32]) -> Option<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_grid_tracks_one_recurrent_pass() {
+        assert!(speech_frames_16k(&[0.; CHUNK - 1]).is_none());
+        let pcm: Vec<_> = (0..6 * CHUNK).map(|i| (i as f32 * 1.89).sin() * 0.1).collect();
+        let raw = run(net().unwrap(), &pcm);
+        let grid = speech_frames_16k(&pcm).unwrap();
+        assert_eq!(grid.len(), 17);
+        assert_eq!(grid[0], raw[0]);
+        assert_eq!(grid[16], raw[5]);
+        assert!((grid[1] - (raw[1] - raw[0]).mul_add(0.3125, raw[0])).abs() < 1e-6);
+    }
 
     #[test]
     fn weights_load_and_noise_or_silence_is_no_speech() {

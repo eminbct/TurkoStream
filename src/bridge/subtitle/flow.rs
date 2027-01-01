@@ -79,6 +79,10 @@ pub(super) trait Io {
     async fn window(&mut self, track: &TrackInfo) -> Option<Window>;
     /// The playing position now (it may have moved during a long check).
     fn near(&self) -> Option<f64> { None }
+    fn whole_file(&self) -> bool { false }
+    fn progress(&self, _done: usize, _total: usize) {}
+    fn verified_source(&mut self, _track: &TrackInfo) -> bool { false }
+    fn source_verified(&mut self, _track: &TrackInfo, _aligned: Option<&std::path::Path>) {}
     fn read_deferred(&self) -> bool;
     async fn wait_for_read(&mut self) -> Option<f64>;
     /// Before a sync that could not read is tried again.
@@ -423,21 +427,26 @@ async fn translate(
         race.late(io, near, until).await;
         return Ok(());
     }
-    let now = (near * 1000.) as u64;
+    let whole = io.whole_file();
+    let now = (io.near().unwrap_or(near) * 1000.) as u64;
     ids.sort_by_key(|&i| {
         let c = &doc.cues[i];
-        (c.end_ms < now, c.start_ms.abs_diff(now))
+        (c.end_ms < now, c.start_ms.saturating_sub(now), c.start_ms.abs_diff(now))
     });
     let mut done = vec![cached; doc.cues.len()];
     let mut n = if cached { ids.len() } else { 0 };
+    io.progress(n, ids.len());
     loop {
         if !io.current() {
             return Err("Çeviri iptal edildi.");
         }
         if n < ids.len() {
-            let end = ids.len().min(n + if n == 0 { 6 } else { 18 });
+            // First paint is a single small request. The remaining file is
+            // planned as one unit so duplicates across batches share work.
+            let end = if n == 0 { ids.len().min(6) }
+                else if whole { ids.len() } else { ids.len().min(n + 18) };
             if !tokio::time::timeout(
-                Duration::from_secs(12),
+                Duration::from_secs(if whole && n > 0 { 120 } else { 12 }),
                 io.translate(&mut doc, &ids[n..end], &t.lang),
             )
             .await
@@ -449,6 +458,7 @@ async fn translate(
                 done[i] = true;
             }
             n = end;
+            io.progress(n, ids.len());
         }
         if !io.current() {
             return Err("Çeviri iptal edildi.");
@@ -584,6 +594,7 @@ async fn prepare_source(io: &mut impl Io, sync: bool, t: &TrackInfo) -> Result<b
     // An external source has its own timing (a sidecar or another
     // release): align it first, so the translation inherits the
     // corrected timing instead of the offset.
+    if io.verified_source(t) { return Ok(true); }
     if sync && t.external && is_text_sub_codec(&t.codec) {
         let remote = t.external_filename.contains("://");
         let local = if remote {
@@ -599,6 +610,13 @@ async fn prepare_source(io: &mut impl Io, sync: bool, t: &TrackInfo) -> Result<b
             io.note("Çeviri kaynağı sesle eşitleniyor…");
             let result = io.sync(&local_path).await;
             let verified = matches!(result, Some(AutoSync::Synced(_) | AutoSync::InSync));
+            if verified && io.current() {
+                let aligned = match &result {
+                    Some(AutoSync::Synced(out)) => Some(out.as_path()),
+                    _ => None,
+                };
+                io.source_verified(t, aligned);
+            }
             if let Some(AutoSync::Synced(out)) = result {
                 io.aligned_source(&t.external_filename, out);
             } else if remote {

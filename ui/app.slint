@@ -352,6 +352,7 @@ export component MainWindow inherits Window {
     in-out property <int> downloading-index <=> PlayerState.downloading-index;
     in-out property <bool> has-searched <=> PlayerState.has-searched;
     in-out property <string> search-error <=> PlayerState.search-error;
+    in-out property <string> sub-lang-counts <=> PlayerState.sub-lang-counts;
 
     // --- Settings ---
     in-out property <string> settings-tab <=> PlayerState.settings-tab;
@@ -452,6 +453,9 @@ export component MainWindow inherits Window {
     callback do-search();
     callback download-sub(int);
     callback sync-sub();
+    callback sub-sync-stop();
+    callback sub-sync-reset();
+    callback sub-translate-track(int);   // the source track's id
     // Settings actions
     callback set-ui-language(string);
     callback set-def-volume(float);
@@ -1042,6 +1046,16 @@ export component MainWindow inherits Window {
 
     property <length> panel-gap: Theme.panel-gap;
     in-out property <string> sub-note <=> PlayerState.sub-note;
+    in-out property <string> sub-sync-phase <=> PlayerState.sub-sync-phase;
+    in-out property <string> sub-sync-heard <=> PlayerState.sub-sync-heard;
+    in-out property <float> sub-sync-progress <=> PlayerState.sub-sync-progress;
+    in-out property <string> sub-sync-offset <=> PlayerState.sub-sync-offset;
+    in-out property <string> sub-sync-msg <=> PlayerState.sub-sync-msg;
+    in-out property <bool> sub-tr-active <=> PlayerState.sub-tr-active;
+    in-out property <int> sub-tr-track <=> PlayerState.sub-tr-track;
+    in-out property <int> sub-tr-done <=> PlayerState.sub-tr-done;
+    in-out property <int> sub-tr-total <=> PlayerState.sub-tr-total;
+    in-out property <string> sub-tr-label <=> PlayerState.sub-tr-label;
     callback caption-layout();
     out property <int> caption-limit: root.has-file && root.controls-visible
         ? max(40, floor(100 - 100 * (Theme.panel-gap + (root.ab-enabled ? 40px : 0px)) / max(1px, root.height))) : 100;
@@ -1721,6 +1735,9 @@ export component MainWindow inherits Window {
         set-sub-delay(v) => { root.set-sub-delay(v); }
         download-sub(i) => { root.download-sub(i); }
         sync-sub => { root.sync-sub(); }
+        sub-sync-stop => { root.sub-sync-stop(); }
+        sub-sync-reset => { root.sub-sync-reset(); }
+        sub-translate-track(id) => { root.sub-translate-track(id); }
     }
 
     // --- Settings (centered modal) ---

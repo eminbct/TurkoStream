@@ -1,4 +1,4 @@
-//! Subtitle timing by the audio bytes alone of an fMP4 HLS stream
+//! Cache-only subtitle timing and separate, opt-in fMP4 HLS audio reads
 //! (`services::hls_audio`): the fetching side.
 
 use super::*;
@@ -17,6 +17,118 @@ pub(super) fn window_path(root: &std::path::Path, doc: &services::subtitle_extra
     hash.update([0]);
     hash.update(doc.render());
     root.join(format!("{:x}.{}", hash.finalize(), doc.format.ext()))
+}
+
+/// A capability for local mpv bytes only. Constructed here from buffer_dump,
+/// never from AudioReader::dump, a rendition, a playlist or fusion::Reads.
+struct CacheOnly {
+    buffer: fusion::sync::Dump,
+    center: bool,
+}
+
+impl CacheOnly {
+    async fn piece(&self, at: f64, len: f64) -> Option<Vec<f32>> {
+        if !(0.0..=30.).contains(&len) || len <= 0. { return None; }
+        let (_dir, list, audio) = (self.buffer)(at, at + len).await.ok()?;
+        services::subtitle_extract::cache_pcm_16k(&list, audio, len, self.center, true).await
+    }
+}
+
+/// Call before any manifest, remote text or range probe. A local lock is
+/// scoped to playback and must not be persisted as a verified SyncPlan.
+/// The caller owns the temporary delay and rolls it back on cancellation.
+pub(super) async fn align_from_cache_live(
+    doc: &services::subtitle_extract::SubDoc,
+    mpv: &Arc<MpvPlayer>,
+    video_path: &str,
+    alive: &(dyn Fn() -> bool + Send + Sync),
+    progress: &mut (dyn FnMut(sub_sync::SyncProgress) + Send),
+) -> Option<sub_sync::SyncProgress> {
+    use sub_sync::{SyncPhase, SyncProgress};
+    if !alive() || !services::subtitle_extract::local_dump_path(&crate::brand::data_dir()) { return None; }
+    let epoch = crate::mpv::events::analysis_epoch();
+    let generation = SYNC_GEN.load(Ordering::SeqCst);
+    let current = move || epoch == crate::mpv::events::analysis_epoch() && generation == SYNC_GEN.load(Ordering::SeqCst);
+    let stream = current_reference_audio(mpv)??;
+    let valid = || alive() && current() && mpv.get_property_string("current-tracks/audio/ff-index")
+        .ok().and_then(|s| s.parse::<u32>().ok()) == Some(stream);
+    if !valid() { return None; }
+    let position = mpv.get::<f64>("time-pos").ok().filter(|v| v.is_finite() && *v >= 0.)?;
+    let state = mpv.get_property_string("demuxer-cache-state").ok()?;
+    let ranges = services::smartskip::stream::parse_cache_state(&state)?.ranges;
+    let cues = Arc::new(sub_sync::dialogue_spans(doc));
+    if cues.len() < 6 { return None; }
+    let avoid = crate::bridge::smartskip::known_ranges();
+    let (start, len, left, right) = sub_sync::live_window(&cues, &ranges, &avoid, position)?;
+    let reader = CacheOnly {
+        buffer: crate::bridge::fusion::buffer_dump(mpv.clone(), video_path.to_owned(), Some(stream), current),
+        center: mpv.get_property_string("audio-params/channels").is_ok_and(|s|
+            s.starts_with("5.1") || s.starts_with("7.1") || s.split('+').any(|ch| ch == "fc")),
+    };
+    let expand = right - left >= 60.;
+    let total = if expand { right - left } else { len };
+    let mut event = SyncProgress {
+        phase: SyncPhase::Listening, analyzed_secs: 0., progress: 0., offset_secs: None, locked: false,
+    };
+    progress(event);
+    let Some(mut pcm) = reader.piece(start, len).await else {
+        if valid() {
+            progress(SyncProgress { phase: SyncPhase::Unverified, progress: 1., ..event });
+        }
+        return None;
+    };
+    let (mut a, mut b) = (start, start + len);
+    let mut first = true;
+    loop {
+        if !valid() { return None; }
+        event.analyzed_secs = pcm.len() as f64 / 16_000.;
+        event.progress = (event.analyzed_secs / total).min(1.) as f32;
+        event.phase = SyncPhase::Matching;
+        progress(event);
+        let hit = sub_sync::match_cache_pcm(cues.clone(), a, position, pcm.clone()).await;
+        if !valid() { return None; }
+        event.offset_secs = hit.map(|h| h.0);
+        event.locked = hit.is_some_and(|h| h.1);
+        let done = event.locked || !expand || !first;
+        first = false;
+        if done { event.progress = 1.; }
+        event.phase = match hit {
+            Some((_, true)) => SyncPhase::Locked,
+            Some(_) => SyncPhase::Preview,
+            None if done => SyncPhase::Unverified,
+            None => SyncPhase::Listening,
+        };
+        progress(event);
+        if done { return hit.map(|_| event); }
+        // Extend only within the same safe interval. Each <= 30 s request
+        // still goes through dump_window's byte-rate and demux lock guards.
+        while a - left > 0.001 || right - b > 0.001 {
+            if !valid() { return None; }
+            let before = a - left > 0.001;
+            let size = if before { a - left } else { right - b }.min(30.);
+            let at = if before { a - size } else { b };
+            let Some(mut piece) = reader.piece(at, size).await else {
+                if !valid() { return None; }
+                event.progress = 1.;
+                event.phase = if hit.is_some() { SyncPhase::Preview } else { SyncPhase::Unverified };
+                progress(event);
+                return hit.map(|_| event);
+            };
+            if !valid() { return None; }
+            if before {
+                piece.append(&mut pcm);
+                pcm = piece;
+                a = at;
+            } else {
+                pcm.append(&mut piece);
+                b += size;
+            }
+            event.phase = SyncPhase::Listening;
+            event.analyzed_secs = pcm.len() as f64 / 16_000.;
+            event.progress = (event.analyzed_secs / total).min(1.) as f32;
+            progress(event);
+        }
+    }
 }
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
@@ -128,6 +240,22 @@ impl AudioReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cache_only_miss_stops_at_the_buffer() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let reader = CacheOnly {
+            buffer: Arc::new(move |_, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err("not buffered".to_owned()) })
+            }),
+            center: false,
+        };
+        assert!(reader.piece(10., 24.).await.is_none());
+        assert!(reader.piece(10., 60.).await.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 
     async fn pcm(args: &[&str]) -> Vec<f32> {
         let out = tokio::process::Command::new("ffmpeg").args(["-v", "error", "-nostdin"]).args(args)

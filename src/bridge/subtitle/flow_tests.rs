@@ -30,6 +30,10 @@ fn settings() -> PlayerSettings {
 #[derive(Default)]
 struct Fake {
     busy: Cell<bool>,
+    whole: bool,
+    delay_secs: f64,
+    verified: bool,
+    progress: RefCell<Vec<(usize, usize)>>,
     pin_after_wait: bool,
     stale: bool,
     cancel: &'static str,
@@ -119,9 +123,12 @@ impl Io for Fake {
         Some(Window {
             doc: SubDoc::parse_str(&s, None).unwrap(),
             cached: self.cached,
-            until: 90.,
+            until: if self.whole { f64::INFINITY } else { 90. },
         })
     }
+    fn whole_file(&self) -> bool { self.whole }
+    fn verified_source(&mut self, _: &TrackInfo) -> bool { self.verified }
+    fn progress(&self, done: usize, total: usize) { self.progress.borrow_mut().push((done, total)); }
     fn read_deferred(&self) -> bool { self.busy.get() }
     async fn wait_for_read(&mut self) -> Option<f64> {
         self.busy.set(std::mem::take(&mut self.pin_after_wait));
@@ -130,6 +137,7 @@ impl Io for Fake {
     async fn translate(&mut self, doc: &mut SubDoc, group: &[usize], lang: &str) -> bool {
         self.calls.push("mt".into());
         self.groups.push(group.to_owned());
+        if self.cancel == "delay" { self.delay_secs += 0.25; }
         if self.cancel == "seek" {
             self.stale = true;
         }
@@ -1100,4 +1108,20 @@ async fn op13_no_turkish_result_uses_aligned_english() {
     f.drive(&settings(), &[]).await;
     assert!(f.calls.starts_with(&["search".into(),"online".into(),"window 30".into()]));
     assert_eq!(f.resume.get(),90.);
+}
+
+#[tokio::test]
+async fn delay_edits_keep_verified_translation_running_to_the_end_of_the_file() {
+    let mut source = en();
+    source.external = true;
+    source.external_filename = "verified.srt".into();
+    let mut f = Fake { whole: true, lines: 50, verified: true, cancel: "delay", ..Default::default() };
+    run(&mut f, Policy::translate_only(&settings()), &[source], &fit(), 22.5).await;
+    assert_eq!(f.groups[0], [22, 23, 24, 25, 26, 27]);
+    assert_eq!(f.groups[1].len(), 44);
+    assert_eq!(f.updates, [(6, false), (50, true)]);
+    assert_eq!(*f.progress.borrow(), [(0, 50), (6, 50), (50, 50)]);
+    assert_eq!(f.delay_secs, 0.5);
+    assert!(f.resume.get().is_infinite());
+    assert!(!f.calls.iter().any(|c| c == "sync"));
 }

@@ -287,6 +287,7 @@ pub(crate) fn reset_search_for_current_file(ui: &MainWindow) {
 
     ui.set_search_results(ModelRc::new(VecModel::from(Vec::<SubSearchRow>::new())));
     ui.set_search_error(String::new().into());
+    ui.set_sub_lang_counts(String::new().into());
     ui.set_has_searched(false);
     ui.set_searching(false);
     if let Ok(mut store) = search_store().lock() {
@@ -358,6 +359,11 @@ pub(crate) fn on_end_file(ui: &MainWindow) {
     SEARCH_TITLE.with_borrow_mut(String::clear);
     search_store().lock().unwrap_or_else(|e| e.into_inner()).clear();
     ui.set_search_results(ModelRc::new(VecModel::from(Vec::<SubSearchRow>::new())));
+    ui.set_sub_lang_counts(String::new().into());
+    SYNC_CARD.take();
+    sync_clear(ui);
+    translation_done(ui);
+    ui.set_sub_tr_label(String::new().into());
 }
 
 pub(crate) fn reset_for_new_file() {
@@ -528,6 +534,7 @@ pub(super) fn tracks_changed(ui: &MainWindow, ms: &Arc<MpvState>, app: &Arc<AppS
     let Ok(m) = ms.get() else { return };
     dual::sync(m, app);
     caption_layout(ui, m, app);
+    sync_card_follows(ui, m);
     if let Some(s) = AUTO_SESSION.get().filter(|s| !s.manual && LATE.get() < 4) {
         if s.reconsider(&sources(m), span_bad_for(m.get::<f64>("duration").unwrap_or_default())) {
             LATE.set(LATE.get()+1);
@@ -624,6 +631,15 @@ fn start(ui: &MainWindow, ms: &Arc<MpvState>, app: &Arc<AppState>, manual: bool,
     // (`flow::Io::online_source`) before giving up.
     let epoch = crate::mpv::events::analysis_epoch();
     AUTO_SESSION.set(Some(Session { native, source, epoch, resume:f64::INFINITY, manual, translate_only, settled:false }));
+    let counted = source.and_then(|id| tracks.iter().find(|t| t.id == id)).map(|t| (t.id, translation_label(t)));
+    if let Some((id, label)) = counted.as_ref().filter(|_| translate_only) {
+        TRANSLATING.set(generation);
+        translation_progress(ui, *id, 0, 0, label);
+    } else {
+        ui.set_sub_tr_label(String::new().into());
+    }
+    let translating = counted.as_ref().map(|_| TranslationShown(ui.as_weak(), generation));
+    let shown_on = ui.as_weak();
     ui.set_sub_note("Altyazı izleri denetleniyor…".into());
     let mut hint = search_hint().unwrap_or_default();
     if hint.query.contains("://") {hint.query.clear();}
@@ -635,6 +651,7 @@ fn start(ui: &MainWindow, ms: &Arc<MpvState>, app: &Arc<AppState>, manual: bool,
     let fit = build_fit(&hint,&title,m.get::<f64>("container-fps").unwrap_or_default(),m.get::<f64>("duration").unwrap_or_default());
     let job = live::Live::new(ui,ms,app,m,path,hint,edit,epoch,generation,policy,fit.duration);
     let handle = runtime().spawn(async move {
+        let _translating = translating;
         let mut job = job;
         let mut tracks = tracks;
         let native_embedded = native.is_some_and(|id| tracks.iter().any(|t| t.id == id && !t.external));
@@ -652,7 +669,10 @@ fn start(ui: &MainWindow, ms: &Arc<MpvState>, app: &Arc<AppState>, manual: bool,
         }
         if !job.current() { return; }
         let near = job.position();
-        flow::run(&mut job,policy,&tracks,&fit,near).await;
+        tokio::select! {
+            () = async { flow::run(&mut job,policy,&tracks,&fit,near).await; } => {}
+            () = count_translation(shown_on, generation, counted) => {}
+        }
         job.recover_partial();
     });
     AUTO_JOB.set(Some(handle.abort_handle()));
@@ -1300,6 +1320,8 @@ struct TextReferences {
     heard: (Option<u32>, Vec<(f64, Vec<f32>)>),
     /// Until when reads wait for the player's buffer (`AUTO_SYNC_WAIT`).
     turn: Option<std::time::Instant>,
+    /// Told the first likely shift, before it is proven.
+    provisional: Option<Box<dyn Fn(f64) + Send + Sync>>,
 }
 
 struct SampledText {
@@ -1420,6 +1442,21 @@ impl PreviewDelay {
         TracksService::set_subtitle_delay(mpv, value).ok()?;
         *slot = Some(ActivePreview { mpv: mpv.clone(), epoch, generation, value, original });
         Some(Self(generation))
+    }
+
+    /// The cache-only pass of a manual run: any selected track, over the
+    /// delay it started with; a later estimate replaces its own.
+    fn hold(mpv: &Arc<MpvPlayer>, value: f64, original: f64) {
+        let Ok(mut slot) = PREVIEW.lock() else { return };
+        let generation = SYNC_GEN.load(Ordering::SeqCst);
+        let Ok(current) = mpv.get::<f64>("sub-delay") else { return };
+        let mine = match slot.as_ref() {
+            Some(p) => p.generation == generation && (current - p.value).abs() < 1e-3,
+            None => (current - original).abs() < 1e-3,
+        };
+        if mine && TracksService::set_subtitle_delay(mpv, value).is_ok() {
+            *slot = Some(ActivePreview { mpv: mpv.clone(), epoch: crate::mpv::events::media_epoch(), generation, value, original });
+        }
     }
 }
 
@@ -1689,6 +1726,7 @@ async fn align_doc(
     let started = std::time::Instant::now();
     let plan = sub_sync::sync_with_provider(doc, &provider, duration_s, &avoid, gate, alive, reach, near, &cached_now,
         &mut refs.heard.1, &mut |offset| {
+            if let Some(tell) = refs.provisional.as_ref().filter(|_| alive()) { tell(offset); }
             if preview.is_none() && alive() && current_reference_audio(mpv) == Some(stream) {
                 preview = PreviewDelay::apply(mpv, sub_path, offset, alive);
                 if preview.is_some() {
@@ -1835,6 +1873,8 @@ fn sync_failure_note(reason: &str) -> &'static str {
     let low = reason.replace('İ', "i").to_lowercase();
     if low.contains("zaman aşımı") {
         SYNC_NOTE_TIMEOUT
+    } else if low.contains(EMBEDDED_UNREAD) {
+        SYNC_NOTE_READ_FAILED
     } else if low.contains("okuma bütçesi")
         || low.contains("oynatma önceliği")
         || low.contains("tampon")
@@ -1991,7 +2031,342 @@ fn auto_replace_allowed(selected_external: Option<&str>, computed_for: &std::pat
         && delay_now.abs() < 1e-3
 }
 
-/// 1-click "Senkronize et" action from SubtitlePanel.
+// ---------------------------------------------------------------------------
+// Live cards: timing check and translation (`PlayerState.sub-sync-*`, `sub-tr-*`)
+// ---------------------------------------------------------------------------
+
+/// The manual run the card belongs to.
+struct SyncCard {
+    generation: u64,
+    /// The track it speaks of: with another one selected it has nothing to say.
+    track: TrackInfo,
+    /// Source of a translation the run interrupted; it goes on afterwards.
+    resume: Option<i64>,
+}
+
+thread_local! {
+    static SYNC_CARD: RefCell<Option<SyncCard>> = const { RefCell::new(None) };
+    /// Coordinator generation of the translation the row counter shows.
+    static TRANSLATING: Cell<u64> = const { Cell::new(0) };
+}
+
+/// "1:29", "1:02:03".
+fn heard_text(seconds: f64) -> String {
+    let s = if seconds.is_finite() { seconds.max(0.0) as u64 } else { 0 };
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// "+0,1 sn", "-2,4 sn", "0,0 sn".
+fn offset_text(seconds: f64) -> String {
+    let tenths = (seconds * 10.0).round();
+    if tenths == 0.0 || !tenths.is_finite() { return "0,0 sn".into(); }
+    format!("{:+.1} sn", tenths / 10.0).replace('.', ",")
+}
+
+/// "İngilizce → Türkçe".
+fn translation_label(source: &TrackInfo) -> String {
+    let lang = util::lang_code(&source.lang).or_else(|| util::lang_code(&source.title));
+    let name = lang.as_deref().map(util::lang_label).filter(|n| !n.is_empty());
+    format!("{} → Türkçe", name.as_deref().unwrap_or("Özgün dil"))
+}
+
+/// Languages of a search, Turkish first, then the most files:
+/// "Türkçe (6) · İngilizce (4)". The smallest ones beyond eight are summed up.
+fn lang_counts_text(counts: &std::collections::HashMap<String, usize>) -> String {
+    const SHOWN: usize = 8;
+    let mut by_name = std::collections::BTreeMap::<String, usize>::new();
+    for (code, n) in counts {
+        let name = util::lang_label(code);
+        if !name.is_empty() && *n > 0 { *by_name.entry(name).or_default() += n; }
+    }
+    let mut rows: Vec<(String, usize)> = by_name.into_iter().collect();
+    rows.sort_by(|a, b| (a.0 != "Türkçe", b.1).cmp(&(b.0 != "Türkçe", a.1)).then_with(|| a.0.cmp(&b.0)));
+    let more = rows.len().saturating_sub(SHOWN);
+    let mut text: Vec<String> = rows.iter().take(SHOWN).map(|(name, n)| format!("{name} ({n})")).collect();
+    if more > 0 { text.push(format!("+{more} dil")); }
+    text.join(" · ")
+}
+
+/// Listening: `heard` seconds of audio judged so far, `progress` 0..1
+/// (0: not known, no bar). UI thread, like every card helper.
+pub(crate) fn sync_listening(ui: &MainWindow, heard: f64, progress: f32) {
+    ui.set_sub_sync_heard(if heard > 0.0 { heard_text(heard) } else { String::new() }.into());
+    ui.set_sub_sync_progress(if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 });
+    ui.set_sub_sync_phase("listening".into());
+}
+
+/// A likely shift that is still being proven; `None`: not known yet.
+pub(crate) fn sync_provisional(ui: &MainWindow, offset: Option<f64>) {
+    ui.set_sub_sync_offset(offset.map(offset_text).unwrap_or_default().into());
+    ui.set_sub_sync_phase("provisional".into());
+}
+
+/// Proven and applied; `None`: an aligned copy, no single shift to name.
+pub(crate) fn sync_done(ui: &MainWindow, offset: Option<f64>) {
+    ui.set_sub_sync_offset(offset.map(offset_text).unwrap_or_default().into());
+    ui.set_sub_sync_phase("synced".into());
+}
+
+pub(crate) fn sync_failed(ui: &MainWindow, message: &str) {
+    ui.set_sub_sync_msg(message.into());
+    ui.set_sub_sync_phase("error".into());
+}
+
+pub(crate) fn sync_clear(ui: &MainWindow) {
+    ui.set_sub_sync_phase(String::new().into());
+    ui.set_sub_sync_heard(String::new().into());
+    ui.set_sub_sync_offset(String::new().into());
+    ui.set_sub_sync_msg(String::new().into());
+    ui.set_sub_sync_progress(0.0);
+}
+
+fn sync_running(ui: &MainWindow) -> bool {
+    matches!(ui.get_sub_sync_phase().as_str(), "listening" | "provisional")
+}
+
+/// `done` of `total` lines of source track `track` are translated
+/// (`total` 0: not known yet); `label` names the result.
+pub(crate) fn translation_progress(ui: &MainWindow, track: i64, done: usize, total: usize, label: &str) {
+    let count = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
+    ui.set_sub_tr_track(i32::try_from(track).unwrap_or(-1));
+    ui.set_sub_tr_done(count(done.min(total)));
+    ui.set_sub_tr_total(count(total));
+    ui.set_sub_tr_label(label.into());
+    ui.set_sub_tr_active(true);
+}
+
+/// The counter goes, the result keeps its name.
+pub(crate) fn translation_done(ui: &MainWindow) {
+    ui.set_sub_tr_active(false);
+    ui.set_sub_tr_track(-1);
+    ui.set_sub_tr_done(0);
+    ui.set_sub_tr_total(0);
+}
+
+/// Feeds the row counter while the coordinator's flow runs; ends with it.
+async fn count_translation(w: slint::Weak<MainWindow>, generation: u64, source: Option<(i64, String)>) {
+    let Some((id, label)) = source else { return std::future::pending().await };
+    let mut progress = services::translate::subscribe_progress();
+    while progress.changed().await.is_ok() {
+        let p = *progress.borrow_and_update();
+        if p.total == 0 { continue; }
+        let (w, label) = (w.clone(), label.clone());
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = w.upgrade().filter(|_| coord_current(generation)) else { return };
+            if p.done >= p.total {
+                if TRANSLATING.get() == generation { translation_done(&ui); }
+            } else {
+                TRANSLATING.set(generation);
+                translation_progress(&ui, id, p.done, p.total, &label);
+            }
+        });
+    }
+}
+
+/// Lives inside the coordinator's task: whatever ends that (finished,
+/// cancelled, replaced), its counter goes with it.
+struct TranslationShown(slint::Weak<MainWindow>, u64);
+
+impl Drop for TranslationShown {
+    fn drop(&mut self) {
+        let (w, generation) = (self.0.clone(), self.1);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = w.upgrade().filter(|_| TRANSLATING.get() == generation) { translation_done(&ui); }
+        });
+    }
+}
+
+/// Lives as long as a manual run does: one that ends without a result
+/// (cancelled, new file) leaves no card that says "listening" for ever.
+struct SyncShown(slint::Weak<MainWindow>, u64);
+
+impl SyncShown {
+    /// Runs `f` on the UI thread while the card is still this run's.
+    fn with(w: slint::Weak<MainWindow>, generation: u64, f: impl FnOnce(&MainWindow) + Send + 'static) {
+        let _ = slint::invoke_from_event_loop(move || {
+            let mine = SYNC_CARD.with_borrow(|c| c.as_ref().is_some_and(|c| c.generation == generation));
+            if let Some(ui) = w.upgrade().filter(|ui| mine && sync_running(ui)) { f(&ui); }
+        });
+    }
+}
+
+impl Drop for SyncShown {
+    fn drop(&mut self) {
+        Self::with(self.0.clone(), self.1, sync_clear);
+    }
+}
+
+/// The same subtitle, also after mpv reloaded it under another id.
+fn same_track(a: &TrackInfo, b: &TrackInfo) -> bool {
+    a.external == b.external
+        && if a.external { normalized(&a.external_filename) == normalized(&b.external_filename) }
+        else { a.id == b.id && a.ff_index == b.ff_index }
+}
+
+/// A result, or a run not yet selecting its copy, belongs to one track.
+fn sync_card_follows(ui: &MainWindow, m: &MpvPlayer) {
+    if matches!(ui.get_sub_sync_phase().as_str(), "" | "provisional") { return; }
+    let now = TracksService::get_all(m).into_iter().find(|t| t.track_type == "sub" && t.selected);
+    let same = SYNC_CARD.with_borrow(|c| c.as_ref().zip(now.as_ref()).is_some_and(|(c, t)| same_track(&c.track, t)));
+    if !same { sync_clear(ui); }
+}
+
+/// A manual check ends a running translation; once it is over (or stopped)
+/// the translation goes on from the lines it already has.
+fn resume_translation(ui: &MainWindow, ms: &Arc<MpvState>, app: &Arc<AppState>) {
+    let source = SYNC_CARD.with_borrow_mut(|c| c.as_mut().and_then(|c| c.resume.take()));
+    if let Some(id) = source { start(ui, ms, app, true, true, Some(id)); }
+}
+
+/// The track a click on its "文A" translates, or why it cannot be.
+fn translation_pin(tracks: &[TrackInfo], id: i64) -> Result<i64, &'static str> {
+    let Some(t) = independent(tracks).into_iter().find(|t| t.id == id) else {
+        return Err("Bu iz çevrilemez.");
+    };
+    if is_bitmap_sub_codec(&t.codec) {
+        Err("Görüntü tabanlı altyazı (PGS, VobSub) çevrilemez.")
+    } else if is_full_tr(&t) {
+        Err("Bu altyazı zaten Türkçe.")
+    } else if t.forced_only() {
+        Err("Bu iz yalnız zorunlu satırları içeriyor.")
+    } else if is_translatable_track(&t) {
+        Ok(id)
+    } else {
+        Err("Bu iz metin olarak okunamıyor.")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manual sync of any text track
+// ---------------------------------------------------------------------------
+
+const EMBEDDED_UNREAD: &str = "altyazı izi okunamadı";
+const MANUAL_EMBEDDED_LIMIT: Duration = Duration::from_secs(20);
+
+/// Where a manual check reads the lines of the selected track.
+#[derive(Debug, PartialEq)]
+enum ManualSource {
+    /// A file of its own; our translation is one too.
+    File(PathBuf),
+    /// Inside the video.
+    Embedded,
+}
+
+fn manual_source(t: &TrackInfo) -> Result<ManualSource, &'static str> {
+    if is_bitmap_sub_codec(&t.codec) {
+        return Err("Görüntü tabanlı altyazı (PGS, VobSub) sesle eşitlenemez. Gecikmeyi elle ayarlayabilirsiniz.");
+    }
+    if t.external {
+        return if t.external_filename.is_empty() { Err("Altyazı dosyası bulunamadı.") }
+            else { Ok(ManualSource::File(PathBuf::from(&t.external_filename))) };
+    }
+    if is_text_sub_codec(&t.codec) && t.ff_index.is_some_and(|i| i >= 0) {
+        Ok(ManualSource::Embedded)
+    } else {
+        Err("Bu iz metin olarak okunamıyor.")
+    }
+}
+
+/// A document holding only the timing of `spans`.
+#[allow(clippy::format_collect)]
+fn timing_doc(spans: &[(f64, f64)]) -> Option<services::subtitle_extract::SubDoc> {
+    let clock = |s: f64| {
+        let ms = (s.max(0.0) * 1000.0).round() as u64;
+        format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+    };
+    let srt: String = spans.iter().enumerate()
+        .map(|(i, &(a, b))| format!("{}\n{} --> {}\nsatır {i}\n\n", i + 1, clock(a), clock(b)))
+        .collect();
+    services::subtitle_extract::SubDoc::parse_bytes(srt.as_bytes(), Some("srt"), "", true).ok()
+}
+
+/// The lines of embedded track `t`, and whether they are all of them. A
+/// local file is read whole. Of a remote one only bounded windows are, like
+/// the sampled reference: near playback and spread over the film, else what
+/// the player's own buffer holds. Parts carry a constant shift, never a copy.
+async fn embedded_manual_doc(
+    mpv: &Arc<MpvPlayer>,
+    t: &TrackInfo,
+    video_path: &str,
+    stream_http: Option<&HttpCtx>,
+    duration_s: f64,
+    gate: &(dyn Fn() -> bool + Send + Sync),
+    alive: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<(services::subtitle_extract::SubDoc, bool), String> {
+    let index = t.ff_index.filter(|i| *i >= 0).ok_or(EMBEDDED_UNREAD)?;
+    let fmt = match t.codec.to_ascii_lowercase().as_str() {
+        "ass" | "ssa" => "ass",
+        "webvtt" | "vtt" => "vtt",
+        _ => "srt",
+    };
+    let remote = video_path.contains("://");
+    let cancel = coord_cancel_rx_shared();
+    if !remote {
+        let read = services::subtitle_extract::extract_doc_from_video(video_path, t.id, t.ff_index, fmt == "ass", None, Some(cancel.clone()));
+        if let Ok(Ok(doc)) = tokio::time::timeout(MANUAL_EMBEDDED_LIMIT, read).await { return Ok((doc, true)); }
+        // A large file on a slow disk: parts of it will do.
+        if !alive() { return Err("iptal edildi".into()); }
+    }
+    let ctx = sync_source(video_path, stream_http, None).ctx;
+    let readable = !remote || ctx.is_http()
+        && playback::refresh_cap(mpv) != crate::services::stream_caps::Seek::CacheOnly
+        && crate::services::stream_caps::file_options(&ctx.url).is_none()
+        && !live::http_window_failed(video_path);
+    let spread = three_spread(&sub_sync::reference_starts(duration_s, &crate::bridge::smartskip::known_ranges()));
+    let len = if remote { 60.0 } else { 120.0 };
+    let mut starts: Vec<f64> = mpv.get::<f64>("time-pos").ok().filter(|p| p.is_finite())
+        .map(|p| (p - len / 2.0).clamp(0.0, (duration_s - len).max(0.0))).into_iter().collect();
+    for s in spread.iter().copied() {
+        if starts.iter().all(|k| (k - s).abs() >= len) { starts.push(s); }
+    }
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    if readable {
+        wait_turn(gate, alive, std::time::Instant::now() + REMOTE_EMBEDDED_GATE_WAIT).await;
+        for s in starts {
+            if !gate() { break; }
+            let read = services::subtitle_extract::window(video_path, index, &t.codec, fmt, s, len, Some(&ctx), cancel.clone());
+            let Some(doc) = tokio::time::timeout(MANUAL_EMBEDDED_LIMIT, read).await.ok().flatten() else {
+                // The other windows of this link would fail the same way.
+                if remote && gate() && !*cancel.borrow() { live::note_http_window_failed(video_path); }
+                break;
+            };
+            spans.extend(sub_sync::dialogue_spans(&doc));
+        }
+    }
+    if !alive() { return Err("iptal edildi".into()); }
+    if remote && spans.len() < 12 {
+        let tracks = TracksService::get_all(mpv);
+        if let Some((_, held)) = remote_embedded_cache_dump(mpv, video_path, t, fmt, &tracks, &spread).await {
+            if held.len() > spans.len() { spans = held; }
+        }
+        if !alive() { return Err("iptal edildi".into()); }
+    }
+    if spans.is_empty() { return Err(EMBEDDED_UNREAD.into()); }
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    timing_doc(&spans).map(|doc| (doc, false)).ok_or_else(|| EMBEDDED_UNREAD.into())
+}
+
+/// The lines of embedded track `t` that the player already holds, on its clock.
+async fn cached_embedded_doc(mpv: &Arc<MpvPlayer>, video_path: &str, t: &TrackInfo) -> Option<services::subtitle_extract::SubDoc> {
+    let fmt = match t.codec.to_ascii_lowercase().as_str() {
+        "ass" | "ssa" => "ass",
+        "webvtt" | "vtt" => "vtt",
+        _ => "srt",
+    };
+    let back = (mpv.get::<f64>("time-pos").ok().filter(|p| p.is_finite())? - 90.).max(0.);
+    let tracks = TracksService::get_all(mpv);
+    let from = [back];
+    let read = remote_embedded_cache_dump(mpv, video_path, t, fmt, &tracks, &from);
+    let (_, spans) = tokio::time::timeout(MANUAL_EMBEDDED_LIMIT, read).await.ok().flatten()?;
+    timing_doc(&spans)
+}
+
+/// "Sesle Eşitle": checks the selected text track against the audio,
+/// whether it is a file, inside the video or our own translation.
 pub(crate) fn sync_active_subtitle(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<AppState>) {
     let Ok(mpv) = mpv_state.get().map(Arc::clone) else { return };
     let tracks = TracksService::get_all(&mpv);
@@ -1999,10 +2374,13 @@ pub(crate) fn sync_active_subtitle(ui: &MainWindow, mpv_state: &Arc<MpvState>, a
         ui.set_toast("Senkronize edilecek aktif altyazı yok".into());
         return;
     };
-    if !active.external || active.external_filename.is_empty() || WORK_DIR.with_borrow(|d| d.as_ref().is_some_and(|dir| std::path::Path::new(&active.external_filename).starts_with(&dir.0))) {
-        ui.set_toast("Gömülü altyazı videoyla aynı dosyada.".into());
-        return;
-    }
+    let source = match manual_source(&active) {
+        Ok(source) => source,
+        Err(reason) => {
+            ui.set_toast(reason.into());
+            return;
+        }
+    };
     let video_path = mpv.get_property_string("path").unwrap_or_default();
     let dur = mpv.get::<f64>("duration").unwrap_or(0.0);
     if video_path.is_empty() || dur < 60.0 {
@@ -2014,27 +2392,104 @@ pub(crate) fn sync_active_subtitle(ui: &MainWindow, mpv_state: &Arc<MpvState>, a
     let lang = if active.lang.is_empty() { "tr".to_string() } else { active.lang.clone() };
     let title = if active.title.is_empty() { "Altyazı".to_string() } else { active.title.clone() };
     let (w, mpv_s, app_s) = (ui.as_weak(), mpv_state.clone(), app_state.clone());
+    // A translation still being written is only paused: see `SyncCard::resume`.
+    // Pressed again during a check, the one that check paused is kept.
+    let resume = AUTO_SESSION.get()
+        .filter(|s| !s.settled && generated(&active) && (auto_running() || s.resume.is_finite()))
+        .and_then(|s| s.source)
+        .or_else(|| SYNC_CARD.with_borrow(|c| {
+            c.as_ref().filter(|c| sync_running(ui) && same_track(&c.track, &active)).and_then(|c| c.resume)
+        }));
+    let unfinished = resume.is_some();
     // A new manual run supersedes any running one.
     let generation = user_edit();
     let delay_at_start = mpv.get::<f64>("sub-delay").unwrap_or(f64::NAN);
     let epoch = crate::mpv::events::media_epoch();
-    ui.set_toast("Altyazı sesle senkronize ediliyor…".into());
+    SYNC_CARD.set(Some(SyncCard { generation, track: active.clone(), resume }));
+    sync_clear(ui);
+    sync_listening(ui, 0.0, 0.0);
+    let shown = SyncShown(ui.as_weak(), generation);
 
     spawn_file_task(async move {
         let t = std::time::Instant::now();
         let admitted = sync_gate(mpv.clone(), video_path.clone(), generation, Helper::Fusion);
         let gate = || epoch == crate::mpv::events::media_epoch() && admitted();
         let alive = || epoch == crate::mpv::events::media_epoch() && SYNC_GEN.load(Ordering::SeqCst) == generation && mpv.get_property_string("path").unwrap_or_default() == video_path;
-        let res = match services::subtitle_extract::extract_doc_from_file(&sub_file.to_string_lossy(), "", true) {
-            Ok(doc) => match align_doc(&doc, &mpv, &video_path, hint.stream_http.as_ref(), dur, &gate, &alive, &mut TextReferences::default(), true, &sub_file).await {
+        // The player's own buffer first: no manifest, no HTTP. Only a locked
+        // match ends the run here, anything else goes the full way.
+        let cached = match &source {
+            ManualSource::File(path) => services::subtitle_extract::extract_doc_from_file(&path.to_string_lossy(), "", true).ok(),
+            ManualSource::Embedded if video_path.contains("://") => cached_embedded_doc(&mpv, &video_path, &active).await,
+            ManualSource::Embedded => None,
+        };
+        if let Some(doc) = cached.filter(|_| mpv.get::<f64>("sub-speed").map_or(true, |v| (v - 1.).abs() < 1e-6)) {
+            let preview = PreviewDelay(generation);
+            let (card, player) = (w.clone(), mpv.clone());
+            let mut progress = move |p: sub_sync::SyncProgress| {
+                use sub_sync::SyncPhase::{Listening, Matching, Preview};
+                match p.phase {
+                    Listening | Matching => SyncShown::with(card.clone(), generation, move |ui| sync_listening(ui, p.analyzed_secs, p.progress)),
+                    Preview => {
+                        if let Some(offset) = p.offset_secs { PreviewDelay::hold(&player, offset, delay_at_start); }
+                        SyncShown::with(card.clone(), generation, move |ui| sync_provisional(ui, p.offset_secs));
+                    }
+                    // Applied below, after the run's own checks; an unproven
+                    // buffer is not yet a failed run.
+                    sub_sync::SyncPhase::Locked | sub_sync::SyncPhase::Unverified => {}
+                }
+            };
+            let listened = partial::align_from_cache_live(&doc, &mpv, &video_path, &alive, &mut progress).await;
+            drop(preview);
+            if !alive() { return; }
+            if let Some(offset) = listened.filter(|h| h.locked).and_then(|h| h.offset_secs) {
+                tracing::info!(ms = t.elapsed().as_millis() as u64, offset, "sub_sync: locked from the buffer");
+                let _ = slint::invoke_from_event_loop(move || {
+                    let _shown = shown;
+                    let Some(ui) = w.upgrade() else { return };
+                    if epoch != crate::mpv::events::media_epoch() || SYNC_GEN.load(Ordering::SeqCst) != generation { return; }
+                    let Ok(m) = mpv_s.get() else { return };
+                    if m.get_property_string("path").unwrap_or_default() != video_path { return; }
+                    let selected = TracksService::get_all(m).iter().any(|t| t.track_type == "sub" && t.selected && t.id == active.id && same_track(t, &active));
+                    let untouched = (m.get::<f64>("sub-delay").unwrap_or(f64::NAN) - delay_at_start).abs() < 1e-3;
+                    let text = if !selected || !untouched {
+                        sync_clear(&ui);
+                        "Altyazıyı veya gecikmeyi değiştirdiğiniz için sonuç uygulanmadı.".to_owned()
+                    } else if let Err(e) = TracksService::set_subtitle_delay(m, offset) {
+                        sync_failed(&ui, "Gecikme ayarlanamadı");
+                        format!("Senkron hatası: {e}")
+                    } else {
+                        super::tracks::subtitle_timing_changed(m);
+                        sync_done(&ui, Some(offset));
+                        "Altyazı senkronize edildi.".to_owned()
+                    };
+                    ui.set_toast(text.into());
+                    refresh_panel(&ui, &mpv_s, &app_s, "sub");
+                    resume_translation(&ui, &mpv_s, &app_s);
+                });
+                return;
+            }
+        }
+        let read = match &source {
+            ManualSource::File(path) => services::subtitle_extract::extract_doc_from_file(&path.to_string_lossy(), "", true).map(|doc| (doc, !unfinished)),
+            ManualSource::Embedded => embedded_manual_doc(&mpv, &active, &video_path, hint.stream_http.as_ref(), dur, &gate, &alive).await,
+        };
+        let card = w.clone();
+        let mut refs = TextReferences {
+            provisional: Some(Box::new(move |offset| SyncShown::with(card.clone(), generation, move |ui| sync_provisional(ui, Some(offset))))),
+            ..Default::default()
+        };
+        let outcome = match read {
+            Ok((doc, whole)) => match align_doc(&doc, &mpv, &video_path, hint.stream_http.as_ref(), dur, &gate, &alive, &mut refs, true, &sub_file).await {
                 Err(e) if e == "iptal edildi" => return,
                 Err(e) => Err(e),
-                Ok((plan, basis)) => Ok((doc, plan, basis)),
+                Ok((plan, basis)) => Ok((doc, whole, plan, basis)),
             },
+            Err(e) if e == "iptal edildi" => return,
             Err(e) => Err(e),
         };
-        tracing::info!(ms = t.elapsed().as_millis() as u64, success = res.is_ok(), "sub_sync: manual result");
+        tracing::info!(ms = t.elapsed().as_millis() as u64, success = outcome.is_ok(), embedded = !active.external, "sub_sync: manual result");
         let _ = slint::invoke_from_event_loop(move || {
+            let shown = shown;
             let Some(ui) = w.upgrade() else { return };
             if epoch != crate::mpv::events::media_epoch() || SYNC_GEN.load(Ordering::SeqCst) != generation {
                 return;
@@ -2043,49 +2498,84 @@ pub(crate) fn sync_active_subtitle(ui: &MainWindow, mpv_state: &Arc<MpvState>, a
             if m.get_property_string("path").unwrap_or_default() != video_path {
                 return;
             }
-            let (mut doc, plan, basis) = match res {
+            let (mut doc, whole, plan, basis) = match outcome {
                 Ok(r) => r,
                 Err(e) => {
-                    ui.set_sub_note(sync_failure_note(&e).into());
+                    let note = sync_failure_note(&e);
+                    ui.set_sub_note(note.into());
                     ui.set_toast(format!("Senkron hatası: {e}").into());
+                    sync_failed(&ui, note);
+                    resume_translation(&ui, &mpv_s, &app_s);
                     return;
                 }
             };
             tracing::debug!(%basis, "subtitle: manual timing reference");
-            let still_selected = TracksService::get_all(m).iter().any(|t| t.track_type == "sub" && t.id == active.id && t.selected && t.external && normalized(&t.external_filename)==normalized(&sub_file.to_string_lossy()));
+            let still_selected = TracksService::get_all(m).iter().any(|t| t.track_type == "sub" && t.selected && t.id == active.id && same_track(t, &active));
             let delay_now = m.get::<f64>("sub-delay").unwrap_or(f64::NAN);
-            let action = manual_action(&plan, still_selected, delay_at_start, delay_now);
+            let action = manual_action(&plan, whole, still_selected, delay_at_start, delay_now);
             tracing::info!(?action, delay_at_start, delay_now, "sub_sync: manual apply");
             let text = match action {
-                ManualAction::Dropped => "Altyazıyı veya gecikmeyi değiştirdiğiniz için sonuç uygulanmadı.".to_string(),
-                ManualAction::Keep if plan.verified() => "Altyazı zaten senkronize.".to_owned(),
+                ManualAction::Dropped => {
+                    sync_clear(&ui);
+                    "Altyazıyı veya gecikmeyi değiştirdiğiniz için sonuç uygulanmadı.".to_string()
+                }
+                ManualAction::Keep if plan.verified() => {
+                    super::tracks::subtitle_timing_changed(m);
+                    sync_done(&ui, Some(delay_now));
+                    "Altyazı zaten senkronize.".to_owned()
+                }
                 ManualAction::Keep => {
                     let note = plan.unverified_reason().map_or(SYNC_NOTE_LOW_CONF, sync_reason_note);
                     ui.set_sub_note(note.into());
+                    sync_failed(&ui, note);
                     format!("{note}. Gecikmeyi elle ayarlayabilirsiniz.")
+                }
+                ManualAction::NoCopy => {
+                    let note = "Kayma video boyunca değişiyor; tek gecikmeyle düzeltilemez";
+                    ui.set_sub_note(note.into());
+                    sync_failed(&ui, note);
+                    format!("{note}.")
                 }
                 // The same track stays selected; the delay is the whole
                 // correction (it replaces, not adds to, the earlier delay).
                 ManualAction::Delay(d) => match TracksService::set_subtitle_delay(m, d) {
-                    Ok(()) => "Altyazı senkronize edildi.".to_owned(),
-                    Err(e) => format!("Senkron hatası: {e}"),
+                    Ok(()) => {
+                        super::tracks::subtitle_timing_changed(m);
+                        sync_done(&ui, Some(d));
+                        "Altyazı senkronize edildi.".to_owned()
+                    }
+                    Err(e) => {
+                        sync_failed(&ui, "Gecikme ayarlanamadı");
+                        format!("Senkron hatası: {e}")
+                    }
                 },
                 // Rate or cut: an aligned copy of the same track; the copy
                 // carries the whole correction, a delay kept on top would
                 // shift it twice.
                 ManualAction::Copy => {
+                    sync_provisional(&ui, None);
                     let owner = live::Owner::new(&ui,&mpv_s,&app_s,m.clone(),generation);
-                    let out = subfiles::cache_dir().join(format!("synced_{}.{}", super::sources::digest((&sub_file,generation)), doc.format.ext()));
+                    let out = subfiles::cache_dir().join(format!("synced_{}.{}", super::sources::digest((&video_path,&sub_file,active.ff_index,generation)), doc.format.ext()));
                     let label = format!("{title} · Senkron");
                     spawn_file_task(async move {
                         let success = plan.apply(&mut doc) && doc.write_atomic(&out).is_ok()
                             && owner.clone().activate(Target::Online(out),label,lang).await;
                         owner.post(move |ui,owner| {
+                            let _shown = shown;
                             let text = if !success { "Eşitlenmiş iz seçilemedi." }
                             else if delay_at_start.abs() < 1e-3 { "Altyazı senkronize edildi." }
                             else if TracksService::set_subtitle_delay(&owner.m,0.).is_ok() {
                                 "Altyazı senkronize edildi. Elle ayarlanan gecikme sıfırlandı."
                             } else { "Gecikme sıfırlanamadı." };
+                            if success {
+                                // The card now speaks of the copy.
+                                let copy = TracksService::get_all(&owner.m).into_iter().find(|t| t.track_type == "sub" && t.selected);
+                                SYNC_CARD.with_borrow_mut(|c| if let Some((c, t)) = c.as_mut().zip(copy) { c.track = t; });
+                                super::tracks::subtitle_timing_changed(&owner.m);
+                                sync_done(ui, None);
+                            } else {
+                                sync_failed(ui, text);
+                            }
                             ui.set_toast(text.into());
                         });
                     });
@@ -2094,6 +2584,7 @@ pub(crate) fn sync_active_subtitle(ui: &MainWindow, mpv_state: &Arc<MpvState>, a
             };
             ui.set_toast(text.into());
             refresh_panel(&ui, &mpv_s, &app_s, "sub");
+            resume_translation(&ui, &mpv_s, &app_s);
         });
     });
 }
@@ -2106,6 +2597,8 @@ enum ManualAction {
     Delay(f64),
     /// Add and select an aligned copy (rate change or cut).
     Copy,
+    /// A copy is needed, but only parts of the track were read.
+    NoCopy,
     /// Nothing to change, or no verified result.
     Keep,
     /// The user changed the track or the delay meanwhile: theirs wins.
@@ -2114,15 +2607,17 @@ enum ManualAction {
 
 /// The plan was computed on the file's own timing, so a constant shift is
 /// the total delay, never added to one set before. A delay already that
-/// close is kept.
-fn manual_action(plan: &sub_sync::SyncPlan, still_selected: bool, delay_at_start: f64, delay_now: f64) -> ManualAction {
+/// close is kept. `whole`: the plan saw every line of the track, so a copy
+/// of it can be written.
+fn manual_action(plan: &sub_sync::SyncPlan, whole: bool, still_selected: bool, delay_at_start: f64, delay_now: f64) -> ManualAction {
     if !still_selected || !delay_at_start.is_finite() || !delay_now.is_finite() || (delay_now - delay_at_start).abs() >= 1e-3 {
         return ManualAction::Dropped;
     }
     match plan {
         sub_sync::SyncPlan::Offset { offset_s, .. } if (offset_s - delay_at_start).abs() < 0.05 => ManualAction::Keep,
         sub_sync::SyncPlan::Offset { offset_s, .. } => ManualAction::Delay(*offset_s),
-        p if p.verified() => ManualAction::Copy,
+        p if p.verified() && whole => ManualAction::Copy,
+        p if p.verified() => ManualAction::NoCopy,
         _ => ManualAction::Keep,
     }
 }
@@ -2310,6 +2805,46 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
             }
         }
     });
+    ui.on_sub_sync_stop({
+        let (ui_w, ms, app) = (ui.as_weak(), mpv_state.clone(), app_state.clone());
+        move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            // Over already: nothing to cancel, other work goes on.
+            if !sync_running(&ui) { return; }
+            user_edit();
+            sync_clear(&ui);
+            resume_translation(&ui, &ms, &app);
+        }
+    });
+    ui.on_sub_sync_reset({
+        let ui_w = ui.as_weak();
+        move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            sync_clear(&ui);
+            ui.set_sub_delay(0.0);
+            // The same path as the delay row: remembered and told to the party.
+            ui.invoke_set_sub_delay(0.0);
+            ui.set_sub_note("Gecikme sıfırlandı.".into());
+        }
+    });
+    ui.on_sub_translate_track({
+        let (ui_w, ms, app) = (ui.as_weak(), mpv_state.clone(), app_state.clone());
+        move |id| {
+            let Some(ui) = ui_w.upgrade().filter(MainWindow::get_has_file) else { return };
+            let Ok(m) = ms.get() else { return };
+            if ui.get_sub_tr_active() && ui.get_sub_tr_track() == id { return; }
+            match translation_pin(&TracksService::get_all(m), i64::from(id)) {
+                Ok(pin) => {
+                    super::tracks::mark_sub_pick();
+                    start(&ui, &ms, &app, true, true, Some(pin));
+                }
+                Err(reason) => {
+                    ui.set_sub_note(reason.into());
+                    ui.set_toast(reason.into());
+                }
+            }
+        }
+    });
     ui.on_do_search({
         let (ui_w, app, mpv) = (ui.as_weak(), app_state.clone(), mpv_state.clone());
         move || {
@@ -2331,7 +2866,7 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
             let generation = next_search_generation();
             spawn_file_task(async move {
                 let file_hash = file_hash(path.unwrap_or_default(), &hint).await;
-                let res = services::opensubtitles::search(file_hash, &query, &lang, &fit).await;
+                let res = services::opensubtitles::search_with_counts(file_hash, &query, &lang, &fit).await;
                 let _ = slint::invoke_from_event_loop(move || {
                     if SEARCH_GENERATION.with(Cell::get) != generation {
                         return;
@@ -2339,7 +2874,8 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
                     let Some(ui) = w.upgrade() else { return };
                     ui.set_searching(false);
                     match res {
-                        Ok(list) => {
+                        Ok(services::opensubtitles::SearchBundle { results: list, lang_counts }) => {
+                            ui.set_sub_lang_counts(lang_counts_text(&lang_counts).into());
                             let rows: Vec<SubSearchRow> = list
                                 .iter()
                                 .map(|r| {
@@ -2363,7 +2899,10 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
                                 *store = list;
                             }
                         }
-                        Err(e) => ui.set_search_error(e.into()),
+                        Err(e) => {
+                            ui.set_sub_lang_counts(String::new().into());
+                            ui.set_search_error(e.into());
+                        }
                     }
                 });
             });
@@ -2391,7 +2930,8 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
                 let dir = subfiles::cache_dir().join("downloads");
                 let result = services::opensubtitles::download_result(&item, &dir, &fit).await;
                 let lang = util::lang_code(&item.lang).unwrap_or_else(|| item.lang.clone());
-                let title = format!("{} · OpenSubtitles", util::lang_label(&lang));
+                let provider = if item.provider.is_empty() { "OpenSubtitles" } else { item.provider.as_str() };
+                let title = format!("{} · {provider}", util::lang_label(&lang));
                 let weak = w.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = weak.upgrade().filter(|_| SEARCH_GENERATION.get()==generation) {
@@ -2488,7 +3028,14 @@ pub(crate) fn wire(ui: &MainWindow, mpv_state: &Arc<MpvState>, app_state: &Arc<A
             if name == "translate-now" {
                 if ui.get_has_file() {
                     super::tracks::mark_sub_pick();
-                    start(&ui, &ms, &app, true, true, None);
+                    // The track being watched, by its id; without a usable
+                    // one the best source is looked for.
+                    let pin = ms.get().ok().and_then(|m| {
+                        let tracks = TracksService::get_all(m);
+                        let id = tracks.iter().find(|t| t.track_type == "sub" && t.selected)?.id;
+                        translation_pin(&tracks, id).ok()
+                    });
+                    start(&ui, &ms, &app, true, true, pin);
                 }
                 return;
             }
@@ -2706,18 +3253,90 @@ mod coord_tests {
         let off = |o: f64| SyncPlan::Offset { offset_s: o, matched: 3, max_error_s: 0.05 };
         // Computed on the file's timing: the offset is the total delay, the
         // earlier delay is replaced, never added to.
-        assert_eq!(manual_action(&off(-4.0), true, 0.0, 0.0), ManualAction::Delay(-4.0));
-        assert_eq!(manual_action(&off(-4.0), true, 2.5, 2.5), ManualAction::Delay(-4.0));
+        assert_eq!(manual_action(&off(-4.0), true, true, 0.0, 0.0), ManualAction::Delay(-4.0));
+        assert_eq!(manual_action(&off(-4.0), true, true, 2.5, 2.5), ManualAction::Delay(-4.0));
         // Already right (pressed twice): nothing changes.
-        assert_eq!(manual_action(&off(-4.0), true, -4.0, -4.0), ManualAction::Keep);
-        assert_eq!(manual_action(&off(0.02), true, 0.0, 0.0), ManualAction::Keep);
+        assert_eq!(manual_action(&off(-4.0), true, true, -4.0, -4.0), ManualAction::Keep);
+        assert_eq!(manual_action(&off(0.02), true, true, 0.0, 0.0), ManualAction::Keep);
         // The user moved the delay or the track meanwhile: theirs wins.
-        assert_eq!(manual_action(&off(-4.0), true, 0.0, 0.5), ManualAction::Dropped);
-        assert_eq!(manual_action(&off(-4.0), true, 0.0, f64::NAN), ManualAction::Dropped);
-        assert_eq!(manual_action(&off(-4.0), false, 0.0, 0.0), ManualAction::Dropped);
+        assert_eq!(manual_action(&off(-4.0), true, true, 0.0, 0.5), ManualAction::Dropped);
+        assert_eq!(manual_action(&off(-4.0), true, true, 0.0, f64::NAN), ManualAction::Dropped);
+        assert_eq!(manual_action(&off(-4.0), true, false, 0.0, 0.0), ManualAction::Dropped);
         // Drift or cut: an aligned copy; unverified: no change.
-        assert_eq!(manual_action(&SyncPlan::Affine { rate: 0.959, offset_s: 0.0, matched: 3, max_error_s: 0.1 }, true, 0.0, 0.0), ManualAction::Copy);
-        assert_eq!(manual_action(&SyncPlan::unchanged(sub_sync::UnverifiedReason::LowConfidence, ""), true, 0.0, 0.0), ManualAction::Keep);
+        assert_eq!(manual_action(&SyncPlan::Affine { rate: 0.959, offset_s: 0.0, matched: 3, max_error_s: 0.1 }, true, true, 0.0, 0.0), ManualAction::Copy);
+        assert_eq!(manual_action(&SyncPlan::unchanged(sub_sync::UnverifiedReason::LowConfidence, ""), true, true, 0.0, 0.0), ManualAction::Keep);
+    }
+
+    #[test]
+    fn every_text_track_can_be_checked_by_hand() {
+        // Inside the video: refused until 0.6.0.
+        assert_eq!(manual_source(&t(1, "eng", "", "subrip")), Ok(ManualSource::Embedded));
+        assert_eq!(manual_source(&t(2, "eng", "", "ass")), Ok(ManualSource::Embedded));
+        // A file of its own, our translation in its work folder among them.
+        let work = std::env::temp_dir().join("turkostream-subtitle-x").join("current.srt");
+        let mut translated = t(3, "tur", "", "subrip");
+        translated.external = true;
+        translated.external_filename = work.to_string_lossy().into_owned();
+        assert_eq!(manual_source(&translated), Ok(ManualSource::File(work)));
+        // Pictures have no lines to time; a track without a place in the file cannot be read.
+        assert!(manual_source(&t(4, "eng", "", "hdmv_pgs_subtitle")).is_err());
+        let mut lost = t(5, "eng", "", "subrip");
+        lost.ff_index = None;
+        assert!(manual_source(&lost).is_err());
+        translated.external_filename.clear();
+        assert!(manual_source(&translated).is_err());
+    }
+
+    #[test]
+    fn parts_of_a_track_never_become_a_copy() {
+        use sub_sync::SyncPlan;
+        let drift = SyncPlan::Affine { rate: 0.959, offset_s: 0.0, matched: 3, max_error_s: 0.1 };
+        assert_eq!(manual_action(&drift, true, true, 0.0, 0.0), ManualAction::Copy);
+        assert_eq!(manual_action(&drift, false, true, 0.0, 0.0), ManualAction::NoCopy);
+        let off = SyncPlan::Offset { offset_s: 1.5, matched: 3, max_error_s: 0.05 };
+        assert_eq!(manual_action(&off, false, true, 0.0, 0.0), ManualAction::Delay(1.5));
+    }
+
+    #[test]
+    fn sampled_timing_survives_as_a_document() {
+        let spans = [(1.25, 2.5), (3.0, 4.75), (3661.001, 3662.5)];
+        let doc = timing_doc(&spans).unwrap();
+        let back = sub_sync::dialogue_spans(&doc);
+        assert_eq!(back.len(), spans.len());
+        for (a, b) in back.iter().zip(&spans) {
+            assert!((a.0 - b.0).abs() < 0.002 && (a.1 - b.1).abs() < 0.002, "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn the_clicked_track_is_the_one_translated() {
+        let mut tracks = vec![t(1, "eng", "", "subrip"), t(2, "ger", "", "ass"), t(3, "tur", "", "subrip"),
+            t(4, "eng", "", "hdmv_pgs_subtitle"), t(5, "eng", "forced", "subrip")];
+        tracks[0].selected = true;
+        // English is selected and would be the best source: the click wins.
+        assert_eq!(pick_selected_or_translate_source(&tracks).map(|t| t.id), Some(1));
+        assert_eq!(translation_pin(&tracks, 2), Ok(2));
+        assert_eq!(translation_pin(&tracks, 1), Ok(1));
+        for refused in [3, 4, 5, 9] {
+            assert!(translation_pin(&tracks, refused).is_err(), "{refused}");
+        }
+        assert_eq!(translation_label(&tracks[0]), "İngilizce → Türkçe");
+        assert_eq!(translation_label(&tracks[1]), "Almanca → Türkçe");
+        assert_eq!(translation_label(&t(6, "", "", "subrip")), "Özgün dil → Türkçe");
+    }
+
+    #[test]
+    fn card_texts() {
+        assert_eq!(heard_text(89.9), "1:29");
+        assert_eq!(heard_text(0.0), "0:00");
+        assert_eq!(heard_text(3723.0), "1:02:03");
+        assert_eq!(heard_text(f64::NAN), "0:00");
+        assert_eq!(offset_text(0.12), "+0,1 sn");
+        assert_eq!(offset_text(-2.44), "-2,4 sn");
+        assert_eq!(offset_text(-0.04), "0,0 sn");
+        let counts = [("eng", 9), ("tur", 6), ("ger", 2), ("fre", 2)].map(|(l, n)| (l.to_owned(), n)).into();
+        assert_eq!(lang_counts_text(&counts), "Türkçe (6) · İngilizce (9) · Almanca (2) · Fransızca (2)");
+        assert_eq!(lang_counts_text(&std::collections::HashMap::new()), "");
     }
 
     #[test]

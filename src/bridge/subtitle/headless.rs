@@ -218,7 +218,7 @@ mod tests {
             let first = n.fetch_add(1, Ordering::SeqCst) == 0;
             Box::pin(async move { if first { Err("busy".into()) } else { Ok(v.iter().map(|l| l.replace("Line number", "Satır no")).collect()) } })
         }).await);
-        assert!(asked.load(Ordering::SeqCst) > 3, "sent in batches");
+        assert!(asked.load(Ordering::SeqCst) > 2, "sent in batches");
         assert!(tr.render().contains("Satır no 129") && !tr.render().contains("Line"), "{}", &tr.render()[..200]);
         assert_eq!(tr.cues[9].start_ms, own.cues[9].start_ms);
         // A service that never answers ends it, and the original stays out of the file.

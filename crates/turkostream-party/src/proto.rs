@@ -12,6 +12,13 @@ use crate::SharedPublicSource;
 pub(crate) const ALPN: &[u8] = b"turkostream/party/1";
 const VERSION: u8 = 1;
 pub(crate) const SCHEDULED: u32 = 1;
+pub(crate) const CAP_SUBTITLE_SYNC: u32 = 1 << 1;
+
+pub(crate) fn valid_subtitle(hint: &str, lang: &str, delay_ms: i32) -> bool {
+    hint.len() == 64 && hint.bytes().all(|b| b.is_ascii_hexdigit())
+        && (2..=3).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_lowercase())
+        && (-600_000..=600_000).contains(&delay_ms)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -202,6 +209,7 @@ pub(crate) enum Msg {
     },
     Chat { from: Option<PeerId>, text: String },
     // From the host.
+    SubtitleSync { media_gen: u64, source_hint: String, lang: String, translated: bool, delay_ms: i32 },
     Welcome { room_id: String, host: PeerId, members: Vec<Member>, state: SyncState, media: Option<LoadMedia>, now_ms: u64, #[serde(default)] capabilities: u32 },
     Refused { why: Refusal },
     Members { host: PeerId, members: Vec<Member> },
@@ -237,6 +245,13 @@ impl Msg {
                 state: state.clean(), by, media_gen,
                 actor: actor.filter(|_| !state.beat).map(|name| line(&name, MAX_NAME)).filter(|s| !s.is_empty()),
             },
+            Self::SubtitleSync { media_gen, source_hint, lang, translated, delay_ms } => {
+                // Reject the entire value rather than trimming a URL or token.
+                let valid = valid_subtitle(&source_hint, &lang, delay_ms);
+                Self::SubtitleSync { media_gen, translated, delay_ms,
+                    source_hint: if valid { source_hint } else { String::new() },
+                    lang: if valid { lang } else { String::new() } }
+            }
             Self::Here { place } => Self::Here { place: place.clean() },
             Self::TransferHost { peer_id, place } => Self::TransferHost { peer_id, place: place.clean() },
             Self::Denied { state } => Self::Denied { state: state.clean() },
@@ -289,6 +304,12 @@ pub(crate) fn encode(msg: Msg) -> std::io::Result<Vec<u8>> {
 }
 
 pub(crate) async fn write(to: &mut (impl AsyncWrite + Unpin), msg: Msg) -> std::io::Result<()> {
+    // Only our outgoing handshake advertises local features. Decoding an
+    // old Join never adds a capability on behalf of the remote peer.
+    let mut msg = msg;
+    if let Msg::Join { capabilities, .. } = &mut msg {
+        *capabilities |= CAP_SUBTITLE_SYNC;
+    }
     to.write_all(&encode(msg)?).await?;
     to.flush().await
 }

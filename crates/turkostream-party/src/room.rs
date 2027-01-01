@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::proto::{Msg, Place, Refusal, ReadyStatus, SCHEDULED};
+use crate::proto::{Msg, Place, Refusal, ReadyStatus, SCHEDULED, CAP_SUBTITLE_SYNC};
 use crate::{LoadMedia, Member, PeerId, SyncState};
 
 pub const MAX_MEMBERS: usize = 16;
@@ -47,6 +47,8 @@ pub struct Room {
     state: SyncState,
     gate: Option<Gate>,
     scheduled_peers: HashSet<PeerId>,
+    subtitle_peers: HashSet<PeerId>,
+    subtitle: Option<Msg>,
 }
 
 impl Room {
@@ -61,7 +63,7 @@ impl Room {
     pub(crate) fn adopt(id: String, members: Vec<Member>, host: PeerId, media: Option<LoadMedia>, state: SyncState) -> Self {
         let granted = members.iter().filter(|m| m.can_control).map(|m| m.id).collect();
         let members = members.into_iter().filter(|m| m.id == host).collect();
-        Self { id, host, members, granted, banned: HashSet::new(), places: HashMap::new(), chat: HashMap::new(), media, state, gate: None, scheduled_peers: HashSet::from([host]) }
+        Self { id, host, members, granted, banned: HashSet::new(), places: HashMap::new(), chat: HashMap::new(), media, state, gate: None, scheduled_peers: HashSet::from([host]), subtitle_peers: HashSet::new(), subtitle: None }
     }
 
     fn list(&self) -> Out {
@@ -69,7 +71,7 @@ impl Room {
     }
 
     pub(crate) fn welcome(&self, now: u64) -> Msg {
-        Msg::Welcome { capabilities: SCHEDULED, room_id: self.id.clone(), host: self.host, members: self.members.clone(), state: self.state, media: self.media.clone(), now_ms: now }
+        Msg::Welcome { capabilities: SCHEDULED | CAP_SUBTITLE_SYNC, room_id: self.id.clone(), host: self.host, members: self.members.clone(), state: self.state, media: self.media.clone(), now_ms: now }
     }
 
     fn may(&self, who: PeerId) -> bool {
@@ -90,6 +92,11 @@ impl Room {
         if self.members.len() >= MAX_MEMBERS || who == self.host {
             return Err(Refusal::Full);
         }
+        if capabilities & CAP_SUBTITLE_SYNC != 0 {
+            self.subtitle_peers.insert(who);
+        } else {
+            self.subtitle_peers.remove(&who);
+        }
         if capabilities & SCHEDULED != 0 {
             self.scheduled_peers.insert(who);
         } else {
@@ -108,6 +115,9 @@ impl Room {
             return Ok(out);
         }
         let mut out = vec![Out::To(who, self.welcome(now)), self.list()];
+        if self.subtitle_peers.contains(&who) {
+            if let Some(msg) = &self.subtitle { out.push(Out::To(who, msg.clone())); }
+        }
         if let (Some(g), Some(m)) = (&self.gate, &self.media) {
             out.push(Out::All(Msg::Waiting { media_gen: m.gen, left: g.waiting.len() }));
         }
@@ -122,6 +132,7 @@ impl Room {
         self.members.retain(|m| m.id != who);
         self.places.remove(&who);
         self.scheduled_peers.remove(&who);
+        self.subtitle_peers.remove(&who);
         self.chat.remove(&who);
         let mut out = vec![self.list()];
         out.extend(self.passed(who, now));
@@ -134,6 +145,13 @@ impl Room {
         }
         let hosting = from == self.host;
         match msg {
+            Msg::SubtitleSync { media_gen, source_hint, lang, translated, delay_ms }
+                if hosting && self.media.as_ref().is_some_and(|m| m.gen == media_gen)
+                    && crate::proto::valid_subtitle(&source_hint, &lang, delay_ms) => {
+                let msg = Msg::SubtitleSync { media_gen, source_hint, lang, translated, delay_ms };
+                self.subtitle = Some(msg.clone());
+                self.subtitle_peers.iter().map(|&peer| Out::To(peer, msg.clone())).collect()
+            }
             Msg::Here { place } if place.id == from => {
                 self.places.insert(from, place);
                 Vec::new()
@@ -195,6 +213,7 @@ impl Room {
     }
 
     fn load(&mut self, media: LoadMedia, now: u64) -> Vec<Out> {
+        self.subtitle = None;
         let gen = self.media.as_ref().map_or(0, |m| m.gen);
         if self.media.as_ref().is_some_and(|m| m.same(&media)) {
             // Another source of what everyone already has: for those to come.

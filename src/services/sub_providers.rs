@@ -1,6 +1,6 @@
-//! Optional subtitle sources next to OpenSubtitles v3: SubSource and SubDL.
-//! Both are free and need the user's own API key. Without one nothing here
-//! makes a request, waits or fails.
+//! Optional subtitle sources next to OpenSubtitles v3: SubSource, SubDL and
+//! Wyzie. All are free and need the user's own API key. Without one nothing
+//! here makes a request, waits or fails.
 //!
 //! The request formats follow the providers' public API and Bazarr's clients
 //! (no code taken). Results join the OpenSubtitles pool in
@@ -26,16 +26,18 @@ const REFUSED_PAUSE: Duration = Duration::from_mins(10);
 pub enum Provider {
     SubSource,
     SubDl,
+    Wyzie,
 }
 
 impl Provider {
-    pub const ALL: [Self; 2] = [Self::SubSource, Self::SubDl];
+    pub const ALL: [Self; 3] = [Self::SubSource, Self::SubDl, Self::Wyzie];
 
     /// The name in `SubResult::provider`.
     pub const fn name(self) -> &'static str {
         match self {
             Self::SubSource => "SubSource",
             Self::SubDl => "SubDL",
+            Self::Wyzie => "Wyzie",
         }
     }
 
@@ -43,6 +45,8 @@ impl Provider {
         match self {
             Self::SubSource => &["subsource.net"],
             Self::SubDl => &["subdl.com"],
+            // `.ru` is the former address. It only redirects to `.io`.
+            Self::Wyzie => &["sub.wyzie.io", "sub.wyzie.ru"],
         }
     }
 
@@ -65,9 +69,9 @@ impl Slot {
     }
 }
 
-static SLOTS: LazyLock<Mutex<[Slot; 2]>> = LazyLock::new(Mutex::default);
+static SLOTS: LazyLock<Mutex<[Slot; 3]>> = LazyLock::new(Mutex::default);
 
-fn slots() -> MutexGuard<'static, [Slot; 2]> {
+fn slots() -> MutexGuard<'static, [Slot; 3]> {
     SLOTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -89,13 +93,14 @@ pub(crate) fn hosts(provider: &str) -> Option<&'static [&'static str]> {
 }
 
 /// The key as a request header, only for an HTTPS address of its own provider.
+/// Wyzie has none: it takes the key in the search address, downloads need none.
 pub(crate) fn auth_header(provider: &str, url: &Url) -> Option<(HeaderName, HeaderValue)> {
     let p = Provider::of(provider)?;
     key_header(p, &slots()[p as usize].key, url)
 }
 
 fn key_header(p: Provider, key: &Secret, url: &Url) -> Option<(HeaderName, HeaderValue)> {
-    if key.is_empty() || !https_on(url, p.hosts()) {
+    if p == Provider::Wyzie || key.is_empty() || !https_on(url, p.hosts()) {
         return None;
     }
     let mut value = HeaderValue::from_str(key.expose()).ok()?;
@@ -140,15 +145,15 @@ fn languages(filter: &str) -> Vec<&'static (&'static str, &'static str, &'static
 /// answered. Done at once, without a request, when there is no key.
 pub(crate) async fn search(fit: &Fit, lang: &str) -> (Vec<SubResult>, bool) {
     let now = Instant::now();
-    let [source, dl] = Provider::ALL.map(|p| {
+    let [source, dl, wyzie_key] = Provider::ALL.map(|p| {
         let slot = &slots()[p as usize];
         slot.ready(now).then(|| slot.key.clone())
     });
     let langs = languages(lang);
-    let Some(imdb) = clean_imdb(&fit.imdb_id).filter(|_| !langs.is_empty() && (source.is_some() || dl.is_some())) else {
+    let Some(imdb) = clean_imdb(&fit.imdb_id).filter(|_| !langs.is_empty() && (source.is_some() || dl.is_some() || wyzie_key.is_some())) else {
         return (Vec::new(), true);
     };
-    let answers: [_; 2] = tokio::join!(
+    let answers: [_; 3] = tokio::join!(
         async {
             match &source {
                 Some(key) => subsource(key, &imdb, fit, &langs).await,
@@ -158,6 +163,12 @@ pub(crate) async fn search(fit: &Fit, lang: &str) -> (Vec<SubResult>, bool) {
         async {
             match &dl {
                 Some(key) => subdl(key, &imdb, fit, &langs).await,
+                None => Ok(Vec::new()),
+            }
+        },
+        async {
+            match &wyzie_key {
+                Some(key) => wyzie(key, &imdb, fit, &langs).await,
                 None => Ok(Vec::new()),
             }
         }
@@ -178,17 +189,26 @@ pub(crate) async fn search(fit: &Fit, lang: &str) -> (Vec<SubResult>, bool) {
 
 /// One JSON answer. No redirect is followed: the key must not travel on.
 async fn get(p: Provider, url: Url, key: &Secret) -> Result<Value, String> {
-    let (name, value) = key_header(p, key, &url).ok_or("anahtar kullanılamıyor")?;
-    let mut r = crate::util::http::no_redirect()
+    if key.is_empty() || !https_on(&url, p.hosts()) {
+        return Err("anahtar kullanılamıyor".into());
+    }
+    let header = key_header(p, key, &url);
+    if header.is_none() && p != Provider::Wyzie {
+        return Err("anahtar kullanılamıyor".into());
+    }
+    let mut request = crate::util::http::no_redirect()
         .get(url)
         .timeout(TIMEOUT)
-        .header(reqwest::header::USER_AGENT, "TurkoStream/1.0")
-        .header(name, value)
+        .header(reqwest::header::USER_AGENT, "TurkoStream/1.0");
+    if let Some((name, value)) = header {
+        request = request.header(name, value);
+    }
+    let mut r = request
         .send()
         .await
         .map_err(|e| e.without_url().to_string())?;
     note_status(p.name(), r.status());
-    // SubDL reports an unknown title as an error status of its own.
+    // SubDL and Wyzie report an unknown title as an error status of their own.
     if !r.status().is_success() && r.status() != StatusCode::NOT_FOUND {
         return Err(format!("HTTP {}", r.status().as_u16()));
     }
@@ -383,6 +403,67 @@ fn subdl_link(url: &str) -> Option<String> {
     https_on(&u, Provider::SubDl.hosts()).then(|| u.into())
 }
 
+// --- Wyzie -------------------------------------------------------------------
+
+async fn wyzie(key: &Secret, imdb: &str, fit: &Fit, langs: &[&Lang]) -> Result<Vec<SubResult>, String> {
+    parse_wyzie(&get(Provider::Wyzie, wyzie_url(key, imdb, fit, langs)?, key).await?, langs)
+}
+
+/// The key has to be in the address. It is never logged: errors lose their
+/// address in `get`.
+fn wyzie_url(key: &Secret, imdb: &str, fit: &Fit, langs: &[&Lang]) -> Result<Url, String> {
+    let (season, episode) = (fit.season.to_string(), fit.episode.to_string());
+    let wanted = langs.iter().map(|l| l.0).collect::<Vec<_>>().join(",");
+    let mut query = vec![("id", imdb), ("language", wanted.as_str()), ("machine", "exclude")];
+    if fit.episode > 0 {
+        query.extend([("season", season.as_str()), ("episode", episode.as_str())]);
+    }
+    query.push(("key", key.expose()));
+    Url::parse_with_params("https://sub.wyzie.io/search", &query).map_err(|e| e.to_string())
+}
+
+/// A list of files. An unknown title is an object that says so; any other
+/// object is a refusal, and its text is not passed on.
+fn parse_wyzie(body: &Value, langs: &[&Lang]) -> Result<Vec<SubResult>, String> {
+    let Some(items) = body.as_array() else {
+        let said = text(body, "message").to_lowercase();
+        return if said.contains("no subtitles") { Ok(Vec::new()) } else { Err("sağlayıcı isteği kabul etmedi".into()) };
+    };
+    Ok(items.iter().filter_map(|i| wyzie_item(i, langs)).collect())
+}
+
+fn wyzie_item(i: &Value, langs: &[&Lang]) -> Option<SubResult> {
+    // As with SubDL, no machine translation. Image formats hold no text.
+    if flag(i, "ai") || flag(i, "machine") || !matches!(text(i, "format").to_lowercase().as_str(), "" | "srt" | "ass" | "ssa" | "vtt") {
+        return None;
+    }
+    // BCP 47: `pt-BR` is Portuguese.
+    let lang = text(i, "language").split(['-', '_']).next().unwrap_or_default().to_lowercase();
+    let (code, ..) = langs.iter().find(|l| l.0 == lang)?;
+    let releases = ["release", "releases", "matchedRelease", "fileName"].iter().flat_map(|k| names(i, k)).collect();
+    let mut r = result(Provider::Wyzie, code, wyzie_link(text(i, "url"))?, releases);
+    r.hearing_impaired = flag(i, "isHearingImpaired");
+    let downloads = number(i, "downloadCount");
+    if downloads > 0 {
+        r.downloads = downloads.to_string();
+    }
+    Some(r)
+}
+
+/// The download address, never with the key: it is kept with the result.
+fn wyzie_link(url: &str) -> Option<String> {
+    let mut u = Url::parse(url).ok()?;
+    if u.query_pairs().any(|(k, _)| k.eq_ignore_ascii_case("key")) {
+        let rest: Vec<(String, String)> = u.query_pairs().filter(|(k, _)| !k.eq_ignore_ascii_case("key")).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        u.set_query(None);
+        if !rest.is_empty() {
+            u.query_pairs_mut().extend_pairs(rest);
+        }
+    }
+    u.set_fragment(None);
+    https_on(&u, Provider::Wyzie.hosts()).then(|| u.into())
+}
+
 #[cfg(test)]
 mod tests {
     use std::future::Future;
@@ -414,7 +495,7 @@ mod tests {
         }
         let url = Url::parse("https://api.subsource.net/api/v1/subtitles/1/download").unwrap();
         assert!(auth_header("SubSource", &url).is_none());
-        assert_eq!(state_tag(), "-,-,");
+        assert_eq!(state_tag(), "-,-,-,");
     }
 
     #[test]
@@ -432,6 +513,9 @@ mod tests {
             (Provider::SubSource, "https://evilsubsource.net/x"),
             (Provider::SubDl, "https://api.subsource.net/x"),
             (Provider::SubDl, "https://127.0.0.1/x"),
+            // Its key belongs in the search address, and only there.
+            (Provider::Wyzie, "https://sub.wyzie.io/c/1/id/2"),
+            (Provider::Wyzie, "https://api.subsource.net/x"),
         ] {
             assert!(sent(p, u).is_none(), "{u}");
         }
@@ -500,6 +584,57 @@ mod tests {
         assert_eq!(subdl_link("/subtitle/a b.zip").as_deref(), Some("https://dl.subdl.com/subtitle/a%20b.zip"));
         for bad in ["", "//evil.example/x.zip", "http://dl.subdl.com/x.zip", "https://subdl.com.evil.example/x.zip", "file:///c:/x"] {
             assert!(subdl_link(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn wyzie_answer_becomes_candidates_without_the_key() {
+        let link = |id: u32| format!("https://sub.wyzie.io/c/a1/id/{id}?format=srt&encoding=UTF-8&tok=t{id}&lang=tr");
+        let body = json!([
+            { "id": "1", "url": format!("{}&key={KEY}", link(1)), "format": "srt", "encoding": "CP1254", "language": "tr", "isHearingImpaired": true, "source": "opensubtitles",
+              "release": "Show.S01E05.1080p.WEB-DL-GRP", "releases": ["Show.S01E05.1080p.WEB-DL-GRP", "Show.S01E05.720p.WEB-ABC"], "fileName": null, "downloadCount": 1200, "ai": false, "machine": false },
+            { "id": "2", "url": link(2), "format": "ass", "language": "en-US", "release": null, "releases": [] },
+            { "id": "3", "url": link(3), "format": "srt", "language": "tr", "ai": true },
+            { "id": "4", "url": link(4), "format": "srt", "language": "tr", "machine": true },
+            { "id": "5", "url": link(5), "format": "sub", "language": "tr" },
+            { "id": "6", "url": link(6), "format": "srt", "language": "fr" },
+            { "id": "7", "url": "https://evil.example/7.srt", "format": "srt", "language": "tr" },
+            { "id": "8", "format": "srt", "language": "tr" }
+        ]);
+        let v = parse_wyzie(&body, &languages("")).unwrap();
+        assert_eq!(v.iter().map(|r| r.download_link.clone()).collect::<Vec<_>>(), [link(1), link(2)]);
+        assert_eq!((v[0].lang.as_str(), v[0].provider.as_str(), v[0].hearing_impaired, v[0].downloads.as_str()), ("tur", "Wyzie", true, "1200"));
+        assert_eq!((v[0].releases.len(), v[0].encoding.as_str()), (2, ""));
+        assert_eq!((v[1].lang.as_str(), v[1].releases.len(), v[1].downloads.as_str()), ("eng", 1, ""));
+        assert!(!format!("{v:?}").contains(KEY));
+        // An unknown title is no failure; a refused key is one.
+        assert!(parse_wyzie(&json!({ "code": 404, "message": "No subtitles found" }), &languages("tur")).unwrap().is_empty());
+        assert!(parse_wyzie(&json!({ "code": 403, "message": "Invalid API key" }), &languages("tur")).is_err());
+        assert!(parse_wyzie(&json!(null), &languages("tur")).is_err());
+    }
+
+    #[test]
+    fn wyzie_is_asked_for_one_episode_at_its_own_host() {
+        let key = Secret::new(KEY);
+        let asked = |fit: &Fit, lang: &str| {
+            let u = wyzie_url(&key, &fit.imdb_id, fit, &languages(lang)).unwrap();
+            assert!(https_on(&u, Provider::Wyzie.hosts()));
+            let query = u.query_pairs().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+            (u.host_str().unwrap_or_default().to_owned(), query)
+        };
+        assert_eq!(asked(&episode(), "tur"), ("sub.wyzie.io".into(), format!("id=tt0944947&language=tr&machine=exclude&season=1&episode=5&key={KEY}")));
+        assert_eq!(asked(&movie(), "").1, format!("id=tt1375666&language=tr,en&machine=exclude&key={KEY}"));
+    }
+
+    #[test]
+    fn wyzie_links_stay_on_wyzie() {
+        assert_eq!(hosts("Wyzie"), Some(["sub.wyzie.io", "sub.wyzie.ru"].as_slice()));
+        assert_eq!(wyzie_link("https://sub.wyzie.ru/c/1/id/2#x").as_deref(), Some("https://sub.wyzie.ru/c/1/id/2"));
+        for bad in [
+            "", "/c/1/id/2", "http://sub.wyzie.io/c/1", "https://sub.wyzie.io.evil.example/c/1", "https://evilsub.wyzie.io/c/1", "https://wyzie.io/c/1",
+            "https://user:pw@sub.wyzie.io/c/1", "https://sub.wyzie.io:8443/c/1", "https://dl.subdl.com/1.zip", "https://127.0.0.1/c/1", "file:///c:/x",
+        ] {
+            assert!(wyzie_link(bad).is_none(), "{bad}");
         }
     }
 }

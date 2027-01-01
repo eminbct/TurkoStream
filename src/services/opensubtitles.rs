@@ -4,6 +4,7 @@
 //! OpenSubtitles v3 and season-pack ZIP selection logic are adapted from
 //! `references/skystream` (GPL-3.0; see `THIRD_PARTY.md`).
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -42,7 +43,7 @@ pub struct SubResult {
     pub matched_by: String,
     #[serde(default, alias = "MovieReleaseName")]
     pub release: String,
-    /// Every release the uploader says this file fits (SubSource, SubDL);
+    /// Every release the uploader says this file fits (SubSource, SubDL, Wyzie);
     /// `rank` keeps the best fitting one in `release`.
     #[serde(default)]
     pub releases: Vec<String>,
@@ -54,8 +55,8 @@ pub struct SubResult {
     pub episode: String,
     #[serde(default, alias = "SubLastTS")]
     pub last_ts: String,
-    /// Provider display tag (`OpenSubtitles`, `SubSource`, `SubDL`). It also
-    /// picks the hosts a download may come from.
+    /// Provider display tag (`OpenSubtitles`, `SubSource`, `SubDL`, `Wyzie`).
+    /// It also picks the hosts a download may come from.
     #[serde(default)]
     pub provider: String,
     #[serde(default)]
@@ -242,7 +243,7 @@ fn request_id(fit: &Fit) -> Result<(&'static str, String), String> {
     }
 }
 
-async fn search_opensubtitles_v3(fit: &Fit, lang_filter: &str, hash: Option<&(String, u64)>) -> Result<Vec<SubResult>, String> {
+async fn search_opensubtitles_v3(fit: &Fit, lang_filter: &str, hash: Option<&(String, u64)>) -> Result<SearchBundle, String> {
     let (kind, id) = request_id(fit)?;
     let url = v3_url(kind, &id, hash, if fit.share_filename { &fit.release } else { "" })?;
     let resp = http()
@@ -256,13 +257,23 @@ async fn search_opensubtitles_v3(fit: &Fit, lang_filter: &str, hash: Option<&(St
         return Err(format!("OpenSubtitles v3: HTTP {}", resp.status()));
     }
     let body: Value = resp.json().await.map_err(|e| format!("OpenSubtitles v3 parse: {}", e.without_url()))?;
-    let mut out = Vec::new();
-    for item in body.get("subtitles").and_then(Value::as_array).ok_or("OpenSubtitles yanıtı geçersiz.")? {
-        if let Some(r) = parse_v3_item(item, lang_filter) {
-            out.push(r);
-        }
+    parse_v3(&body, lang_filter)
+}
+
+/// The answer holds every language: it is counted whole, then filtered.
+fn parse_v3(body: &Value, lang_filter: &str) -> Result<SearchBundle, String> {
+    let items = body.get("subtitles").and_then(Value::as_array).ok_or("OpenSubtitles yanıtı geçersiz.")?;
+    let mut results = merge(items.iter().filter_map(|i| parse_v3_item(i, "")));
+    let mut lang_counts = HashMap::new();
+    count_languages(&mut lang_counts, results.iter());
+    results.retain(|r| lang_matches_filter(&r.lang, lang_filter));
+    Ok(SearchBundle { results, lang_counts })
+}
+
+fn count_languages<'a>(counts: &mut HashMap<String, usize>, items: impl Iterator<Item = &'a SubResult>) {
+    for r in items.filter(|r| !r.lang.is_empty()) {
+        *counts.entry(r.lang.clone()).or_default() += 1;
     }
-    Ok(out)
 }
 
 fn parse_v3_item(item: &Value, lang_filter: &str) -> Option<SubResult> {
@@ -321,17 +332,17 @@ const EXTRA_GRACE: Duration = Duration::from_millis(1500);
 
 /// Complete answers of recent searches, in memory only. Unranked: the same
 /// answer is ranked again for the release that plays.
-struct SearchCache(Vec<(String, Instant, Vec<SubResult>)>);
+struct SearchCache(Vec<(String, Instant, SearchBundle)>);
 
 static SEARCHES: Mutex<SearchCache> = Mutex::new(SearchCache(Vec::new()));
 
 impl SearchCache {
-    fn get(&mut self, key: &str, now: Instant) -> Option<Vec<SubResult>> {
+    fn get(&mut self, key: &str, now: Instant) -> Option<SearchBundle> {
         self.0.retain(|(_, at, _)| now.saturating_duration_since(*at) < SEARCH_TTL);
         self.0.iter().find(|(k, ..)| k == key).map(|(.., v)| v.clone())
     }
 
-    fn put(&mut self, key: String, now: Instant, v: Vec<SubResult>) {
+    fn put(&mut self, key: String, now: Instant, v: SearchBundle) {
         self.0.retain(|(k, ..)| *k != key);
         // Oldest first.
         if self.0.len() >= SEARCH_CACHE_MAX {
@@ -352,22 +363,42 @@ fn search_key(hash: Option<&(String, u64)>, query: &str, lang: &str, fit: &Fit, 
     format!("{title}|{}|{}|{}|{}|{hash}|{providers}", fit.series, fit.season, fit.episode, lang.trim().to_lowercase())
 }
 
-/// Search OpenSubtitles v3 and, with the user's own keys, SubSource and SubDL
-/// (`sub_providers`): one pool, ranked together. Resolves missing IMDb ID
-/// automatically via `smartskip::online::resolve_title` when `fit.imdb_id` is
-/// empty. The same search within ten minutes makes no request.
+/// What a search found.
+#[derive(Clone, Debug, Default)]
+pub struct SearchBundle {
+    pub results: Vec<SubResult>,
+    /// Files per language (`tur`, `eng`...), before the `MAX_RESULTS` limit.
+    /// From OpenSubtitles every language, whatever was searched for; from the
+    /// optional providers only the languages they were asked for.
+    pub lang_counts: HashMap<String, usize>,
+}
+
+/// `search_with_counts` without the counts.
 pub async fn search(
     file_hash: Option<(String, u64)>,
     query: &str,
     lang: &str,
     fit: &Fit,
 ) -> Result<Vec<SubResult>, String> {
+    Ok(search_with_counts(file_hash, query, lang, fit).await?.results)
+}
+
+/// Search OpenSubtitles v3 and, with the user's own keys, SubSource, SubDL and
+/// Wyzie (`sub_providers`): one pool, ranked together. Resolves missing IMDb ID
+/// automatically via `smartskip::online::resolve_title` when `fit.imdb_id` is
+/// empty. The same search within ten minutes makes no request.
+pub async fn search_with_counts(
+    file_hash: Option<(String, u64)>,
+    query: &str,
+    lang: &str,
+    fit: &Fit,
+) -> Result<SearchBundle, String> {
     if (fit.series || fit.season != 0 || fit.episode != 0) && (fit.season == 0 || fit.episode == 0) {
         return Err(MISSING_EP.into());
     }
     let key = search_key(file_hash.as_ref(), query, lang, fit, &sub_providers::state_tag());
     let held = SEARCHES.lock().ok().and_then(|mut c| c.get(&key, Instant::now()));
-    let mut merged = if let Some(v) = held {
+    let mut found = if let Some(v) = held {
         v
     } else {
         let (v, complete) = Box::pin(search_all(file_hash.as_ref(), query, lang, fit)).await?;
@@ -379,13 +410,13 @@ pub async fn search(
         }
         v
     };
-    rank(&mut merged, fit);
-    merged.truncate(MAX_RESULTS);
-    Ok(merged)
+    rank(&mut found.results, fit);
+    found.results.truncate(MAX_RESULTS);
+    Ok(found)
 }
 
 /// The merged answers, and whether every provider in use gave one.
-async fn search_all(hash: Option<&(String, u64)>, query: &str, lang: &str, fit: &Fit) -> Result<(Vec<SubResult>, bool), String> {
+async fn search_all(hash: Option<&(String, u64)>, query: &str, lang: &str, fit: &Fit) -> Result<(SearchBundle, bool), String> {
     let mut eff_fit = fit.clone();
     if clean_imdb(&eff_fit.imdb_id).is_none() && !query.trim().is_empty() {
         let title = clean_title_query(query);
@@ -413,20 +444,22 @@ async fn search_all(hash: Option<&(String, u64)>, query: &str, lang: &str, fit: 
     let (extra, extra_complete) = if let Some(e) = extra {
         e
     } else {
-        let usable = main.as_ref().is_ok_and(|v| v.iter().any(|r| base_eligible(r, &eff_fit) && !unfit_copy(r, &eff_fit)));
+        let usable = main.as_ref().is_ok_and(|v| v.results.iter().any(|r| base_eligible(r, &eff_fit) && !unfit_copy(r, &eff_fit)));
         tokio::time::timeout(if usable { EXTRA_GRACE } else { EXTRA_WAIT }, extras).await.unwrap_or_default()
     };
     let complete = main.is_ok() && extra_complete;
-    let items = match main {
+    let SearchBundle { results, mut lang_counts } = match main {
         Ok(v) => v,
         // Another provider answered: its files are better than an error.
         Err(e) if extra.is_empty() => return Err(e),
         Err(e) => {
             tracing::info!("subtitle search: {e}");
-            Vec::new()
+            SearchBundle::default()
         }
     };
-    Ok((merge(items.into_iter().chain(extra)), complete))
+    let results = merge(results.into_iter().chain(extra));
+    count_languages(&mut lang_counts, results.iter().filter(|r| r.provider != "OpenSubtitles"));
+    Ok((SearchBundle { results, lang_counts }, complete))
 }
 
 fn merge(items: impl Iterator<Item = SubResult>) -> Vec<SubResult> {
@@ -1603,6 +1636,10 @@ mod tests {
         assert!(super::allowed_download("SubDL", "https://dl.subdl.com/subtitle/1.zip"));
         assert!(!super::allowed_download("SubDL", "https://api.subsource.net/api/v1/subtitles/1/download"));
         assert!(!super::allowed_download("SubSource", "https://dl.opensubtitles.org/x.zip"));
+        assert!(super::allowed_download("Wyzie", "https://sub.wyzie.io/c/1/id/2?format=srt"));
+        assert!(!super::allowed_download("Wyzie", "https://dl.opensubtitles.org/x.zip"));
+        assert!(!super::allowed_download("Wyzie", "http://sub.wyzie.io/c/1/id/2"));
+        assert!(!super::allowed_download("SubDL", "https://sub.wyzie.io/c/1/id/2"));
     }
 
     #[test]
@@ -1687,16 +1724,43 @@ mod tests {
     }
 
     #[test]
+    fn languages_are_counted_before_the_result_limit() {
+        let item = |lang: &str, n: usize| serde_json::json!({
+            "id": n.to_string(), "url": format!("https://subs5.strem.io/{lang}/{n}"), "lang": lang, "subtitleFileName": format!("{lang}.{n}.srt")
+        });
+        let mut items: Vec<Value> = (0..MAX_RESULTS + 15).map(|n| item("eng", n)).collect();
+        items.extend((0..6).map(|n| item("tur", n)));
+        items.push(item("pob", 0));
+        // The same upload again, under the same and under another address.
+        items.push(item("tur", 0));
+        items.push(serde_json::json!({ "id": "9", "url": "https://subs5.strem.io/mirror", "lang": "tur", "subtitleFileName": "tur.1.srt" }));
+        // No address: no file.
+        items.push(serde_json::json!({ "id": "10", "lang": "tur" }));
+        let body = serde_json::json!({ "subtitles": items });
+
+        let all = parse_v3(&body, "").unwrap();
+        assert!(all.results.len() > MAX_RESULTS);
+        assert_eq!((all.lang_counts["eng"], all.lang_counts["tur"]), (MAX_RESULTS + 15, 6));
+        assert_eq!(all.lang_counts.values().sum::<usize>(), all.results.len());
+        // The filter narrows the list, not the counts.
+        let tr = parse_v3(&body, "tur").unwrap();
+        assert!(tr.results.len() == 6 && tr.results.iter().all(|r| r.lang == "tur"));
+        assert_eq!(tr.lang_counts, all.lang_counts);
+        assert!(parse_v3(&serde_json::json!({}), "").is_err());
+    }
+
+    #[test]
     fn repeated_search_is_answered_from_memory_for_ten_minutes() {
         let mut c = SearchCache(Vec::new());
         let t = Instant::now();
-        c.put("a".into(), t, vec![cand("x", "", "", "imdb", "")]);
-        c.put("none".into(), t, Vec::new());
-        assert_eq!(c.get("a", t + Duration::from_secs(599)).unwrap()[0].name, "x");
-        assert!(c.get("none", t).unwrap().is_empty() && c.get("b", t).is_none());
+        c.put("a".into(), t, SearchBundle { results: vec![cand("x", "", "", "imdb", "")], lang_counts: HashMap::from([("eng".into(), 4)]) });
+        c.put("none".into(), t, SearchBundle::default());
+        let held = c.get("a", t + Duration::from_secs(599)).unwrap();
+        assert_eq!((held.results[0].name.as_str(), held.lang_counts["eng"]), ("x", 4));
+        assert!(c.get("none", t).unwrap().results.is_empty() && c.get("b", t).is_none());
         assert!(c.get("a", t + SEARCH_TTL).is_none());
         for i in 0..=SEARCH_CACHE_MAX {
-            c.put(i.to_string(), t, Vec::new());
+            c.put(i.to_string(), t, SearchBundle::default());
         }
         assert_eq!(c.0.len(), SEARCH_CACHE_MAX);
         assert!(c.get("0", t).is_none() && c.get("64", t).is_some());

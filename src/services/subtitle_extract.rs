@@ -1708,6 +1708,87 @@ fn normalize_dump_doc_with_start(
     }
 }
 
+pub(crate) fn local_dump_path(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        path.is_absolute() && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+    }
+    #[cfg(not(windows))]
+    {
+        path.is_absolute() && !path.as_os_str().to_string_lossy().starts_with("//")
+    }
+}
+
+/// Accept only smartskip::stream::dump_window output. In particular, a
+/// "file" protocol allowlist alone would still admit Windows network paths.
+fn local_cache_list(list: &str, contents: &str) -> bool {
+    use std::path::Path;
+    let path = Path::new(list);
+    let Some(dir) = path.parent() else { return false };
+    if !local_dump_path(path) || !path.ends_with("list.ffconcat") {
+        return false;
+    }
+    let mut lines = contents.lines();
+    if lines.next() != Some("ffconcat version 1.0") { return false; }
+    let mut n = 0;
+    while let Some(line) = lines.next() {
+        let Some(file) = line.strip_prefix("file '").and_then(|s| s.strip_suffix('\'')) else { return false };
+        if Path::new(file) != dir.join(format!("p{n:03}.mkv")) { return false; }
+        for name in ["inpoint ", "outpoint "] {
+            if !lines.next().and_then(|s| s.strip_prefix(name)).and_then(|s| s.parse::<f64>().ok())
+                .is_some_and(|x| x.is_finite() && x >= 0.) { return false; }
+        }
+        n += 1;
+    }
+    n > 0
+}
+
+const CACHE_PROTOCOLS: &[&str] = &["-protocol_whitelist", "file"];
+
+/// Decode a local mpv dump only. Keep the packet clock across keyframe
+/// preroll and pieces. No HTTP context, manifest input or URL fallback.
+pub(crate) async fn cache_pcm_16k(list: &str, audio: usize, len: f64, center: bool, highpass: bool) -> Option<Vec<f32>> {
+    if !(0.0..=30.0).contains(&len) || !local_dump_path(std::path::Path::new(list)) { return None; }
+    let contents = tokio::fs::read_to_string(list).await.ok()?;
+    if !local_cache_list(list, &contents) { return None; }
+    let ffmpeg = tokio::task::spawn_blocking(find_ffmpeg_cached).await.ok()??;
+    let mut filter = crate::services::smartskip::fingerprint::TIMELINE.to_owned();
+    if center { filter.push_str(",pan=mono|c0=FC"); }
+    if highpass { filter.push_str(",highpass=f=200:p=1"); }
+    let mut c = cmd(&ffmpeg);
+    c.kill_on_drop(true)
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-copyts"])
+        .args(CACHE_PROTOCOLS)
+        .args(["-f", "concat", "-safe", "0", "-i", list, "-map", &format!("0:a:{audio}")])
+        .args(["-af", &filter, "-ac", "1", "-ar", "16000", "-t", &format!("{len:.3}"),
+            "-threads", "1", "-f", "f32le", "pipe:1"])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let out = tokio::time::timeout(Duration::from_secs(12), c.output()).await.ok()?.ok()?;
+    let count = (len * 16_000.).round() as usize;
+    if !out.status.success() || out.stdout.len() / 4 + 800 < count { return None; }
+    let mut pcm: Vec<_> = out.stdout.as_chunks::<4>().0.iter().take(count)
+        .map(|b| f32::from_le_bytes(*b)).collect();
+    if pcm.is_empty() || !pcm.iter().all(|v| v.is_finite()) { return None; }
+    pcm.resize(count, 0.0);
+    Some(pcm)
+}
+
+#[test]
+fn cache_pcm_rejects_remote_and_non_dump_inputs() {
+    let dir = if cfg!(windows) { "C:/cache" } else { "/cache" };
+    let list = format!("{dir}/list.ffconcat");
+    let body = |file: &str| format!("ffconcat version 1.0\nfile '{file}'\ninpoint 0\noutpoint 24\n");
+    let good = body(&format!("{dir}/p000.mkv"));
+    assert!(local_cache_list(&list, &good));
+    assert_eq!(CACHE_PROTOCOLS, &["-protocol_whitelist", "file"]);
+    for remote in ["https://invalid.example/a.m3u8", "//host/share/p000.mkv", r"\\host\share\p000.mkv", "file:other.mkv"] {
+        assert!(!local_cache_list(remote, &good));
+        assert!(!local_cache_list(&list, &body(remote)));
+    }
+    assert!(!local_cache_list(&list, &(good + "option protocol_whitelist http\n")));
+}
+
 fn dump_text_args(path: &str, fmt: &str, sub_ordinal: usize) -> Vec<String> {
     vec![
         "-copyts".into(),

@@ -60,6 +60,7 @@ pub enum Command {
     BeatAt { gen: u64, playing: bool, pos_s: f64, rate: f64, sampled: Instant },
     SetControl(PeerId, bool),
     Kick(PeerId),
+    SubtitleSync { media_gen: u64, source_hint: String, lang: String, translated: bool, delay_ms: i32 },
     Chat(String),
     Leave,
 }
@@ -90,6 +91,7 @@ pub enum Event {
     Waiting(usize),
     /// The line to the host broke (`false`) or is back.
     Online(bool),
+    SubtitleSync { media_gen: u64, source_hint: String, lang: String, translated: bool, delay_ms: i32 },
     Chat { from: String, mine: bool, text: String },
     Closed(Why),
 }
@@ -261,6 +263,8 @@ impl Seat {
             }
             Command::SetControl(peer_id, can_control) => Msg::SetControl { peer_id, can_control },
             Command::Kick(peer_id) => Msg::Kick { peer_id },
+            Command::SubtitleSync { media_gen, source_hint, lang, translated, delay_ms } =>
+                Msg::SubtitleSync { media_gen, source_hint, lang, translated, delay_ms },
             Command::Chat(text) => Msg::Chat { from: None, text },
             Command::Leave => Msg::Leave,
         }
@@ -355,6 +359,11 @@ impl Seat {
                 (self.state, self.pending) = (state, 0);
                 vec![Event::Denied(self.reference())]
             }
+            Msg::SubtitleSync { media_gen, source_hint, lang, translated, delay_ms }
+                if !self.view.hosting() && self.host_capabilities & crate::proto::CAP_SUBTITLE_SYNC != 0
+                    && self.media.as_ref().is_some_and(|m| m.gen == media_gen)
+                    && crate::proto::valid_subtitle(&source_hint, &lang, delay_ms) =>
+                vec![Event::SubtitleSync { media_gen, source_hint, lang, translated, delay_ms }],
             Msg::Waiting { media_gen, left } if self.media.as_ref().is_some_and(|m| m.gen == media_gen) => vec![Event::Waiting(left)],
             Msg::Pong { t0_ms, server_ms, sent_ms } => {
                 let first = self.clock.pong(t0_ms,server_ms,sent_ms.unwrap_or(server_ms),received_ms);

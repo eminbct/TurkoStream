@@ -107,13 +107,15 @@ pub(crate) fn push_settings(ui: &MainWindow, app_state: &Arc<AppState>) {
 /// The optional subtitle sources: their keys go to `sub_providers`, the page
 /// only learns whether there is one.
 fn load_sub_keys(ui: &MainWindow, app: &AppState) {
-    let Ok((source, dl)) = app.with(|s, _| (s.subsource_sealed.clone(), s.subdl_sealed.clone())) else { return };
-    let (source, dl) = (secret_store::open_key(&source), secret_store::open_key(&dl));
+    let Ok(sealed) = app.with(|s, _| [s.subsource_sealed.clone(), s.subdl_sealed.clone(), s.wyzie_sealed.clone()]) else { return };
+    let [source, dl, wyzie] = sealed.map(|k| secret_store::open_key(&k));
     sub_providers::set_key(Provider::SubSource, &source);
     sub_providers::set_key(Provider::SubDl, &dl);
+    sub_providers::set_key(Provider::Wyzie, &wyzie);
     let sh = ui.global::<Shell>();
     sh.set_sub_source_key(!source.is_empty());
     sh.set_sub_dl_key(!dl.is_empty());
+    sh.set_sub_wyzie_key(!wyzie.is_empty());
 }
 
 /// An empty `key` removes the saved one.
@@ -128,6 +130,7 @@ fn save_sub_key(ui: &MainWindow, app: &Arc<AppState>, provider: &str, key: &str)
     let stored = app.with(|s, _| match p {
         Provider::SubSource => s.subsource_sealed = sealed,
         Provider::SubDl => s.subdl_sealed = sealed,
+        Provider::Wyzie => s.wyzie_sealed = sealed,
     });
     if stored.is_err() { return; }
     persist::save_debounced(app);

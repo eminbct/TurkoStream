@@ -18,8 +18,28 @@ use crate::services::subtitle_extract::SubDoc;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MEM_CACHE_CAP: usize = 512;
-const BATCH_LINES: usize = 40;
-const BATCH_CHARS: usize = 3500;
+const BATCH_LINES: usize = 96;
+const PARALLEL: usize = 4;
+const HEDGE_AFTER: Duration = Duration::from_millis(2500);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TranslationProgress {
+    pub done: usize,
+    pub total: usize,
+}
+
+static PROGRESS: std::sync::LazyLock<watch::Sender<TranslationProgress>> =
+    std::sync::LazyLock::new(|| watch::channel(TranslationProgress::default()).0);
+
+pub(crate) fn subscribe_progress() -> watch::Receiver<TranslationProgress> {
+    PROGRESS.subscribe()
+}
+
+pub(crate) fn report_progress(done: usize, total: usize) {
+    PROGRESS.send_replace(TranslationProgress { done, total });
+}
+
+const BATCH_BYTES: usize = 3500;
 
 struct BoundedCache {
     map: HashMap<(String, String), String>,
@@ -224,7 +244,11 @@ async fn translate_batch_edge_once(
 async fn translate_batch_edge(lines: &[String], tl: &str, sl: &str) -> Result<Vec<String>, String> {
     // The auth endpoint is optional: it answered 404 on 2026-12-13 while
     // translatetext accepted unauthenticated requests. Bearer only when issued.
-    let token = fetch_edge_token(None).await.ok();
+    // Prefetch runs alongside extraction. Never queue the urgent request
+    // behind a slow optional auth endpoint. A 401 still refreshes below.
+    let token = edge_token_cache().lock().ok().and_then(|cached| {
+        cached.as_ref().filter(|t| t.expires_at > unix_now()).map(|t| t.token.clone())
+    });
     match translate_batch_edge_once(lines, tl, sl, token.as_deref()).await {
         Ok(v) => Ok(v),
         Err((401, e)) => {
@@ -337,6 +361,25 @@ async fn translate_batch_google(
     if lines.is_empty() {
         return Ok(Vec::new());
     }
+    // Preserve the small single-line rescue budget. A numbered batch must
+    // come back with every index exactly once before we can trust it.
+    if lines.len() > 1 && lines.iter().all(|s| parse_numbered_prefix(s).is_some()) {
+        static FALLBACK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let _permit = FALLBACK.acquire().await;
+        let text = lines.join("\n");
+        if google_request(client(), sl, tl, "gtx", &text).build()
+            .map_or(true, |r| r.url().as_str().len() > 7800) {
+            return Err("batch limit".into());
+        }
+        let out = google_one(&text, tl, sl).await?;
+        let result: Vec<_> = out.lines().map(str::to_owned).collect();
+        if result.len() != lines.len() || result.iter().any(|s| parse_numbered_prefix(s).is_none())
+            || resolve_translated_lines(&result, lines.len()).iter().any(Option::is_none)
+        {
+            return Err("batch limit".into());
+        }
+        return Ok(result);
+    }
     // One request per line keeps alignment exact; the budget counts requests.
     let n = lines.len() as u64;
     singles
@@ -410,6 +453,36 @@ where
     (google().await, tripped)
 }
 
+async fn hedged_edge(lines: &[String], tl: &str, sl: &str) -> Result<Vec<String>, String> {
+    let first = translate_batch_edge(lines, tl, sl);
+    tokio::pin!(first);
+    let result = tokio::select! {
+        r = &mut first => r,
+        () = tokio::time::sleep(HEDGE_AFTER), if !edge_open() => {
+            // A sibling may have received 429 while this timer was running.
+            if edge_open() { return first.await; }
+            let backup = translate_batch_edge(lines, tl, sl);
+            tokio::pin!(backup);
+            tokio::select! {
+                r = &mut first => match r {
+                    Err(ref e) if !over_limit(e) && !e.contains("HTTP 429") => backup.await,
+                    r => r,
+                },
+                r = &mut backup => match r {
+                    Err(ref e) if !over_limit(e) && !e.contains("HTTP 429") => first.await,
+                    r => r,
+                },
+            }
+        }
+    };
+    if let Err(e) = &result {
+        if e.contains("HTTP 429") {
+            EDGE_OFF_UNTIL.fetch_max(unix_now() + edge_trip_secs(e), Ordering::Relaxed);
+        }
+    }
+    result
+}
+
 /// Translates lines 1:1 (Edge first, Google when Edge fails or is cooling down).
 async fn translate_batch_free_mt(
     lines: &[String],
@@ -420,7 +493,7 @@ async fn translate_batch_free_mt(
     let (res, tripped) = translate_with_fallback(
         lines,
         edge_open(),
-        || translate_batch_edge(lines, tl, sl),
+        || hedged_edge(lines, tl, sl),
         || translate_batch_google(lines, tl, sl, singles),
     )
     .await;
@@ -436,16 +509,26 @@ async fn translate_batch_free_mt(
 
 // --- Document pipeline ------------------------------------------------------
 
-/// Index batches over the translatable cues (bounded by line count and chars).
+// One JSON string, including its quotes and one array separator.
+fn line_bytes(text: &str) -> usize {
+    text.bytes().fold(3, |n, b| n + match b {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+        0..=31 => 6,
+        _ => 1,
+    })
+}
+
+/// Index batches over the translatable cues (bounded by line count and UTF-8 bytes).
 pub(crate) fn plan_batches(texts: &[(usize, &str)]) -> Vec<Vec<usize>> {
-    let (mut out, mut cur, mut chars) = (Vec::new(), Vec::new(), 0usize);
+    let (mut out, mut cur, mut bytes) = (Vec::new(), Vec::new(), 1usize);
     for (n, (_, t)) in texts.iter().enumerate() {
-        if !cur.is_empty() && (cur.len() >= BATCH_LINES || chars + t.len() > BATCH_CHARS) {
+        let cost = line_bytes(t);
+        if !cur.is_empty() && (cur.len() >= BATCH_LINES || bytes + cost > BATCH_BYTES) {
             out.push(std::mem::take(&mut cur));
-            chars = 0;
+            bytes = 1;
         }
         cur.push(n);
-        chars += t.len();
+        bytes += cost;
     }
     if !cur.is_empty() {
         out.push(cur);
@@ -470,7 +553,7 @@ where
     tokio::select! {
         biased;
         _=cancel.changed()=>Err(String::new()),
-        r=translate_groups(doc,group,lang,send,group.len() > 6)=>r,
+        r=translate_groups(doc,group,lang,send,group.len() > 6, None)=>r,
     }
 }
 
@@ -560,7 +643,7 @@ where
     F: FnMut(Vec<String>) -> Fut,
     Fut: Future<Output = Result<Vec<String>, String>>,
 {
-    translate_groups(doc, ids, lang, send, false).await
+    translate_groups(doc, ids, lang, send, false, None).await
 }
 
 fn speaker(line: &str) -> bool {
@@ -590,9 +673,16 @@ fn join_cue(text: &str) -> String {
 // Split only at a word boundary. The original speaker and markup slots never
 // move between cues, even when the translator reorders the words.
 fn split_near(text: &str, ratio: f64) -> Option<(&str, &str)> {
+    split_reserving(text, ratio, 1)
+}
+
+fn split_reserving(text: &str, ratio: f64, following: usize) -> Option<(&str, &str)> {
+    // Reserve one word for each later cue when Turkish has enough words.
+    let boundaries = text.split_whitespace().count().saturating_sub(following).max(1);
     let target = (text.chars().count() as f64 * ratio).round() as usize;
     let (_, (i, _)) = text.char_indices().enumerate()
         .filter(|(_, (_, c))| *c == ' ')
+        .take(boundaries)
         .min_by_key(|(n, _)| n.abs_diff(target))?;
     Some((text[..i].trim_end(), text[i..].trim_start()))
 }
@@ -612,6 +702,7 @@ async fn translate_groups<F, Fut>(
     lang: &str,
     mut send: F,
     parallel: bool,
+    updates: Option<&tokio::sync::mpsc::Sender<SubDoc>>,
 ) -> Result<(), String>
 where
     F: FnMut(Vec<String>) -> Fut,
@@ -629,24 +720,26 @@ where
         let start = parts.len();
         let cue = &doc.cues[idx];
         let mut joined = join_cue(&cue.anchor.translatable);
-        let mut pair = None;
-        if let Some(&next) = remaining.peek().filter(|&&next| next == idx + 1) {
-            let other = &doc.cues[next];
-            let tail = join_cue(&other.anchor.translatable);
-            let plain = |s: &str| !s.is_empty() && !speaker(s) && !s.contains(['<', '\n', '\u{a0}'])
-                && s.chars().count() <= 48 && s.chars().any(char::is_alphabetic);
-            if plain(&joined) && plain(&tail) && unfinished(&joined)
-                && tail.starts_with(char::is_lowercase)
-                && (cue.end_ms..=cue.end_ms.saturating_add(750)).contains(&other.start_ms)
-            {
-                let ratio = joined.chars().count() as f64 / (joined.chars().count() + tail.chars().count()) as f64;
-                pair = Some((next, ratio));
+        let plain = |s: &str| !s.is_empty() && !speaker(s) && !s.contains(['<', '\n', '\u{a0}'])
+            && s.chars().count() <= 48 && s.chars().any(char::is_alphabetic);
+        let mut weights = vec![joined.chars().count()];
+        if plain(&joined) {
+            while weights.len() < 4 && unfinished(&joined) {
+                let Some(&next) = remaining.peek() else { break };
+                if next != idx + weights.len() { break; }
+                let end = doc.cues[next - 1].end_ms;
+                let other = &doc.cues[next];
+                let tail = join_cue(&other.anchor.translatable);
+                if !plain(&tail) || !(end..=end.saturating_add(750)).contains(&other.start_ms) {
+                    break;
+                }
                 remaining.next();
+                weights.push(tail.chars().count());
                 joined.push(' ');
                 joined.push_str(&tail);
             }
         }
-        groups.push((idx, pair));
+        groups.push((idx, weights));
         let mut rest = joined.as_str();
         while !rest.is_empty() {
             if rest.starts_with(['<', '\n', '\u{a0}']) {
@@ -691,75 +784,138 @@ where
     // The widest number a line can get counts with it.
     let prefix = format!("[{BATCH_LINES}] ");
     slots.retain(|(slot, key)| {
-        let fits = prefix.len() + key.0.len() <= BATCH_CHARS;
+        let fits = 1 + prefix.len() + line_bytes(&key.0) <= BATCH_BYTES;
         if !fits {
             parts[*slot].clone_from(&key.0);
         }
         fits
     });
+    let mut pending_slots = vec![false; parts.len()];
+    for &(slot, _) in &slots { pending_slots[slot] = true; }
+    let mut unique = HashMap::with_capacity(slots.len());
+    let mut copies = HashMap::<usize, Vec<usize>>::new();
+    slots.retain(|(slot, key)| {
+        let first = *unique.entry(key.0.clone()).or_insert(*slot);
+        copies.entry(first).or_default().push(*slot);
+        first == *slot
+    });
     let lines: Vec<String> = slots.iter().map(|(_, k)| format!("{prefix}{}", k.0)).collect();
     let view: Vec<_> = lines.iter().map(String::as_str).enumerate().collect();
-    let limit = if parallel { slots.len().div_ceil(3).clamp(6, BATCH_LINES) } else { BATCH_LINES };
-    let mut queue = VecDeque::new();
-    for batch in plan_batches(&view) {
-        for chunk in batch.chunks(limit) {
-            queue.push_back(chunk.iter().map(|&i| slots[i].clone()).collect::<Vec<_>>());
-        }
-    }
+    let mut queue: VecDeque<_> = plan_batches(&view).into_iter()
+        .map(|batch| batch.into_iter().map(|i| slots[i].clone()).collect::<Vec<_>>())
+        .collect();
     let mut any = queue.is_empty();
-    while !queue.is_empty() {
-        let count = queue.len().min(if parallel { 3 } else { 1 });
-        let requests = queue.drain(..count).map(|group| {
+    let mut requests = Vec::with_capacity(PARALLEL);
+    let mut last = tokio::time::Instant::now();
+    let mut dirty = false;
+    let mut ready = vec![true; doc.cues.len()];
+    let total = doc.cues.iter().filter(|c| c.anchor.should_translate).count();
+    while !queue.is_empty() || !requests.is_empty() {
+        let limit = if !parallel { 1 } else if updates.is_some() && edge_open() { 2 } else { PARALLEL };
+        while requests.len() < limit {
+            let Some(group) = queue.pop_front() else { break };
             let lines = group.iter().enumerate().map(|(i, (_, k))| format!("[{}] {}", i + 1, k.0)).collect();
-            let reply = send(lines);
-            async move { (group, reply.await) }
-        }).collect();
-        for (mut group, reply) in crate::services::smartskip::online::join_all(requests).await {
-            let result = match reply {
-                Ok(v) => v,
-                Err(e) if group.len() > 1 && over_limit(&e) => {
-                    let rest = group.split_off(group.len() / 2);
-                    queue.push_front(rest);
-                    queue.push_front(group);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let resolved = resolve_translated_lines(&result, group.len());
-            let good = resolved.iter().any(Option::is_some);
-            if !good && group.len() > 1 {
-                return Err("invalid translation".into());
-            }
-            any |= good;
-            for ((slot, key), maybe) in group.into_iter().zip(resolved) {
-                if let Some(text) = maybe {
-                    parts[slot].clone_from(&text);
-                    cache_put(key, text);
-                } else {
-                    parts[slot] = key.0;
-                }
-            }
+            requests.push((group, Box::pin(send(lines))));
         }
-    }
-    if !any {
-        return Err("invalid translation".into());
-    }
-    for ((idx, pair), r) in groups.into_iter().zip(ranges) {
-        let text = parts[r].concat();
-        if let Some((next, ratio)) = pair {
-            if let Some((left, right)) = split_near(&text, ratio) {
-                doc.cues[idx].text = balanced(left.to_owned());
-                doc.cues[next].text = balanced(right.to_owned());
+        // Refill the first free slot without waiting for the slowest request.
+        let next_reply = std::future::poll_fn(|cx| {
+            for (i, (_, request)) in requests.iter_mut().enumerate() {
+                if let std::task::Poll::Ready(result) = request.as_mut().poll(cx) {
+                    return std::task::Poll::Ready((i, result));
+                }
+            }
+            std::task::Poll::Pending
+        });
+        let (i, reply) = tokio::select! {
+            result = next_reply => result,
+            () = async { tokio::time::sleep_until(last + Duration::from_millis(500)).await }, if dirty => {
+                // Flush even when the last outstanding request is a straggler.
+                if let Some(tx) = updates {
+                    let mut flags = ready.iter().copied();
+                    let mut snapshot = doc.subset(|_| flags.next().unwrap_or(false));
+                    let mut removed = 0;
+                    for ((idx, weights), range) in groups.iter().zip(&ranges) {
+                        if ready[*idx] {
+                            distribute(&mut snapshot, *idx - removed, weights, &parts[range.clone()].concat());
+                        } else {
+                            removed += weights.len();
+                        }
+                    }
+                    let _ = tx.try_send(snapshot);
+                }
+                dirty = false;
+                last = tokio::time::Instant::now();
+                continue;
+            }
+        };
+        let (mut group, _) = requests.swap_remove(i);
+        let result = match reply {
+            Ok(v) => v,
+            Err(e) if group.len() > 1 && over_limit(&e) => {
+                let rest = group.split_off(group.len() / 2);
+                queue.push_front(rest);
+                queue.push_front(group);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let resolved = resolve_translated_lines(&result, group.len());
+        let good = resolved.iter().any(Option::is_some);
+        if !good && group.len() > 1 { return Err("invalid translation".into()); }
+        any |= good;
+        for ((slot, key), maybe) in group.into_iter().zip(resolved) {
+            let text = if let Some(text) = maybe {
+                cache_put(key, text.clone());
+                text
             } else {
-                // A single Turkish word can cover both fragments.
-                doc.cues[idx].text.clone_from(&text);
-                doc.cues[next].text = text;
-            }
-        } else {
-            doc.cues[idx].text = balanced(text);
+                key.0
+            };
+            for &at in &copies[&slot] { parts[at].clone_from(&text); }
         }
+        if updates.is_some() {
+            let pending = |r: &std::ops::Range<usize>| r.clone().any(|i| pending_slots[i] && parts[i].is_empty());
+            for ((idx, weights), range) in groups.iter().zip(&ranges) {
+                ready[*idx..*idx + weights.len()].fill(!pending(range));
+            }
+            let done = total - ready.iter().filter(|&&v| !v).count();
+            report_progress(done, total);
+            dirty = done < total;
+        }
+    }
+    if !any { return Err("invalid translation".into()); }
+    for ((idx, weights), r) in groups.into_iter().zip(ranges) {
+        distribute(doc, idx, &weights, &parts[r].concat());
     }
     Ok(())
+}
+
+fn distribute(doc: &mut SubDoc, idx: usize, weights: &[usize], mut text: &str) {
+    let mut total = weights.iter().sum::<usize>();
+    for (offset, &weight) in weights.iter().enumerate() {
+        let part = if offset + 1 == weights.len() {
+            text
+        } else if let Some((left, right)) = split_reserving(text, weight as f64 / total as f64, weights.len() - offset - 1) {
+            text = right;
+            left
+        } else {
+            // A single Turkish word can span multiple intervals.
+            text
+        };
+        doc.cues[idx + offset].text = balanced(part.to_owned());
+        total -= weight;
+    }
+}
+
+pub(crate) async fn translate_remaining(
+    doc: &mut SubDoc, ids: &[usize], lang: &str, mut cancel: watch::Receiver<bool>,
+    singles: &AtomicU64, updates: tokio::sync::mpsc::Sender<SubDoc>,
+) -> Result<(), String> {
+    if *cancel.borrow() { return Err(String::new()); }
+    tokio::select! {
+        biased;
+        _ = cancel.changed() => Err(String::new()),
+        result = translate_groups(doc, ids, lang, |v| batch_from(v, singles, lang), true, Some(&updates)) => result,
+    }
 }
 
 pub(crate) async fn batch(lines: Vec<String>, singles: &AtomicU64) -> Result<Vec<String>, String> {
@@ -804,9 +960,9 @@ pub(crate) async fn batch_from(lines: Vec<String>, singles: &AtomicU64, lang: &s
                 hits[idx] = Some(text);
             }
         }
-        let _ = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             for (path, text) in writes { write_phrase(&path, &text); }
-        }).await;
+        });
     }
     Ok(hits.into_iter().enumerate().map(|(i, text)|
         format!("[{}] {}", i + 1, text.unwrap_or_default())).collect())
@@ -947,13 +1103,22 @@ mod tests {
         assert_eq!(doc.cues[2].text, "- Hayır!\n- Bekle!");
     }
 
+    #[allow(clippy::format_collect)]
     #[tokio::test]
-    async fn parallel_batches_commit_in_order_after_reverse_completion() {
-        let mut doc = many_lines("Parallel", false);
+    async fn parallel_batches_deduplicate_and_commit_in_order_after_reverse_completion() {
+        let count = BATCH_LINES * 4;
+        let raw: String = (0..count * 2).map(|i| {
+            let m = i / 60;
+            let s = i % 60;
+            format!("{}\n00:{m:02}:{s:02},000 --> 00:{m:02}:{s:02},900\nParallel {}.\n\n", i + 1, i % count)
+        }).collect();
+        let mut doc = SubDoc::parse_str(&raw, None).unwrap();
+        let ids = (0..doc.cues.len()).collect::<Vec<_>>();
         let mut calls = 0;
         let (_tx, rx) = watch::channel(false);
-        let barrier = tokio::sync::Barrier::new(3);
-        translate_doc_with(&mut doc, &[0,1,2,3,4,5,6,7,8], "parallel-test", rx, |lines| {
+        let barrier = tokio::sync::Barrier::new(4);
+        translate_doc_with(&mut doc, &ids, "parallel-test", rx, |lines| {
+            assert!((80..=100).contains(&lines.len()));
             calls += 1;
             let (n, gate) = (calls, &barrier);
             async move {
@@ -962,10 +1127,52 @@ mod tests {
                 Ok(lines.into_iter().map(|s| s.replace("Parallel", "Sıra")).collect())
             }
         }).await.unwrap();
-        assert_eq!(calls, 3);
-        for i in 0..9 {
-            assert!(doc.cues[i].text.contains(&format!("Sıra one {i}")));
+        assert_eq!(calls, 4);
+        for (i, cue) in doc.cues.iter().enumerate() {
+            assert_eq!(cue.text, format!("Sıra {}.", i % count));
         }
+    }
+
+    #[tokio::test]
+    async fn three_ass_cues_keep_position_tags_while_sharing_a_sentence() {
+        let mut raw = ASS.split("Dialogue:").next().unwrap().to_owned();
+        for (i, piece) in ["If you ever want to see", "your daughter again,", "do what I say."].iter().enumerate() {
+            raw.push_str(&format!("Dialogue: 0,0:00:0{i}.00,0:00:0{i}.90,Default,,0,0,0,,{{\\an8}}{piece}\n"));
+        }
+        let mut doc = SubDoc::parse_str(&raw, Some("ass")).unwrap();
+        translate_group(&mut doc, &[0, 1, 2], "three-ass", |lines| async move {
+            assert_eq!(lines, ["[1] If you ever want to see your daughter again, do what I say."]);
+            Ok(vec!["[1] Kızını tekrar görmek istiyorsan dediğimi yap.".into()])
+        }).await.unwrap();
+        assert_eq!(doc.render().matches("{\\an8}").count(), 3);
+        assert_eq!(doc.cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" "),
+            "Kızını tekrar görmek istiyorsan dediğimi yap.");
+    }
+
+    #[tokio::test]
+    async fn four_fragments_keep_intervals_and_stop_at_a_new_speaker_or_pause() {
+        let mut doc = SubDoc::parse_str(concat!(
+            "1\n00:00:01,000 --> 00:00:02,000\nIf you ever\n\n",
+            "2\n00:00:02,100 --> 00:00:03,000\nWant to see\n\n",
+            "3\n00:00:03,100 --> 00:00:04,000\nyour daughter\n\n",
+            "4\n00:00:04,100 --> 00:00:05,000\nagain,\n\n",
+            "5\n00:00:05,100 --> 00:00:06,000\nPlease\n\n",
+            "6\n00:00:06,100 --> 00:00:07,000\n- Stop\n\n",
+            "7\n00:00:07,100 --> 00:00:08,000\nWait\n\n",
+            "8\n00:00:10,100 --> 00:00:11,000\nhere.\n"
+        ), None).unwrap();
+        let times = |d: &SubDoc| d.cues.iter().map(|c| (c.start_ms, c.end_ms)).collect::<Vec<_>>();
+        let before = times(&doc);
+        translate_group(&mut doc, &(0..8).collect::<Vec<_>>(), "four-test", |lines| async move {
+            assert_eq!(lines, ["[1] If you ever Want to see your daughter again,", "[2] Please",
+                "[3] Stop", "[4] Wait", "[5] here."]);
+            Ok(vec!["[1] Kızını bir daha görmek istiyorsan,".into(), "[2] Lütfen".into(),
+                "[3] Dur".into(), "[4] Bekle".into(), "[5] burada.".into()])
+        }).await.unwrap();
+        assert_eq!(times(&doc), before);
+        assert_eq!(doc.cues[5].text, "- Dur");
+        assert_eq!(doc.cues[..4].iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" "),
+            "Kızını bir daha görmek istiyorsan,");
     }
 
     #[test]
@@ -986,8 +1193,11 @@ mod tests {
         let long = "x".repeat(2000);
         let t: Vec<(usize, &str)> = vec![(0, &long), (1, &long), (2, "a")];
         assert_eq!(plan_batches(&t), vec![vec![0], vec![1, 2]]);
-        let many: Vec<(usize, &str)> = (0..90).map(|i| (i, "a")).collect();
+        let many: Vec<(usize, &str)> = (0..=BATCH_LINES * 2).map(|i| (i, "a")).collect();
         assert_eq!(plan_batches(&many).len(), 3);
+        let escaped = "ü\"\\".repeat(500);
+        assert_eq!(1 + line_bytes(&escaped), serde_json::to_vec(&[&escaped]).unwrap().len());
+        assert_eq!(plan_batches(&[(0, &escaped), (1, &escaped)]).len(), 2);
     }
 
     /// 45 cues of three lines each (SRT and ASS): 135 phrases in one group.
@@ -1013,7 +1223,7 @@ mod tests {
             let mut sent = Vec::new();
             translate_group(&mut doc, &ids, "many-test", |lines| {
                 sent.push(lines.len());
-                assert!(lines.iter().map(String::len).sum::<usize>() <= BATCH_CHARS);
+                assert!(lines.iter().map(String::len).sum::<usize>() <= BATCH_BYTES);
                 std::future::ready(Ok(lines.iter().map(|l| l.replace(tag, "Çeviri")).collect()))
             })
             .await

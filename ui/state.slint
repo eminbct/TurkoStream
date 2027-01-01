@@ -135,6 +135,20 @@ export global PlayerState {
     in-out property <bool> sub2-active;
     in-out property <bool> sub2-bitmap;
     in-out property <string> sub-note;
+    // Live timing check by ear. Phase: "" | "listening" | "provisional" |
+    // "synced" | "error". Written only by the card helpers in bridge/subtitle.rs.
+    in-out property <string> sub-sync-phase;
+    in-out property <string> sub-sync-heard;     // "1:29"
+    in-out property <float> sub-sync-progress;   // 0..1, 0: not known
+    in-out property <string> sub-sync-offset;    // "+0,1 sn"
+    in-out property <string> sub-sync-msg;
+    // Translation under way: its source track, lines done, and the name of
+    // its result ("İngilizce → Türkçe"), kept after it ends.
+    in-out property <bool> sub-tr-active;
+    in-out property <int> sub-tr-track: -1;
+    in-out property <int> sub-tr-done;
+    in-out property <int> sub-tr-total;
+    in-out property <string> sub-tr-label;
     in-out property <bool> sub-active;
     in-out property <float> sub-delay;
     in-out property <float> audio-delay;
@@ -179,6 +193,7 @@ export global PlayerState {
     in-out property <int> downloading-index: -1;
     in-out property <bool> has-searched;
     in-out property <string> search-error;
+    in-out property <string> sub-lang-counts;    // "Türkçe (6) · İngilizce (4)"
 
     // --- Settings ---
     in-out property <string> settings-tab: "general";

@@ -151,6 +151,66 @@ fn coarse(curve: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+/// A clean speech start must leave a quiet floor for at least 200 ms
+/// before crossing 0.5. Silero timestamps refer to the 32 ms frame centre.
+#[allow(clippy::suboptimal_flops)]
+pub(super) fn speech_onsets(prob: &[f32]) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut quiet = 0;
+    let mut armed = false;
+    for (i, &v) in prob.iter().enumerate() {
+        if v < 0.3 {
+            quiet += 1;
+            armed |= quiet >= 20;
+        } else {
+            quiet = 0;
+        }
+        if v >= 0.5 {
+            if armed {
+                let prev = prob[i - 1];
+                let fraction = f64::from((0.5 - prev) / (v - prev));
+                out.push(0.016 + (i as f64 - 1.0 + fraction) * FRAME);
+            }
+            armed = false;
+        }
+    }
+    out
+}
+
+/// Keep distinct starts only. The minimum gaps on both sides exceed
+/// the cluster width, so no onset can vote twice within one cluster.
+#[allow(clippy::while_float)]
+pub(super) fn onset_cluster(cues: &[(f64, f64)], audio: &[f64], at: f64, shift: f64) -> Option<(f64, usize)> {
+    let mut offsets = Vec::new();
+    let mut end = f64::NEG_INFINITY;
+    for &(start, stop) in cues {
+        let clean = start - end >= 0.25;
+        end = end.max(stop);
+        if !clean { continue; }
+        let expected = start + shift - at;
+        let lo = audio.partition_point(|&t| t < expected - 0.35);
+        for &t in audio[lo..].iter().take_while(|&&t| t <= expected + 0.35) {
+            offsets.push(at + t - start);
+        }
+    }
+    offsets.sort_unstable_by(f64::total_cmp);
+    let (mut left, mut best, mut mean) = (0, 0, shift);
+    let mut sum = 0.;
+    for (right, &x) in offsets.iter().enumerate() {
+        sum += x;
+        while x - offsets[left] > 0.120 + 1e-9 {
+            sum -= offsets[left];
+            left += 1;
+        }
+        let n = right + 1 - left;
+        let candidate = sum / n as f64;
+        if n > best || (n == best && (candidate - shift).abs() < (mean - shift).abs()) {
+            (best, mean) = (n, candidate);
+        }
+    }
+    (best >= 3).then_some((mean, best))
+}
+
 /// Best value within `reach` of every place, with where it is.
 fn sliding_max(v: &[f32], reach: usize) -> Vec<(f32, usize)> {
     let mut out = Vec::with_capacity(v.len());
